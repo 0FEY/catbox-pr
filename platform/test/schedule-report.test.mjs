@@ -21,7 +21,7 @@ async function setup({ ownerOpens = true, logMax, onChange } = {}) {
   const s = createSchedules({ home: path.join(top, 'home'), tree, chat, shell: shellArgv({ login: false }), notify: (t, x) => told.push([t, x]), now: () => clock, onChange, ...(logMax ? { logMax } : {}) });
   const done = async () => { for (let i = 0; i < 100; i++) { if ((await s.check()).length) return; await new Promise(r => setTimeout(r, 30)); } throw new Error('没跑完'); };
   const at = (h, m) => { clock = new Date(2026, 11, 16, h, m).getTime(); };
-  return { s, sent, told, done, at, top, cleanup: () => rm(top, { recursive: true, force: true }) };
+  return { s, sent, told, done, at, top, cleanup: () => rm(top, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }) };
 }
 
 test('按时跑的命令出错：发进那段对话，带结论和日志路径，也发通知', async () => {

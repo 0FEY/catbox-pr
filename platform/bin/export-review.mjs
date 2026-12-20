@@ -2,12 +2,12 @@
 // 导出测试：把公开仓库导到本机，紧接着审导出的这一份（不审源码），合格了才能上线（catbox-export 技能照它做）。
 // 只看会发出去的文件（导出目录里 Git 忽略的不算），先审文件再跑测试，测试在导出目录里生出来的东西不算进去。
 // 各步见 core/test-plan.mjs 的 EXPORT_REVIEW；结果记进数据目录的 export-tests.json（chat.json 的 tests 点了 export 的对话在「开发 › 代码」里看）。
-//   node platform/bin/export-review.mjs [目标根目录]           全部清单导到目标根目录（不给就是 runtime/release/export）并审
+//   node platform/bin/export-review.mjs [目标根目录]           全部清单导到目标根目录（不给就是 runtime/oss，公开仓库的本机克隆固定在这）并审
 //     --repo <仓库名>   只导、只审这几个（可写几次）
 //     --no-ai           不让 Agent 逐文件读（花额度；没改的文件本来就不再问）
 //     --no-tests        不跑导出仓库自己的测试
 // 退出码：全过 0，有一步没过 1。
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -24,9 +24,10 @@ const root = path.dirname(plat);
 const argv = process.argv.slice(2);
 const flag = f => argv.includes(f);
 const repoArg = argv.flatMap((a, i) => (a === '--repo' && argv[i + 1] ? [argv[i + 1]] : []));
-const target = path.resolve(argv.find((a, i) => !a.startsWith('--') && argv[i - 1] !== '--repo') || path.join(mainRoot, 'runtime', 'release', 'export'));
+const target = path.resolve(argv.find((a, i) => !a.startsWith('--') && argv[i - 1] !== '--repo') || path.join(mainRoot, 'runtime', 'oss'));
 const home = releaseHome();
 const started = Date.now(), stamp = codeStamp(root);
+let commit = ''; try { commit = execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(); } catch { /* 不是 Git 仓库 */ }
 const ignore = existsSync(ignoreFile) ? readFileSync(ignoreFile, 'utf8').split('\n').map(s => s.trim()).filter(s => s && !s.startsWith('#')) : [];
 
 // 跑一条命令，输出照样打出来，回 { code, text }
@@ -139,7 +140,7 @@ for (const c of EXPORT_REVIEW) {
 }
 unlive();
 const pass = results.filter(r => r.ok).length, fail = results.filter(r => !r.ok && !r.skipped).length, skipped = results.filter(r => r.skipped).length;
-const entry = { at: started, stamp, durationMs: Date.now() - started, ok: fail === 0, pass, fail, skipped, ...(repoArg.length || flag('--no-ai') || flag('--no-tests') ? { partial: true } : {}), repos, target, steps: results, failed: results.filter(r => !r.ok && !r.skipped).map(r => r.name), platform: process.platform };
+const entry = { at: started, stamp, commit, durationMs: Date.now() - started, ok: fail === 0, pass, fail, skipped, ...(repoArg.length || flag('--no-ai') || flag('--no-tests') ? { partial: true } : {}), repos, target, steps: results, failed: results.filter(r => !r.ok && !r.skipped).map(r => r.name), platform: process.platform };
 await recordTestRun(path.join(home, 'export-tests.json'), entry);
 console.log(`\n导出测试：${results.map(r => `${r.ok ? '✔' : r.skipped ? '﹣' : '✖'} ${r.name}${r.note ? `（${r.note}）` : ''}`).join('\n          ')}\n过了 ${pass}，没过 ${fail}，跳过 ${skipped}，用了 ${Math.round(entry.durationMs / 60000)} 分钟；导出在 ${target}`);
 process.exit(fail ? 1 : 0);

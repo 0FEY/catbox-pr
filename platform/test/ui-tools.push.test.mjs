@@ -129,29 +129,29 @@ test('开发 › 依赖：装没装、多大、谁在用、要密码的给命令
     await page.waitForFunction(() => { const b = document.querySelector('li button'); return b && !b.disabled; }, null, { timeout: 5000 });
     assert.equal(await page.textContent('li button'), 'Retry');
     assert.equal(await page.textContent('li .err:not([hidden])'), 'Couldn’t connect; try again later', '下面写为什么');
-    // 手机上点的：服务器说只能在电脑上装，照实写出来（不是只变成「重试」让人一直点）
+    // 服务器说装不了（要用户自己装）：照实写出来（不是只变成「重试」让人一直点）
     await page.unroute('**/api/tools/install');
-    await page.route('**/api/tools/install', r => r.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ error: '只能在电脑上装' }) }));
+    await page.route('**/api/tools/install', r => r.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ error: '这台电脑上要用户自己装' }) }));
     await page.click('li button');
-    await page.waitForFunction(() => document.querySelector('li .err:not([hidden])')?.textContent.includes('computer'), null, { timeout: 5000 });
-    assert.equal(await page.textContent('li .err:not([hidden])'), 'Can only be installed on the computer itself');
+    await page.waitForFunction(() => document.querySelector('li .err:not([hidden])')?.textContent.includes('yourself'), null, { timeout: 5000 });
+    assert.equal(await page.textContent('li .err:not([hidden])'), 'On this computer you need to install it yourself');
   } finally { await page.close(); await s.close(); }
 });
 
-test('开发 › 依赖：手机上点装、删（只能在电脑上装）或连不上，说一声为什么，按钮回到能点', { skip: SKIP }, async () => {
+test('开发 › 依赖：点装、删时服务器说装不了或连不上，说一声为什么，按钮回到能点', { skip: SKIP }, async () => {
   const s = await setup();
   const page = await browser.newPage({ viewport: { width: 1100, height: 800 } });
   const said = [];
   page.on('dialog', d => { said.push(d.message()); void d.dismiss(); });
   const waitSaid = async () => { for (let i = 0; i < 60 && !said.length; i++) await page.waitForTimeout(50); return said.splice(0); };
   try {
-    await page.route('**/api/tools/install', r => r.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ error: '只能在电脑上装' }) }));
+    await page.route('**/api/tools/install', r => r.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ error: '这台电脑上要用户自己装' }) }));
     await page.route('**/api/tools/remove', r => r.abort('failed'));
     await page.goto(`${s.base}raw/catbox/tabs/dev/index.html?lang=en#deps`);
     await page.waitForSelector('#tools .dep-row');
     const row = name => page.locator('#tools .dep-row', { has: page.locator('b', { hasText: name }) });
     await row('Demo').locator('button').click();
-    assert.deepEqual(await waitSaid(), ['Can only be installed on the computer itself']);
+    assert.deepEqual(await waitSaid(), ['On this computer you need to install it yourself']);
     assert.equal(await row('Demo').locator('button').textContent(), 'Retry');
     assert.equal(await row('Demo').locator('button').isDisabled(), false);
     const del = row('Spare').locator('button');

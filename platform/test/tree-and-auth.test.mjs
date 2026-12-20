@@ -204,8 +204,8 @@ test('外网 4502 配对全链路：未配对 403 → 配对换 Cookie → 携�
     assert.equal((await reqTls('/api/ping', { headers: { Cookie: cookie } })).status, 200);
     assert.equal((await reqTls('/api/ping', { method: 'POST', headers: { Cookie: cookie } })).status, 403);
     assert.equal((await reqTls('/api/ping', { method: 'POST', headers: { Cookie: cookie, 'X-Catbox': '1' } })).status, 200);
-    // 4. 配对管理接口外网口不可调
-    assert.equal((await reqTls('/api/devices', { headers: { Cookie: cookie } })).status, 404);
+    // 4. 配过对的设备也能管设备（跟本机一样）
+    assert.equal((await reqTls('/api/devices', { headers: { Cookie: cookie } })).status, 200);
     // 5. 移除设备后立刻 403
     const list = await devices.list();
     await devices.remove(list[0].id);

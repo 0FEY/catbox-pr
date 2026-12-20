@@ -128,9 +128,8 @@ test('网页版端到端：外网拿不到密码、浏览器输密码登录进�
     await page.waitForSelector('#real', { timeout: 5000 });
     assert.equal((await devices.list()).length, 1);
 
-    // 已登录的远端浏览器依然不能读 /api/devices/web（密码只给本机看）
-    const leaked = await page.evaluate(() => fetch('/api/devices/web').then(r => r.status));
-    assert.notEqual(leaked, 200, '远端即使已登录也不能读取网页版密码');
+    // 登录进来的浏览器跟本机一样能看网页版设置
+    assert.equal(await page.evaluate(() => fetch('/api/devices/web').then(r => r.status)), 200);
 
     // 切换到「配对码」标签仍能用 6 位配对码登录，同时验证英文登录页标题为 CatBox
     const ctxPin = await browser.newContext({ ignoreHTTPSErrors: true });

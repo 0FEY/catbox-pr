@@ -19,6 +19,8 @@ import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Bundle;
 import android.os.Handler;
+import android.view.MotionEvent;
+import android.view.ViewConfiguration;
 import android.os.Looper;
 import android.speech.RecognizerIntent;
 import android.util.TypedValue;
@@ -599,6 +601,33 @@ public class MainActivity extends Activity {
   }
   // 同一台电脑的页面：协议、主机、端口都对得上；http 只认本机回环（模拟器、试用版经 adb reverse）
   // 存到手机（Saver）：在后台取、存完提示一句；配过对的那台电脑才带凭据、认指纹
+  // 内嵌浏览器的命中检测认出是图片就给图片地址，认不出给 null
+  private static String hitImage(WebView web) {
+    WebView.HitTestResult hit = web.getHitTestResult();
+    int type = hit == null ? 0 : hit.getType();
+    if (type != WebView.HitTestResult.IMAGE_TYPE && type != WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) return null;
+    String src = hit.getExtra();
+    return src != null && (src.startsWith("http") || src.startsWith("data:image/")) ? src : null;
+  }
+  // 一次长按只问一句：两条路都认出来时不弹两个
+  private long offeredAt = 0;
+  private void offerSave(final String src) {
+    long now = android.os.SystemClock.uptimeMillis();
+    if (now - offeredAt < 1500) return;
+    offeredAt = now;
+    new android.app.AlertDialog.Builder(this)
+      .setItems(new String[] { Saver.t("保存图片", "Save image") }, (d, which) -> saveToPhone(src, "", ""))
+      .show();
+  }
+  // 按手指位置（CSS 像素）在页面里找图：从最上层往下看，进同源的框接着找（跨源的框进不去就算没有）；
+  // <img> 给它的地址，<canvas> 给画面，最上面那层自己带背景图的给背景图；页面和 body 的背景不算
+  static final String PICK_IMAGE_JS = "(function(x,y){function f(doc,x,y){var els=doc.elementsFromPoint(x,y);for(var i=0;i<els.length;i++){var e=els[i],t=e.tagName;"
+    + "if(t==='IFRAME'||t==='FRAME'){try{var d=e.contentDocument,r=e.getBoundingClientRect();if(d)return f(d,x-r.left-e.clientLeft,y-r.top-e.clientTop);}catch(_){}return '';}"
+    + "if(t==='IMG'&&(e.currentSrc||e.src))return e.currentSrc||e.src;"
+    + "if(t==='CANVAS'){try{return e.toDataURL('image/png');}catch(_){return '';}}"
+    + "if(i===0&&t!=='HTML'&&t!=='BODY'){var m=/url\\([\"']?([^\"')]+)/.exec(doc.defaultView.getComputedStyle(e).backgroundImage||'');if(m)try{return new URL(m[1],doc.baseURI).href;}catch(_){}}}return '';}"
+    + "try{return f(document,x,y);}catch(_){return '';}})";
+
   private void saveToPhone(String url, String mime, String disposition) {
     final boolean ours = url.startsWith("data:") || sameSite(Uri.parse(url), activeUrl == null || activeUrl.isEmpty() ? null : Uri.parse(activeUrl));
     final String p = pin;
@@ -873,17 +902,34 @@ public class MainActivity extends Activity {
           checkServed(view, failedHost, offlineTry, 0);
         }
       });
-      // 长按图片：问一句「保存图片」，存进相册；页面里点了下载链接：直接存进「下载」（内嵌浏览器自己不带这两样）
+      // 长按图片：问一句「保存图片」，存进相册；页面里点了下载链接：直接存进「下载」（内嵌浏览器自己不带这两样）。
+      // 先认内嵌浏览器的命中检测；它认不出的（右栏嵌着的页面、图上盖了一层的）由 App 自己数长按、按手指位置到页面里找图（PICK_IMAGE_JS）
       web.setOnLongClickListener(v -> {
-        WebView.HitTestResult hit = web.getHitTestResult();
-        int type = hit == null ? 0 : hit.getType();
-        if (type != WebView.HitTestResult.IMAGE_TYPE && type != WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) return false;
-        final String src = hit.getExtra();
-        if (src == null || !(src.startsWith("http") || src.startsWith("data:image/"))) return false;
-        new android.app.AlertDialog.Builder(this)
-          .setItems(new String[] { Saver.t("保存图片", "Save image") }, (d, which) -> saveToPhone(src, "", ""))
-          .show();
+        String src = hitImage(web);
+        if (src == null) return false;
+        offerSave(src);
         return true;
+      });
+      final long pressMs = ViewConfiguration.getLongPressTimeout();
+      final int slop = ViewConfiguration.get(this).getScaledTouchSlop();
+      final float[] down = new float[2];
+      final Runnable press = () -> {
+        if (hitImage(web) != null) return;   // 上面那条已经弹了
+        float d = getResources().getDisplayMetrics().density;
+        web.evaluateJavascript(PICK_IMAGE_JS + "(" + (down[0] / d) + "," + (down[1] / d) + ")", r -> {
+          String src = "";
+          try { src = new JSONArray("[" + r + "]").optString(0, ""); } catch (Exception ignored) { }
+          if (src.startsWith("http") || src.startsWith("data:image/")) offerSave(src);
+        });
+      };
+      web.setOnTouchListener((v, e) -> {
+        switch (e.getActionMasked()) {
+          case MotionEvent.ACTION_DOWN: down[0] = e.getX(); down[1] = e.getY(); main.removeCallbacks(press); if (e.getPointerCount() == 1) main.postDelayed(press, pressMs + 50); break;
+          case MotionEvent.ACTION_MOVE: if (Math.abs(e.getX() - down[0]) > slop || Math.abs(e.getY() - down[1]) > slop) main.removeCallbacks(press); break;
+          case MotionEvent.ACTION_POINTER_DOWN: case MotionEvent.ACTION_UP: case MotionEvent.ACTION_CANCEL: main.removeCallbacks(press); break;
+          default: break;
+        }
+        return false;
       });
       web.setDownloadListener((link, ua, disposition, mime, length) -> saveToPhone(link, mime, disposition));
       web.setWebChromeClient(new WebChromeClient() {

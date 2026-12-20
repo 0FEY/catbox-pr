@@ -1,4 +1,4 @@
-// 平台级连接：声明解析、谁在用、闲置与删除、Google 令牌按范围取、网页登录只许发到自己的域名、钥匙只给本机。
+// 平台级连接：声明解析、谁在用、闲置与删除、Google 令牌按范围取、网页登录只许发到自己的域名、取钥匙要带标记。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -139,7 +139,7 @@ test('Health 单独一把钥匙：删 Photos 只撤 Drive+Photos 那把、补回
   } finally { await cleanup(); }
 });
 
-test('接口：令牌只给本机且要标记；网页登录请求只许发到它自己的域名；外壳报到后查登录走外壳', async () => {
+test('接口：令牌要带标记；网页登录请求只许发到它自己的域名；外壳报到后查登录走外壳', async () => {
   const { c, cleanup } = await setup({ tokens: [{ refresh_token: 'r1', scope: DRIVE }] });
   const shellHits = [];
   const shell = http.createServer((req, res) => { let b = ''; req.on('data', d => { b += d; }); req.on('end', () => { shellHits.push({ url: req.url, token: req.headers['x-catbox-shell'], body: JSON.parse(b || '{}') }); res.end(JSON.stringify(req.url === '/check' ? { results: { bilibili: { ok: true, expires: 1 } } } : { status: 200, body: 'ok' })); }); });

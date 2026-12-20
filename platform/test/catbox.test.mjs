@@ -411,7 +411,7 @@ test('试用版和测试另起的一套不起模板服务：端口跟正在用�
 test('主服务：只认本机地址，改东西要带本机标记，树和页面拿得到', async () => {
   const { home, self, tree } = await world();
   await writeFile(path.join(self, 'AGENTS.md'), '');
-  const box = createCatbox({ home, selfDir: here.replace(/\/test$/, ''), agentOptions: { models: async () => ({}), present: () => true } });
+  const box = createCatbox({ home, selfDir: here.replace(/\/test$/, ''), agentOptions: { models: async () => ({}), has: () => true } });
   await new Promise(r => box.server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${box.server.address().port}`;
   try {
@@ -431,7 +431,7 @@ test('主服务：只认本机地址，改东西要带本机标记，树和页�
 
 test('主服务关了把用量库也关上（Windows 上开着的库文件删不掉、挪不动）', async () => {
   const { home } = await world();
-  const box = createCatbox({ home, selfDir: here.replace(/\/test$/, ''), agentOptions: { models: async () => ({}), present: () => true } });
+  const box = createCatbox({ home, selfDir: here.replace(/\/test$/, ''), agentOptions: { models: async () => ({}), has: () => true } });
   let closed = 0;
   const real = box.tokens.close;
   box.tokens.close = () => { closed++; return real(); };
@@ -727,23 +727,15 @@ test('定时：同时存几条、同时开关几条（手机电脑各点一下�
   assert.equal((await s.list('life.seaside')).length, 3, '同时删三条，剩三条');
 });
 
-test('定时：跑命令的任务只能在本机写，配对的手机只能改时间、开关', async () => {
+test('定时：配过对的手机跟本机一样能写、改跑命令的任务', async () => {
   const { createSchedules } = await import('../core/schedules.mjs');
   const { tree, home } = await world();
   const s = createSchedules({ home, tree, shell: shellArgv({ login: false }), notify: () => {}, now: () => new Date(2026, 11, 10, 5, 0).getTime() });
   const call = async (task, remote) => { let code = 0; await s.handle({ req: { method: 'POST' }, url: new URL('http://x/api/schedules/save'), send: c => { code = c; }, body: async () => ({ owner: 'life.seaside', task }), remote }); return code; };
-  assert.equal(await call({ name: '查票', when: '30 5 * * *', command: 'true' }, true), 403, '手机不能新写命令');
-  assert.equal(await call({ name: '查票', when: '30 5 * * *', command: 'true' }, false), 200);
-  assert.equal(await call({ id: '查票', name: '查票', when: '0 6 * * *', command: 'true' }, true), 200, '命令没变，改时间可以');
-  assert.equal(await call({ id: '查票', name: '查票', when: '0 6 * * *', command: 'rm -rf ~' }, true), 403, '手机不能改命令');
-  assert.equal(await call({ name: '提醒', when: '0 7 * * *', prompt: '看看' }, true), 200, '交给 Agent 的照常');
-  // 手机删了带命令的任务，点撤销放回原样：认；放回时换了命令：不认
-  await s.remove('life.seaside', '查票');
-  assert.equal(await call({ id: '查票', name: '查票', when: '0 6 * * *', command: 'rm -rf ~' }, true), 403, '撤销时换了命令不行');
-  assert.equal(await call({ id: '查票', name: '查票', when: '0 6 * * *', command: 'true' }, true), 200, '刚删的原样放回可以');
-  assert.equal(await call({ id: '查票', name: '查票', when: '0 6 * * *', command: 'true' }, true), 200, '放回后照改时间那样认');
-  await s.remove('life.seaside', '查票');
-  assert.equal(await call({ id: '查票', name: '查票', when: '0 6 * * *', command: 'true' }, false), 200, '本机放回');
+  assert.equal(await call({ name: '查票', when: '30 5 * * *', command: 'true' }, true), 200, '手机能新写命令');
+  assert.equal(await call({ id: '查票', name: '查票', when: '0 6 * * *', command: 'echo hi' }, true), 200, '手机能改命令');
+  assert.equal(await call({ name: '提醒', when: '0 7 * * *', prompt: '看看' }, true), 200);
+  assert.equal((await s.list('life.seaside')).find(t => t.id === '查票').command, 'echo hi');
 });
 
 test('定时：任务存在项目里，平台看全部、子项目看自己的；到点跑、记下结果、要提醒的发通知', async () => {

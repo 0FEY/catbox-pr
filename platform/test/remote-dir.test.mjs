@@ -1,4 +1,4 @@
-// 配对的手机、平板新建对话时挑的目录只能在 CatBox 里面：不然把电脑上任何文件夹登记成对话，就能从 /raw 读到那里的文件
+// 配过对的手机、平板跟电脑权限一样：新建对话能挑电脑上任何目录，读得到里面的文件；没配对的连不进来
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import https from 'node:https';
@@ -11,7 +11,7 @@ import { selfTls } from '../lib/tls.mjs';
 
 const plat = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-test('配对设备新建对话：CatBox 以外的目录不让登记，里面的照常', async () => {
+test('配对设备新建对话：跟本机一样能挑 CatBox 以外的目录，没配对的进不来', async () => {
   const top = await mkdtemp(path.join(tmpdir(), 'catbox-remdir-'));
   const home = path.join(top, 'home'), chats = path.join(top, 'chats'), secret = path.join(top, 'private');
   await mkdir(home, { recursive: true });
@@ -33,22 +33,16 @@ test('配对设备新建对话：CatBox 以外的目录不让登记，里面的�
     const cookie = String(paired.headers['set-cookie']?.[0] || '').split(';')[0];
     const add = body => go(site, '/api/tree/add', { method: 'POST', headers: { Cookie: cookie, 'X-Catbox': '1' }, body });
     const far = await add({ name: '外面', dir: secret });
-    assert.equal(far.status, 400, far.body);
-    assert.match(JSON.parse(far.body).error, /CatBox 以外的目录只能在电脑上选/);
-    const sneaky = await add({ name: '绕路', dir: path.join(chats, '..', 'private') });
-    assert.equal(sneaky.status, 400, '用 .. 绕出去也不行');
-    assert.notEqual((await go(site, '/raw/%E5%A4%96%E9%9D%A2/diary.txt', { headers: { Cookie: cookie } })).body, 'SECRET-LINE');
-    // 不挑目录、挑总目录里面的、给下级挑上级目录里面的：照常
+    assert.equal(far.status, 200, far.body);
+    assert.equal((await go(site, `/raw/${encodeURIComponent(JSON.parse(far.body).id)}/diary.txt`, { headers: { Cookie: cookie } })).body, 'SECRET-LINE', '配过对的手机读得到');
+    const stranger = await go(site, '/api/tree/add', { method: 'POST', headers: { 'X-Catbox': '1' }, body: { name: '生人', dir: secret } });
+    assert.equal(stranger.status, 403, '没配对的不让建');
     const plain = await add({ name: '普通' });
     assert.equal(plain.status, 200, plain.body);
-    const inChats = await add({ name: '里面', dir: path.join(chats, '挑的') });
-    assert.equal(inChats.status, 200, inChats.body);
-    const child = await add({ name: '下级', parent: JSON.parse(plain.body).id, dir: 'sub' });
+    const child = await add({ name: '下级外面', parent: JSON.parse(plain.body).id, dir: path.join(top, 'private2') });
     assert.equal(child.status, 200, child.body);
-    const childFar = await add({ name: '下级外面', parent: JSON.parse(plain.body).id, dir: secret });
-    assert.equal(childFar.status, 400, '下级也不能挑到外面去');
     // 本机照旧能挑任何目录
-    const near = await go(local, '/api/tree/add', { method: 'POST', secure: false, headers: { 'X-Catbox': '1' }, body: { name: '本机挑的', dir: secret } });
+    const near = await go(local, '/api/tree/add', { method: 'POST', secure: false, headers: { 'X-Catbox': '1' }, body: { name: '本机挑的', dir: path.join(top, 'private3') } });
     assert.equal(near.status, 200, near.body);
   } finally {
     box.server.closeAllConnections?.(); box.site.closeAllConnections?.();

@@ -281,6 +281,10 @@ test('额度颜色看剩的比例除以时间剩的比例：0 红，一半黄，
   assert.equal(color(100, 20), '#00ff99', '两倍以上也是 #00ff99');
   assert.match(color(60, 40), /^color-mix\(in oklab, #00ff99 50%, oklch\(0\.72 0\.17 145\)\)$/, '1.5 倍：绿和 #00ff99 各一半');
   assert.equal(hue(0, 10), 25, '用完了红');
+  // 时间走了几毫秒，比例差一点点过 1 或差一点点到 2：照样是绿、#00ff99，不出「混 0%」「混 100%」
+  const at = (left, until) => P.paceColor({ key: 'week', left, resetAt: Date.now() + until }, 'week');
+  assert.equal(at(50, week7 / 2 - 50), 'oklch(0.72 0.17 145)');
+  assert.equal(at(99.8, week7 / 2), '#00ff99');
   assert.equal(P.paceHue({ key: 'week', left: 80, resetAt: 0 }, 'week'), Math.round(25 + 80 * 1.2), '不知道几点恢复就只看剩多少');
   // 条和圈都用这个颜色
   const lines = JSON.stringify(P.usageLinesOf([week(37, 60)]));

@@ -24,7 +24,7 @@ test('swarm it!：开子对话、平均分、跟父对话同一个模型、段�
   await mkdir(path.join(nest, '.catbox'), { recursive: true });
   const items = [item('t_1', '一'), item('t_2', '二'), item('t_3', '三'), item('t_4', '四'), item('t_5', '五'), item('t_x', '要拍板', { kind: 'triage' })];
   await writeFile(file, JSON.stringify({ items }));
-  const box = createCatbox({ home, selfDir: plat, catboxDir: nest, agentOptions: { models: async () => ({}) }, devOptions: { swarmCap: () => 3 } });
+  const box = createCatbox({ home, selfDir: plat, catboxDir: nest, agentOptions: { models: async () => ({}), has: () => true }, devOptions: { swarmCap: () => 3 } });
   await new Promise(r => box.server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${box.server.address().port}`;
   const post = (u, b) => fetch(base + u, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify(b) }).then(r => r.json());

@@ -1,4 +1,4 @@
-// 设置 › 连接 › 网页版：在本机壳 App 里开启后提供固定连接地址与访问密码，支持一键复制、重置密码与关闭（只在本机打开时显示）。
+// 设置 › 连接 › 网页版：在本机壳 App 里开启后提供固定连接地址与访问密码，支持一键复制、重置密码与关闭。
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const T = s => (window.catboxT ? window.catboxT(s) : s);

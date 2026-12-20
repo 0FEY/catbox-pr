@@ -101,7 +101,7 @@ function drawLevels() {
 const mono = (t, cls = 'lv-path') => { const e = el('span', cls, t); e.translate = false; return e; };
 const icon = src => { const i = el('img', 'ic'); i.alt = ''; if (src) i.src = src; else i.hidden = true; return i; };
 // 系统页签每段对话都有，介绍里也列上
-const SYSTEM = { name: '系统', description: '设置、待办和定时、后台、Token、开发、简介' };
+const SYSTEM = { name: '系统', description: '设置、任务、Token、开发、文档' };
 // 上面：有 GitHub 同款 README（猫窝、自媒体、旅游等）时直接按 GitHub 排版渲染（含深浅色切换配图），否则显示精简模板头
 function resolveRel(baseDir, href) {
   const [rel, hash] = String(href || '').split('#');

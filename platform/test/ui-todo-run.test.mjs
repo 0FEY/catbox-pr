@@ -32,10 +32,11 @@ test('待办点「执行」：勾的那几行当场显示执行中，发进对�
     await page.route('**/api/dev/todos/run', async route => { await held; await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' }); });
     await page.goto(`http://127.0.0.1:${box.server.address().port}/raw/catbox/tabs/dev/index.html?id=catbox&view=todo`);
     await page.waitForSelector('.todo-row.selectable');
-    // 页面叫「任务」，分组：进行中、待办（定时在下面另一节）
-    assert.equal(await page.locator('.gname-left > span').first().textContent(), '任务');
-    assert.deepEqual(await page.$$eval('.todo-subhead', hs => hs.map(h => h.textContent)), ['进行中 (1)', '待办 (2)']);
-    assert.match(await page.locator('.gname-left').first().textContent(), /进行中 1.*待办 2/);
+    // 三栏：进行中、待办 / 待议、定时
+    await page.waitForSelector('.live-sec .run-card');
+    assert.equal(await page.locator('.live-sec .gname-left > span').first().textContent(), '进行中');
+    assert.equal(await page.locator('.live-sec .doing-badge').textContent(), '1');
+    assert.match(await page.locator('.live-sec + .group .gname-left').textContent(), /^待办 \/ 待议待办 2$/);
     await page.waitForSelector('.sched-sec .gname');
     assert.equal(await page.locator('.sched-sec .gname > span').first().textContent(), '定时');
     // 执行中的待办放在那段对话的卡里：卡头写对话名

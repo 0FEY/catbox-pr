@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -523,6 +524,34 @@ test('试用版、测试另起的一套不推送：跟正在用的那份共用�
   } finally { if (was == null) delete process.env.CATBOX_STAGING; else process.env.CATBOX_STAGING = was; }
 });
 
+test('推送在后台跑：配过对的手机也能推，点了马上回、推的时候 GET 看得到在推，推完记下结果并发 commits 事件；推失败把原因留着', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-push-')), bare = path.join(top, 'remote.git'), repo = path.join(top, 'repo');
+  const git = (...a) => new Promise((res, rej) => execFile('git', a, { cwd: repo }, (e, out) => (e ? rej(e) : res(out))));
+  await mkdir(repo, { recursive: true });
+  await new Promise((res, rej) => execFile('git', ['init', '--bare', '-q', bare], e => (e ? rej(e) : res())));
+  await git('init', '-q', '-b', 'main'); await git('config', 'user.email', 't@example.com'); await git('config', 'user.name', 't'); await git('config', 'core.hooksPath', '/dev/null');
+  await writeFile(path.join(repo, 'a.txt'), '1'); await git('add', '.'); await git('commit', '-qm', 'one');
+  await git('remote', 'add', 'origin', bare); await git('push', '-q', '-u', 'origin', 'main');
+  await writeFile(path.join(repo, 'a.txt'), '2'); await git('commit', '-qam', 'two');
+  const emitted = [];
+  const dev = createDev({ home: top, selfDir: repo, tree: { nodes: async () => [] }, events: { emit: t => emitted.push(t), addWatcher: () => {} } });
+  const call = async (method, remote = false) => { let got = null; await dev.handle({ req: { method }, url: new URL('http://x/api/dev/push'), remote, send: (status, j) => { got = { status, ...j }; }, body: async () => ({}) }); return got; };
+  try {
+    const r = await call('POST', true);
+    assert.equal(r.status, 200, '配过对的设备也能推');
+    assert.equal(r.running, true, '点了马上回，推送在后台');
+    let st; for (let i = 0; i < 100; i++) { st = await call('GET'); if (!st.running) break; await new Promise(x => setTimeout(x, 50)); }
+    assert.equal(st.ok, true, st.error);
+    assert.equal((await new Promise(res => execFile('git', ['--git-dir', bare, 'log', '-1', '--format=%s', 'main'], (e, out) => res(out.trim())))), 'two', '推上去了');
+    assert.ok(emitted.filter(t => t === 'commits').length >= 2, '开始和推完都发事件');
+    // 推失败：远端没了，原因留着
+    await git('remote', 'set-url', 'origin', path.join(top, 'gone.git')); await writeFile(path.join(repo, 'a.txt'), '3'); await git('commit', '-qam', 'three');
+    await call('POST');
+    for (let i = 0; i < 100; i++) { st = await call('GET'); if (!st.running) break; await new Promise(x => setTimeout(x, 50)); }
+    assert.equal(st.ok, false); assert.ok(st.error.length > 0);
+  } finally { await rm(top, { recursive: true, force: true }); }
+});
+
 test('试用版、测试另起的一套不清缓存：缓存是这台电脑共用的，点「删」也不挪进废纸篓', async () => {
   const home = await mkdtemp(path.join(tmpdir(), 'catbox-invtrash-'));
   const inv = createInventory({ home, tree: { nodes: async () => [] }, toolsDir: path.join(home, 'tools'), trash: path.join(home, 'Trash'), every: 0 });
@@ -570,7 +599,7 @@ test('手写的待办（别的 Agent 应用里直接改文件）：顶层写成�
   } finally { await rm(top, { recursive: true, force: true }); }
 });
 
-test('配对设备（手机、平板）加待办不能带图：不然借待办把电脑上 CatBox 以外的图拷进对话再看到', async () => {
+test('配对设备（手机、平板）加待办跟本机一样能带图，拷进对话', async () => {
   const top = await mkdtemp(path.join(tmpdir(), 'catbox-todoimg-'));
   const home = path.join(top, 'runtime'), proj = path.join(top, 'proj'), outside = path.join(top, 'elsewhere.png');
   await mkdir(home, { recursive: true });
@@ -585,10 +614,7 @@ test('配对设备（手机、平板）加待办不能带图：不然借待办�
   };
   try {
     const far = await post({ id: 'proj', action: 'add', text: '手机上记的', images: [outside] }, true);
-    assert.deepEqual(far.todos[0].images, [], '配对设备带来的图不收');
-    assert.equal(existsSync(path.join(proj, '.catbox', 'todo-assets')), false, '也不拷进对话');
-    const edited = await post({ id: 'proj', action: 'edit', itemId: far.todos[0].id, text: '改过', images: [outside] }, true);
-    assert.deepEqual(edited.todos[0].images, [], '改的时候也不收');
+    assert.equal(far.todos[0].images.length, 1, '配对设备带来的图照收');
     const near = await post({ id: 'proj', action: 'add', text: '本机记的', images: [outside] }, false);
     assert.equal(near.todos[0].images.length, 1, '本机（Agent）带的图照旧拷进来');
   } finally {
@@ -961,8 +987,8 @@ test('测试四类：每类都有自己的技能；优化、模拟点开「测�
   const call = async url => { let out; await dev.handle({ req: { method: 'GET' }, res: {}, url: new URL(url, 'http://x'), send: (code, body) => { out = { code, body }; }, body: async () => ({}) }); return out; };
   try {
     const review = (await call('/api/dev/test-tier?tier=review')).body;
-    assert.deepEqual(review.sections.map(s => s.title), ['三步']);
-    assert.deepEqual(review.sections[0].items.map(i => i.name), ['审规范', '对齐规范和代码', '审代码'], '审核照顺序三步');
+    assert.deepEqual(review.sections.map(s => s.title), ['上溯', '三步'], '先上溯上次优化以来的改动，再三步');
+    assert.deepEqual(review.sections[1].items.map(i => i.name), ['审规范', '对齐规范和代码', '审代码'], '审核照顺序三步');
     const user = (await call('/api/dev/test-tier?tier=tester')).body;
     assert.deepEqual(user.sections.map(s => s.title), ['规定动作', '自由发挥', '找问题的法子']);
     assert.ok(user.sections.every(s => s.items.length), '每节都列了条目');
@@ -978,4 +1004,12 @@ test('待议选项 key 归一化：传入多字符英文词（如 zh / browser�
   ]);
   assert.deepEqual(opts.map(o => o.key), ['A', 'B', '3']);
   assert.equal(matchDirectPick('选B', opts)?.label, '按浏览器语言');
+});
+
+test('推送没成时写出真原因：去掉 git 收尾的套话，留钩子里没过的那几行', async () => {
+  const { pushError } = await import('../core/dev.mjs');
+  const err = ['跑推送档测试…', '✖ 某条测试没过', '  断言不对', 'error: failed to push some refs to \'github.com:x/y.git\'', 'hint: Updates were rejected'].join('\n');
+  assert.equal(pushError(err), '跑推送档测试…\n✖ 某条测试没过\n  断言不对');
+  assert.equal(pushError(''), '');
+  assert.ok(pushError('x'.repeat(2000)).length <= 401);
 });

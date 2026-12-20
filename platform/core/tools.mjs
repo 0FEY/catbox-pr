@@ -187,7 +187,6 @@ export function createTools({ registry = REGISTRY, toolsDir, home, templatesDir 
     return { tools, scoped: true };
   }
 
-  const local = req => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket?.remoteAddress) && !req.socket?.encrypted;
   async function handle({ req, url, send, body }) {
     if (req.method === 'GET' && url.pathname === '/api/tools') {
       const id = String(url.searchParams.get('id') || '');
@@ -197,8 +196,6 @@ export function createTools({ registry = REGISTRY, toolsDir, home, templatesDir 
     }
     if (req.method === 'GET' && url.pathname === '/api/tools/missing') { send(200, { missing: await missingFor(String(url.searchParams.get('id') || '')) }); return true; }
     if (req.method === 'POST' && /^\/api\/tools\/(install|remove|refresh)$/.test(url.pathname)) {
-      // 装和删只在这台电脑上点（配对的手机看得到、点不了）
-      if (!local(req)) { send(403, { error: '只能在电脑上装' }); return true; }
       // 试用版和测试另起的一套用的是同一个工具目录：装可以，删不行（删了正在用的那份也没了）
       if (env.CATBOX_STAGING && url.pathname.endsWith('remove')) { send(403, { error: '试用版不删共用的东西' }); return true; }
       const j = await body();

@@ -1,4 +1,4 @@
-// 工具清单（platform/tools.json + core/tools.mjs）：判断装没装、谁在用、闲置、对话缺哪些必须的、怎么装、装和删只在本机
+// 工具清单（platform/tools.json + core/tools.mjs）：判断装没装、谁在用、闲置、对话缺哪些必须的、怎么装
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -76,7 +76,7 @@ test('判断装没装（命令、路径、带 * 的前缀）、谁在用、闲�
   } finally { await rm(top, { recursive: true, force: true }); }
 });
 
-test('装：后台跑清单里的命令，装好写 tool.json、发事件；删只删 CatBox 自己管的；只读接口不发事件；装和删只在本机', async () => {
+test('装：后台跑清单里的命令，装好写 tool.json、发事件；删只删 CatBox 自己管的；只读接口不发事件', async () => {
   const { top, toolsDir, home, tools, changed } = await setup();
   try {
     const before = changed();
@@ -103,11 +103,10 @@ test('装：后台跑清单里的命令，装好写 tool.json、发事件；删�
     await assert.rejects(tools.remove('ff'), e => e.status === 409, '系统装的不删');
     await tools.remove('pw');
     assert.equal(existsSync(path.join(toolsDir, 'pw')), false);
-    // 接口：配对的设备（不是本机回环）点不了装和删
+    // 接口：配对的设备跟本机一样能装
     const call = async (method, p, remote, data = {}) => { let out; await tools.handle({ req: { method, socket: { remoteAddress: remote ? '100.64.0.9' : '127.0.0.1' } }, url: new URL(`http://x${p}`), send: (code, body) => { out = { code, body }; }, body: async () => data }); return out; };
-    assert.equal((await call('POST', '/api/tools/install', true, { id: 'pw' })).code, 403);
     assert.equal((await call('GET', '/api/tools', true)).code, 200, '看可以');
-    assert.equal((await call('POST', '/api/tools/install', false, { id: 'nope' })).code, 404);
+    assert.equal((await call('POST', '/api/tools/install', true, { id: 'nope' })).code, 404);
   } finally { await rm(top, { recursive: true, force: true }); }
 });
 

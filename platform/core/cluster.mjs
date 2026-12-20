@@ -5,7 +5,7 @@
 //      只算 Claude 进程还活着的对话、进程起来以后开的（进程重开过，之前的就没了）。
 // GET /api/cluster?id=<项目> → { nodes: [{ id, name, parent, kind: 'talk' | 'agent' | 'job', phase, agent?, task?, step?, at? }] }：
 // talk 是派活的那段对话（图上的锚点，只列有背景任务的），agent 是幕后的 Agent，job 是后台任务，parent 指向派它的对话或上一层幕后 Agent。
-// 加 &talks=1（「开发 › 后台」用）：范围内正在跑或等你回答的项目对话本身也列上（talk 带 busy: 'run' | 'ask'），本项目和各下级都算。
+// 加 &talks=1（「开发 › 后台」「任务 › 进行中」用）：范围内正在跑或等你回答的项目对话本身也列上（talk 带 busy: 'run' | 'ask'），前台停了、后台还有测试在跑或在等别的对话回话的也列上（不带 busy），本项目和各下级都算。
 import { open, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -143,7 +143,7 @@ export function running(job, cmds) {
   return cmds.some(c => c.includes(quoted) || c.includes(probe));
 }
 
-export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), '.claude', 'projects'), agyDir = path.join(homedir(), '.gemini', 'antigravity-cli', 'brain'), now = Date.now, ps = processTable, cwdOf = cwdTable, phases = async () => new Map(), sessions = null }) {
+export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), '.claude', 'projects'), agyDir = path.join(homedir(), '.gemini', 'antigravity-cli', 'brain'), now = Date.now, ps = processTable, cwdOf = cwdTable, phases = async () => new Map(), sessions = null, waits = async () => [] }) {
   const chatServer = path.join(selfDir, 'chat-server.mjs');
   const real = p => realpath(p).catch(() => path.resolve(p));
   const followed = new Map();
@@ -286,7 +286,9 @@ export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), 
       ? (sessions ? new Map(liveSessions.map(x => [x.id, x.phase])) : await phases().catch(() => new Map()))
       : new Map();
     const busy = id => { const p = state.get(id); return p === 'run' || p === 'ask' ? p : ''; };
-    const ids = [...new Set([...agents.map(a => a.talk), ...nodes.filter(n => busy(n.id)).map(n => n.id)])];
+    // 加 talks 时，前台停了、后台还在跑测试或等别的对话回话的对话也列上（没有 busy，phase 'anchor'）
+    const waiting = talks ? new Set(await Promise.resolve().then(waits).catch(() => [])) : new Set();
+    const ids = [...new Set([...agents.map(a => a.talk), ...nodes.filter(n => busy(n.id) || waiting.has(n.id)).map(n => n.id)])];
     const anchors = ids.map(id => { const n = nodes.find(x => x.id === id), b = busy(id); return { id, kind: 'talk', name: n?.name || id, parent: '', phase: b ? (b === 'ask' ? 'wait' : 'run') : 'anchor', ...(b ? { busy: b } : {}) }; });
     return { nodes: [...anchors, ...agents.map(({ talk, ...a }) => a)] };
   }

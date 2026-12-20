@@ -5,7 +5,7 @@
 // 项目可以在这个进程里挂自己的外壳程序（catbox.json 的 app，见下面 makeCtx），开页面做不了的网页（直播间、平台后台）、听麦克风。
 // 试用版：CATBOX_PORT 指到试用版的服务，CATBOX_APP_DATA 换一个应用数据目录（和正式版的应用同时开着互不干扰）。
 // 程序在哪：打包好的应用读 Resources/repo.json（打包时记下的），直接 electron . 跑的就是上一级目录。
-import { app, BaseWindow, desktopCapturer, dialog, ipcMain, Menu, nativeImage, nativeTheme, session, shell, systemPreferences, Tray, WebContentsView, webFrameMain } from 'electron';
+import { app, BaseWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, nativeTheme, session, shell, systemPreferences, Tray, WebContentsView, webFrameMain } from 'electron';
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -13,6 +13,7 @@ import net from 'node:net';
 import { migrateWebPartition, startWebLogins, WEB_PARTITION } from './web-logins.mjs';
 import { certFingerprint, createHostStore, LOCAL_ID, parsePairInput } from './hosts.mjs';
 import { quitLines } from './quit.mjs';
+import { attachContextMenu } from './context-menu.mjs';
 import { appToken, IS_MAC, makeTray, menuHead, nodeBin, openExternal as openOut, packed, runStart, userAgent, windowStyle } from './os-shell.mjs';
 import path from 'node:path';
 
@@ -179,6 +180,8 @@ async function open() {
   const wc = page.webContents;
   // 页面认得自己在应用里（Mac 给红绿灯让位置、顶上能拖窗口；有系统标题栏的不用）
   wc.setUserAgent(`${wc.getUserAgent()} ${appToken}`);
+  // 右键：图片能复制、存到本地，选中的字能复制，输入框能剪切粘贴（右栏各页的 iframe 也算）
+  attachContextMenu(wc, { Menu, clipboard });
   // 外面的网址交给外部 Google Chrome 打开；窗口里只留当前主机（本机或已配对远端）的页面与断线兜底页
   wc.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) openExternal(url); return { action: 'deny' }; });
   wc.on('will-navigate', (e, url) => {

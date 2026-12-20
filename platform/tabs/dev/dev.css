@@ -386,12 +386,13 @@ dialog.swarm h3 { margin: 0 0 6px; font-size: 15px; }
 
 /* 进行中：按对话一张卡——哪段对话、哪家 Agent、跑了多久；在做哪件事；第几步在干什么；后台的测试和命令 */
 .live-runs:empty { display: none; }
-.run-card { margin: 8px 14px 10px; padding: 10px 12px; border: 1px solid color-mix(in oklab, var(--honey) 45%, var(--line)); border-left: 3px solid var(--honey); border-radius: 10px; background: color-mix(in oklab, var(--honey) 7%, var(--paper)); display: flex; flex-direction: column; gap: 6px; }
-.run-card.stale { border-color: var(--line); border-left-color: var(--mute); background: var(--paper); }
+/* 框里一行一段对话，不在圆角框里再套圆角卡：行间细线，左边一道竖线标在跑（停了的灰） */
+.run-card { margin: 0; padding: 10px 14px 10px 11px; border: 0; border-top: 1px solid var(--line); border-left: 3px solid var(--honey); border-radius: 0; background: color-mix(in oklab, var(--honey) 5%, transparent); display: flex; flex-direction: column; gap: 6px; }
+.run-card.stale { border-left-color: var(--mute); background: none; }
 .run-head { display: flex; align-items: center; gap: 8px; min-width: 0; white-space: nowrap; }
 .run-chat { border: 0; background: none; padding: 0; font: inherit; font-weight: 650; font-size: 14px; color: var(--ink); cursor: pointer; overflow: hidden; text-overflow: ellipsis; }
 .run-chat:hover { text-decoration: underline; }
-.run-agent { font-size: 11.5px; color: var(--mute); padding: 1px 7px; border: 1px solid var(--line); border-radius: 999px; }
+.run-agent { font-size: 12px; color: var(--mute); }
 .run-time { margin-left: auto; font-size: 12.5px; font-variant-numeric: tabular-nums; color: var(--honey); font-weight: 600; }
 .run-time.warn { color: var(--bad); }
 .stale-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--mute); flex: none; }
@@ -403,10 +404,13 @@ dialog.swarm h3 { margin: 0 0 6px; font-size: 15px; }
 .run-step { flex: none; color: var(--honey); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .run-what { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
 .run-bg { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--mute); min-width: 0; }
-.run-bgkind { flex: none; padding: 0 6px; border-radius: 5px; background: var(--wash); color: var(--ink); white-space: nowrap; }
+.run-bgkind { flex: none; color: var(--ink); font-weight: 600; white-space: nowrap; }
 .run-bgtask { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .run-bgtime { flex: none; margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .run-bar { flex: 0 0 90px; height: 5px; border-radius: 3px; background: var(--wash); overflow: hidden; }
 .run-bar > i { display: block; height: 100%; background: var(--honey); }
 .run-eta { flex: none; white-space: nowrap; color: var(--ink); }
-@media (max-width: 760px) { .run-card { margin: 6px 10px 8px; } .run-bar { flex-basis: 56px; } }
+@media (max-width: 760px) { .run-card { padding: 9px 10px 9px 8px; } .run-bar { flex-basis: 56px; } }
+
+.push-err { display: flex; flex-direction: column; gap: 2px; padding: 8px 14px; font-size: 13px; color: var(--bad); border-top: 1px solid var(--line); white-space: pre-wrap; overflow-wrap: anywhere; }
+.push-note { padding: 6px 14px; font-size: 12px; color: var(--mute); border-top: 1px solid var(--line); }

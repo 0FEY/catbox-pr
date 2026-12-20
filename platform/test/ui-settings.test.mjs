@@ -108,7 +108,7 @@ test('设置页：重新扫描完（inventory 事件）存储数字跟着变，�
   }
 });
 
-test('设置 › 连接：配对的设备（https 进来的）上不放授权、登录、删除（接口只给本机，点了没反应）；本机照常有', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+test('设置 › 连接：配对的设备（https 进来的）跟本机一样有设备、网页版；只有 Google 授权不放（授权完跳回电脑本机地址）', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
   const top = await mkdtemp(path.join(tmpdir(), 'catbox-settings-'));
   const home = path.join(top, 'home');
   await mkdir(home, { recursive: true });
@@ -126,11 +126,14 @@ test('设置 › 连接：配对的设备（https 进来的）上不放授权、
       await page.getByText('连接', { exact: true }).first().click();
       await page.waitForFunction(() => document.querySelectorAll('#connections .int-row, #connections [class*=row]').length > 0, null, { timeout: 10000 });
       const got = await page.$$eval('#connections button', b => b.map(x => x.textContent.trim()));
+      got.shown = await page.$$eval('#sec-web, #sec-devices', s => s.filter(x => !x.hidden).length);
       await page.close();
       return got;
     };
-    assert.ok((await acts(base)).includes('授权'), '本机有授权');
-    assert.deepEqual((await acts('https://catbox.test')).filter(t => /授权|登录|删除/.test(t)), [], '配对的设备上没有');
+    const near = await acts(base), far = await acts('https://catbox.test');
+    assert.ok(near.includes('授权'), '本机有授权');
+    assert.ok(!far.includes('授权'), '配对的设备上没有 Google 授权');
+    assert.equal(near.shown, 2); assert.equal(far.shown, 2, '配对的设备上也有设备、网页版');
   } finally {
     await ctx.close();
     box.server.closeAllConnections?.(); box.server.close();

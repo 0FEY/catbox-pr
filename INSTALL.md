@@ -130,7 +130,7 @@ git -C $HOME/CatBox pull
 | 运行数据 | `$HOME/CatBox/runtime/`（设置、配对、证书、日志），能再生，不进 Git、不备份 |
 | 日志 | `$HOME/CatBox/runtime/logs/`：`main.log`、`chat.log`（Windows 另有 `*.err.log`） |
 | 起停 | `node $HOME/CatBox/platform/bin/start.mjs restart` · `stop` · `down`（连按需服务一起收） |
-| 换端口、另装一套 | 环境变量 `CATBOX_PORT`（主服务，默认 4500）、`CATBOX_CHAT_PORT`（对话服务，4501）、`CATBOX_SITE_PORT`（对外口，4502）、`CATBOX_HOME`（运行数据目录）；起服务和跑 `node $HOME/CupCat/install.mjs` 时都带上同一组，装模板才登记到这一套 |
+| 换端口、另装一套 | 环境变量 `CATBOX_PORT`（主服务，默认 4500）、`CATBOX_CHAT_PORT`（对话服务，4501）、`CATBOX_SITE_PORT`（对外口，4502）、`CATBOX_HOME`（运行数据目录）；起服务时带上这一组；装 CupCat 到这一套跑 `node $HOME/CupCat/install.mjs --port <这一套的主服务端口>`（或直接给根目录 `node $HOME/CupCat/install.mjs <根目录> --port …`），明确给的端口、根目录盖过对话里继承来的环境变量，在一套的对话里替另一套装也不会装偏 |
 | 查依赖、重装外壳 | `setup.mjs --check` · `node $HOME/CatBox/platform/scripts/build-app.mjs` |
 | 外部工具 | `node $HOME/CatBox/platform/bin/tools.mjs`（看全部）· `… ensure <编号>`（装一个） |
 | 模板 | `$HOME/CatBox/templates/<名>/`（`template.json` 写了有哪几页、要哪些工具） |

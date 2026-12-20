@@ -4,7 +4,7 @@ import { md } from '../context/md.js';
 
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const post = (u, data = {}) => fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify(data) }).then(async r => { const j = await r.json().catch(() => null); return r.ok ? j : { ...(j && typeof j === 'object' ? j : {}), ok: false, error: j?.error || '没连上，稍后再试' }; }, e => { if (!(e instanceof TypeError)) throw e; return { ok: false, error: '没连上，稍后再试' }; });
-// 装、删没成（手机上点的只能在电脑上装、连不上）：说一声为什么，不是点了没反应
+// 装、删没成（装失败、连不上）：说一声为什么，不是点了没反应
 const sayFail = m => { const t = !m || /^(\d+|Failed to fetch|Load failed|NetworkError.*)$/.test(m) || /JSON|Unexpected token/.test(m) ? '没连上，稍后再试' : m; alert(window.catboxT ? window.catboxT(t) : t); };
 const tryPost = (u, data) => post(u, data).then(j => { if (j?.error) throw new Error(j.error); return j; }).catch(e => { sayFail(e?.message); return null; });
 const docName = rel => rel.replace(/\.(md|markdown|txt)$/i, '');

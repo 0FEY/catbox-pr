@@ -214,7 +214,7 @@ export function createProcs({ home, tree, shell = shellArgv(), onChange = null, 
   }
   async function handle({ req, url, send, body, remote = false }) {
     if (url.pathname === '/api/procs' && req.method === 'GET') { send(200, { services: await list(url.searchParams.get('id') || '') }); return true; }
-    if (url.pathname === '/api/procs/quit' && req.method === 'GET') { if (remote) { send(403, { error: '只能在本机操作' }); return true; } send(200, await quitCheck()); return true; }
+    if (url.pathname === '/api/procs/quit' && req.method === 'GET') { send(200, await quitCheck()); return true; }
     if (url.pathname === '/api/procs/log' && req.method === 'GET') { send(200, { text: await tail(url.searchParams.get('owner') || '', url.searchParams.get('name') || '') }); return true; }
     // 打开页时叫醒它要的服务（等它听上再回）；当前看着的页每分钟报一次端口，算在用
     if (req.method === 'POST' && url.pathname === '/api/procs/wake') { const j = await body(); send(200, await wake({ port: j.port, url: String(j.url || ''), wait: j.wait })); return true; }

@@ -102,7 +102,7 @@ test('外网口：没配对给配对页和公开文件，输码配对后放行',
     const shell = await req('/', { headers: { Accept: 'text/html', Cookie: cookie } });
     assert.match(shell.body, /manifest\.webmanifest/, '配对后进猫窝本身，页面带主屏幕 App 的 manifest');
     assert.doesNotMatch(shell.body, /连接猫窝/);
-    // 配对过的设备交给各路由时也标着是外面来的：「只能在本机起」那些接口靠它挡
+    // 配对过的设备交给各路由时标着是外面来的（权限跟本机一样，只是有的页面据此换说法）
     assert.equal(JSON.parse((await req('/api/whoami', { headers: { Cookie: cookie } })).body).remote, true);
   } finally { await new Promise(r => site.close(r)); await rm(top, { recursive: true, force: true }); }
 });

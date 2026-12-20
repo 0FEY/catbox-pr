@@ -287,7 +287,8 @@ test('4. worktree-done：冲突不合不删、正常合回并收工作树进程�
     writeFileSync(path.join(wtOk, 'ok.txt'), 'done\n');
     git(wtOk, 'add', 'ok.txt');
     git(wtOk, 'commit', '-m', 'add ok');
-    stray = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], { cwd: wtOk, detached: true, stdio: 'ignore' });
+    // Windows 读不到别的进程的当前目录，只能凭命令行里的路径认：那边让它的命令行带上工作树路径（开发服务起的时候本来就带）
+    stray = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)', ...(process.platform === 'win32' ? [wtOk] : [])], { cwd: wtOk, detached: true, stdio: 'ignore' });
     const strayExited = new Promise(r => stray.once('exit', () => r(true)));
     const strayPid = stray.pid;
     stray.unref();

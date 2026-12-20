@@ -41,7 +41,9 @@ for (const r of JSON.parse(await readFile(rootsFile, 'utf8').catch(() => '[]')))
 
 const realChats = await realpath(chatsDir).catch(() => chatsDir);
 const toCatboxDocs = text => text.replace(/(^|[^\w./-])docs\//g, '$1.catbox/docs/');
-const save = async file => { const to = path.join(backup, path.relative('/', file)); await mkdir(path.dirname(to), { recursive: true }); await copyFile(file, to); };
+// 备份里照原来的绝对路径摆：去掉根（Windows 的盘符变成一层目录，不把 C:\ 拼进路径中间）
+const backupPath = (dir, file) => { const { root } = path.parse(file); return path.join(dir, root.replace(/[:\\/]/g, ''), file.slice(root.length)); };
+const save = async file => { const to = backupPath(backup, file); await mkdir(path.dirname(to), { recursive: true }); await copyFile(file, to); };
 const plan = [];
 for (const dir of [...dirs.values()].sort()) {
   const from = path.join(dir, '.catbox', 'context.md'), to = chatAgentsFile(dir, chatsDir), onRoot = rootPlaced(dir, chatsDir);
@@ -64,4 +66,5 @@ for (const dir of [...dirs.values()].sort()) {
 }
 const short = p => tildify(p);
 for (const p of plan) console.log(`${p.how}：${short(p.from)} → ${short(p.to)}`);
-console.log(write ? `改了 ${plan.length} 段对话，原样备份在 ${short(backup)}` : `空跑：要改 ${plan.length} 段对话（加 --write 真写）`);
+// 一段都没改就没有备份目录，不提备份
+console.log(!plan.length ? '没有要改的对话' : write ? `改了 ${plan.length} 段对话，原样备份在 ${short(backup)}` : `空跑：要改 ${plan.length} 段对话（加 --write 真写）`);

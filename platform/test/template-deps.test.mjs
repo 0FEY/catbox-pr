@@ -21,7 +21,7 @@ export function crossRefs(root, id, ids) {
       else if (/\.(mjs|cjs|js)$/.test(e.name)) {
         for (const m of readFileSync(f, 'utf8').matchAll(/['"`]((?:\.\.\/)+)([\w.-]+)\//g)) {
           const rel = path.relative(path.dirname(root), path.resolve(path.dirname(f), m[1] + m[2])).split(path.sep);
-          if (rel.length === 1 && rel[0] !== id && ids.includes(rel[0]) && !hits.has(rel[0])) hits.set(rel[0], path.relative(root, f));
+          if (rel.length === 1 && rel[0] !== id && ids.includes(rel[0]) && !hits.has(rel[0])) hits.set(rel[0], path.relative(root, f).split(path.sep).join('/'));
         }
       }
     }

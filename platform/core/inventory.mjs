@@ -289,7 +289,6 @@ export function createInventory({ home, tree, codeDir = '', toolsDir = h('CatBox
     if (req.method === 'GET' && p === '/api/inventory') { send(200, await get(url.searchParams.get('id') || '')); return true; }
     if (req.method === 'POST' && p === '/api/inventory/scan') { void count().catch(() => {}); onChange?.(); send(200, { scanning: true }); return true; }
     if (req.method === 'POST' && p === '/api/inventory/trash') {
-      if (remote) { send(403, { error: '只能在这台电脑上清理' }); return true; }
       if (process.env.CATBOX_STAGING) { send(403, { error: '试用版不删共用的东西' }); return true; }
       try { send(200, { to: await toTrash(String((await body())?.path || '')) }); } catch (e) { send(400, { error: e.message }); }
       return true;

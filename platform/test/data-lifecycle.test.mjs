@@ -276,3 +276,21 @@ test('编码与生命周期：HTTP 请求体拆碎 UTF-8 中文不乱码；tools
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('开发页未提交改动：中文文件名照原样显示，新文件和改过的文件行数都算得对', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const dir = await mkdtemp(path.join(tmpdir(), 'catbox-cnfile-'));
+  try {
+    const g = (...a) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a]);
+    g('init', '-q');
+    await mkdir(path.join(dir, 'platform'), { recursive: true });
+    await writeFile(path.join(dir, '说明.md'), '一\n');
+    g('add', '-A'); g('commit', '-qm', 'init');
+    await writeFile(path.join(dir, '说明.md'), '一\n二\n三\n');
+    await writeFile(path.join(dir, '新笔记.md'), '甲\n乙\n');
+    await writeFile(path.join(dir, '无换行.md'), '丙\n丁');
+    const dev = createDev({ home: dir, dataDir: dir, selfDir: path.join(dir, 'platform'), tree: { nodes: async () => [] } });
+    const list = (await dev.status()).uncommitted.list.map(x => [x.file, x.added]).sort();
+    assert.deepEqual(list, [['新笔记.md', 2], ['无换行.md', 2], ['说明.md', 2]]);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

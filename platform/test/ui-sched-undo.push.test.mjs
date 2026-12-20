@@ -61,13 +61,13 @@ test('定时任务：删除一点就删，留一窄行能撤销，重开页面�
     await idsBe(['a', 'c']);
     // 没做成（服务端回错）：这一节顶上写一句，不弹系统框
     let dialogs = 0; page.on('dialog', d => { dialogs++; void d.dismiss(); });
-    await page.route('**/api/schedules/save', r => r.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ error: '只能在本机写命令' }) }));
+    await page.route('**/api/schedules/save', r => r.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ error: '这段对话的定时任务文件坏了，先修好再改' }) }));
     const first = page.locator('.sched', { hasText: '第一件' });
     await first.locator('.btn.more').click();
     await first.locator('.schedmenu button', { hasText: '删除' }).click();
     await page.click('.sched.gone button');
     await page.waitForSelector('.schederr');
-    assert.match(await page.textContent('.schederr'), /只能在本机写命令/);
+    assert.match(await page.textContent('.schederr'), /定时任务文件坏了/);
     assert.equal(dialogs, 0, '不弹系统框');
   } finally {
     await page.close();

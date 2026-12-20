@@ -93,9 +93,14 @@ test('审核、模拟的记录：按类各记一份，开一次、记几项和�
     assert.throws(() => execFileSync(process.execPath, [path.join(import.meta.dirname, '..', 'bin', 'test-log.mjs'), 'start'], { env: { ...process.env, CATBOX_HOME: home }, stdio: 'pipe' }), '不写哪一类不记');
     assert.throws(() => log('commit', 'start'), '提交、推送是脚本自己记的，不归它');
     // 审核记在自己那份，跟模拟互不相干
+    assert.match(log('review', 'since'), /还没做过/, '头一回优化没有上次');
     log('review', 'start'); log('review', 'item', '--name', '审规范', '--ok');
+    assert.match(log('review', 'since'), /还没做过/, '正在跑的这次不算上次');
     const rv = JSON.parse(readFileSync(path.join(home, 'review-tests.json'), 'utf8')).runs[0];
     assert.deepEqual([rv.kind, rv.running, rv.items.map(i => i.name)], ['review', true, ['审规范']]);
+    assert.match(rv.head, /^[0-9a-f]{40}$/, '开始时记下起点提交，下次优化上溯到这里');
+    log('review', 'finish');
+    assert.match(log('review', 'since'), new RegExp(`起点提交 ${rv.head.slice(0, 9)}；从那以后 \\d+ 个提交`), '收了尾的那次就是下次上溯的起点');
     run('start', '--stop', '额度剩一成或找到十个问题');
     assert.equal(read()[0].stopWhen, '额度剩一成或找到十个问题', '停止条件照原话记下');
     run('start');

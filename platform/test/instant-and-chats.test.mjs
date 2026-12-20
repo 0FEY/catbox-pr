@@ -335,7 +335,7 @@ test('换 Agent 交接（switch.mjs）：Claude → Codex 写交接稿并停放�
     store: { read: async f => storeData ?? f, write: async v => { storeData = v; } },
     workDir: home,
     models: async () => ({}),
-    present: () => true,
+    has: () => true,
   });
   const talks = createTalks({ file: path.join(home, 'talks.json'), tree, agents });
   await talks.setNative('proj', 'claude', 'cccccccc-1111', proj);
@@ -424,7 +424,7 @@ test('换 Agent 后不立刻自动发消息（交接稿放进 notes，等用户�
   await writeFile(path.join(home, 'roots.json'), JSON.stringify([{ id: 'proj', dir: proj }]));
   const tree = createTree({ home, self: { id: 'catbox', dir: self, name: '平台' } });
   let storeData = null;
-  const agents = createAgents({ store: { read: async f => storeData ?? f, write: async v => { storeData = v; } }, workDir: home, models: async () => ({}), present: () => true });
+  const agents = createAgents({ store: { read: async f => storeData ?? f, write: async v => { storeData = v; } }, workDir: home, models: async () => ({}), has: () => true });
   const talks = createTalks({ file: path.join(home, 'talks.json'), tree, agents });
   let now = { phase: 'run', queued: ['再加一个按钮'] };
   const firsts = [];

@@ -30,11 +30,12 @@ test('任务 › 进行中：在跑的对话一张卡写清在做什么、到哪
     await page.route('**/api/cluster?*', route => route.fulfill(json({ nodes: [
       { id: 'catbox.pub.deep', kind: 'talk', name: '下下级', busy: 'run', phase: 'run' },
       { id: 'catbox.pub', kind: 'talk', name: '发布助手', busy: 'run', phase: 'run' },
-      { id: 'catbox.helper', kind: 'talk', name: '小帮手', busy: '' },
+      { id: 'catbox.bgonly', kind: 'talk', name: '只剩后台', phase: 'anchor' },
       { id: 'catbox', kind: 'talk', name: '猫窝', busy: 'run', phase: 'run' },
     ] })));
     await page.route('**/api/chat/waiting/detail?*', route => {
       const id = new URL(route.request().url()).searchParams.get('id');
+      if (id === 'catbox.bgonly') return route.fulfill(json({ items: [{ id: 'j2', kind: 'job', name: '后台命令', task: '等打包跑完', elapsedMs: 90000 }] }));
       route.fulfill(json({ items: id === 'catbox.pub' ? [
         { id: 'fg', kind: 'fg', name: 'Claude', task: '跑命令 打包安装包', elapsedMs: 754000, totalSteps: 42, ask: '把新版打包发出去', steps: [] },
         { id: 'test:push', kind: 'test', name: '推送档', task: '推送档自动测试', tier: 'push', elapsedMs: 60000, expectMs: 240000 },
@@ -60,8 +61,17 @@ test('任务 › 进行中：在跑的对话一张卡写清在做什么、到哪
     assert.ok(await old.evaluate(c => c.classList.contains('stale')));
     assert.equal(await old.locator('.run-time').textContent(), '对话已停');
     assert.match(await old.locator('.todo-row.doing').textContent(), /核对上回的修复/);
-    assert.deepEqual(await page.$$eval('.todo-subhead', hs => hs.map(h => h.textContent)), ['进行中 (4)', '待办 (1)']);
-    assert.deepEqual(await page.$$eval('.run-card', cs => cs.map(c => c.dataset.chat)), ['catbox', 'catbox.pub', 'catbox.helper', 'catbox.pub.deep'], '自己在最上面，下级按层级往下');
+    // 前台停了、后台还有命令在跑的对话也有一张卡，不算停
+    const bgOnly = page.locator('.run-card[data-chat="catbox.bgonly"]');
+    assert.ok(!(await bgOnly.evaluate(c => c.classList.contains('stale'))), '后台在跑不算停');
+    assert.equal(await bgOnly.locator('.run-time').textContent(), '后台在跑');
+    assert.equal(await bgOnly.locator('.run-bgtask').textContent(), '等打包跑完');
+    // 三栏：进行中、待办 / 待议、定时；进行中是单独一栏，不在待办里面
+    await page.waitForSelector('.sched-sec .gname');   // 定时那一栏取回自己的数据才画标题
+    assert.deepEqual(await page.$$eval('#body > .group > .gname', gs => gs.map(g => (g.querySelector('.gname-left > span') || g.querySelector(':scope > span'))?.textContent)), ['进行中', '待办 / 待议', '定时']);
+    assert.equal(await page.locator('.live-sec .doing-badge').textContent(), '5');
+    assert.deepEqual(await page.$$eval('.todo-subhead', hs => hs.map(h => h.textContent)), [], '待办一栏只有待办，不再分小标题');
+    assert.deepEqual(await page.$$eval('.run-card', cs => cs.map(c => c.dataset.chat)), ['catbox', 'catbox.pub', 'catbox.bgonly', 'catbox.helper', 'catbox.pub.deep'], '自己在最上面，下级按层级往下');
     await old.locator('.todo-row.doing button', { hasText: '完成' }).click();
     for (let i = 0; i < 40; i++) { if (JSON.parse(await readFile(file, 'utf8')).items.find(x => x.id === 't_old')?.status === 'done') break; await page.waitForTimeout(50); }
     assert.equal(JSON.parse(await readFile(file, 'utf8')).items.find(x => x.id === 't_old').status, 'done', '停了的能直接勾完成');

@@ -262,7 +262,14 @@ export const IMAGE_MODELS = {
 // 模型清单查齐了留 10 分钟；有一家没查到的，一分钟后再查
 const MODELS_MS = 600000, MODELS_RETRY_MS = 60000;
 // workDir：一次性的活在哪个目录跑（用的一方给，默认临时目录）
-export function createAgents({ store, has = installed, workDir = tmpdir(), runner = (command, prompt, opts = {}) => runAgentCommand(command, prompt, { cwd: workDir, ...opts }), models = process.env.CATBOX_FIND_MODELS === 'off' ? async () => ({}) : findModels } = {}) {
+// 认得的参数：多写一个不认得的（比如改了名漏改）就报错，不悄悄当没传
+const AGENT_OPTIONS = new Set(['store', 'has', 'workDir', 'runner', 'models']);
+export function createAgents(opts = {}) {
+  const unknown = Object.keys(opts).filter(k => !AGENT_OPTIONS.has(k));
+  if (unknown.length) throw new TypeError(`createAgents 不认得的参数：${unknown.join('、')}`);
+  return makeAgents(opts);
+}
+function makeAgents({ store, has = installed, workDir = tmpdir(), runner = (command, prompt, opts = {}) => runAgentCommand(command, prompt, { cwd: workDir, ...opts }), models = process.env.CATBOX_FIND_MODELS === 'off' ? async () => ({}) : findModels } = {}) {
   // 正在查的那一次大家共用，不各查各的
   let finding = null, foundAt = 0, keepMs = 0, lastFound = {};
   const tunes = async () => {
@@ -377,9 +384,6 @@ export function createAgents({ store, has = installed, workDir = tmpdir(), runne
     if (url.pathname === '/api/agents' && req.method === 'GET') { return reply(200, await view(await read(), url.searchParams.get('chat') || '')); }
     if (url.pathname === '/api/agents' && req.method === 'POST') {
       const value = (await body()) || {};
-      if (remote && (value.overrides !== undefined || value.imageOverrides !== undefined || value.custom !== undefined)) {
-        return reply(403, { error: '只能在这台电脑上改命令' });
-      }
       return reply(200, await save(value));
     }
     return false;

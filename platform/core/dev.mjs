@@ -17,6 +17,8 @@ import { alive, shellDataDir, spawnShell } from '../lib/os.mjs';
 import { jsonFrom } from '../lib/agent/agents.mjs';
 import { matchDirectPick, normalizeOptions, normalizeThread, parseTriage } from '../tabs/dev/triage.js';
 import { homeDir } from '../lib/home.mjs';
+import { releaseStatus } from './release.mjs';
+import { findManifests } from '../bin/export-oss.mjs';
 
 const IMG_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.svg': 'image/svg+xml' };
 const normalizeTodo = it => {
@@ -283,7 +285,18 @@ const slimRuns = runs => (Array.isArray(runs) ? runs : []).map(r => ({ at: r.at,
 // swarm it!：开几段子对话分着做待办。这台机器能同时扛几段：核数和内存（每段约 2 GB）取小，至少 1
 export const swarmMax = ({ cpus = os.availableParallelism(), mem = os.totalmem() } = {}) => Math.max(1, Math.min(cpus, Math.floor(mem / 2 ** 31)));
 
+// 推送（连钩子里的推送档测试）最多等这么久
+const PUSH_MAX_MS = 3 * 3600e3;
+// 推送没成时给人看的原因：去掉 git 自己收尾的几行（failed to push、To <地址>、hint），留最后几行真原因（钩子里哪条测试没过）
+export function pushError(text) {
+  const lines = String(text || '').split('\n').map(l => l.trimEnd()).filter(l => l.trim() && !/^(error: failed to push|To |hint:|husky|remote:\s*$)/.test(l.trim()));
+  let out = lines.slice(-6).join('\n');
+  if (out.length > 400) out = '…' + out.slice(-400);
+  return out;
+}
+
 export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, tree, chat, agents = null, swarmTune = null, swarmCap = swarmMax, triageDecide = null, triagePollMs = 1000, triageWaitMaxMs = 600000, events = null, schedules = null, tools = null, todoFile = path.join(catboxDir, '.catbox', 'todos.json'), now = Date.now }) {
+  let pushJob = { running: false, at: 0, ok: null, error: '', output: '' };
   const testFile = path.join(home, 'dev-tests.json');
   const localBackupSizes = async () => ({ at: Date.now(), ...(await backupSizes(dataDir, await tree.nodes())) });
   const e2eFile = path.join(home, 'dev-e2e.json');
@@ -950,9 +963,9 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
     const worktrees = wtOut.split('\n').filter(l => l.startsWith('worktree ')).map(l => l.slice(9).trim());
 
     // 未提交改动：工作区 + 暂存区 + 未跟踪文件
-    const porcelain = await run('git', ['-C', repo, 'status', '--porcelain=v1', '-uall']);
-    const unstaged = sumNumstat(await run('git', ['-C', repo, 'diff', '--numstat']));
-    const staged = sumNumstat(await run('git', ['-C', repo, 'diff', '--cached', '--numstat']));
+    const porcelain = await run('git', ['-C', repo, '-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-uall']);
+    const unstaged = sumNumstat(await run('git', ['-C', repo, '-c', 'core.quotePath=false', 'diff', '--numstat']));
+    const staged = sumNumstat(await run('git', ['-C', repo, '-c', 'core.quotePath=false', 'diff', '--cached', '--numstat']));
     let added = unstaged.added + staged.added, deleted = unstaged.deleted + staged.deleted;
     const list = [];
     for (const line of porcelain.split('\n').filter(Boolean)) {
@@ -966,7 +979,8 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
           const st = await stat(full);
           if (st.isFile() && st.size < 2 << 20) {
             const buf = await readFile(full);
-            if (!buf.includes(0)) lines = buf.toString('utf8').split('\n').length;
+            // 跟 git 一样数：换行符几个就几行，最后一行没换行符也算一行
+            if (!buf.includes(0)) { const text = buf.toString('utf8'); lines = text ? text.split('\n').length - (text.endsWith('\n') ? 1 : 0) : 0; }
           }
         } catch { /* 跳过 */ }
         added += lines;
@@ -1005,6 +1019,7 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
       totalCommits,
       worktrees: worktrees.length,
       uncommitted: { files: list.length, added, deleted, list: list.slice(0, 40) },
+      push: pushJob,
       unpushed: { hasUpstream, upstream, commits: unpushedCommits.length, added: unpushedAdded, deleted: unpushedDeleted, list: unpushedCommits.slice(0, 20) },
       recent,
       todos,
@@ -1741,6 +1756,7 @@ try {
     return true;
   }
 
+  let releaseCache = null;
   async function handle({ req, res, url, send, body, remote = false }) {
     const p = url.pathname;
     if (req.method === 'GET' && p === '/api/dev') {
@@ -1748,6 +1764,18 @@ try {
       const st = await projectStatus(id);
       if (!st) { send(404, { error: '没有这段对话' }); return true; }
       send(200, st);
+      return true;
+    }
+    // 「发布」页：要公开的各仓库本机导出克隆和 GitHub 上各到哪一版、正在导出没有（问 GitHub 慢，一分钟内的直接给上次的；?fresh=1 重问）
+    if (req.method === 'GET' && p === '/api/dev/release') {
+      const fresh = url.searchParams.get('fresh') === '1';
+      if (fresh || !releaseCache || now() - releaseCache.at > 60000) {
+        const root = path.dirname(selfDir);
+        const repos = [...new Set(findManifests(root).map(m => m.repo).filter(Boolean))];
+        releaseCache = await releaseStatus({ root, home, repos, alive });
+      }
+      const live = readLive(home, alive).export || null;
+      send(200, { ...releaseCache, export: { ...releaseCache.export, live: live ? { doing: live.doing || [], since: live.at || 0, steps: live.steps || [] } : null } });
       return true;
     }
     if (req.method === 'GET' && p === '/api/dev/test-tier') {
@@ -1830,8 +1858,6 @@ try {
     }
     if (req.method === 'POST' && p === '/api/dev/todos') {
       const b = await body();
-      // 配对设备（手机、平板）不带图：图是按电脑上的路径拷进对话的，手机能借这个看到 CatBox 以外的图；页面本来也不发图，只有本机的 Agent 带
-      if (remote && b && typeof b === 'object') delete b.images;
       const todos = await mutateTodo(b);
       if (!todos) { send(404, { error: '没有这段对话' }); return true; }
       const id = String(b?.id || 'catbox');
@@ -1861,19 +1887,23 @@ try {
       send(r.status || 200, r);
       return true;
     }
+    // 推送：配过对的手机、平板也能推（它们本来就能叫 Agent 跑 git push，拦着没用）。
+    // 推之前钩子要跑推送档测试（这份代码没整档测过时要跑很久），所以在后台推：点了马上回，推完发 commits 事件，进度看 GET
+    if (p === '/api/dev/push' && req.method === 'GET') { send(200, pushJob); return true; }
     if (req.method === 'POST' && p === '/api/dev/push') {
-      if (remote) { send(403, { ok: false, error: '只能在这台电脑上推送' }); return true; }
       // 试用版和测试另起的一套跟正在用的那份共用同一个仓库：在里面点（或测试乱点）不能把真仓库推出去
       if (process.env.CATBOX_STAGING) { send(403, { ok: false, error: '试用版不推送' }); return true; }
-      const repo = await repoRoot();
-      const resPush = await new Promise(resolve => {
-        execFile('git', ['-C', repo, 'push'], { timeout: 30000, maxBuffer: 4 << 20, windowsHide: true }, (e, out, err) => {
-          if (e) resolve({ ok: false, error: String(err || e.message || '推送失败').trim().slice(0, 300) });
-          else resolve({ ok: true, output: String(out || err || '').trim().slice(0, 300) });
+      if (!pushJob.running) {
+        const repo = await repoRoot();
+        pushJob = { running: true, at: now(), ok: null, error: '', output: '' };
+        events?.emit('commits');
+        execFile('git', ['-C', repo, 'push'], { timeout: PUSH_MAX_MS, maxBuffer: 16 << 20, windowsHide: true }, (e, out, err) => {
+          const tail = t => String(t || '').trim().slice(-300);
+          pushJob = e ? { running: false, at: pushJob.at, ok: false, error: pushError(err || e.message), output: '' } : { running: false, at: pushJob.at, ok: true, error: '', output: tail(out || err) };
+          events?.emit('commits');
         });
-      });
-      if (resPush.ok) events?.emit('commits');
-      send(resPush.ok ? 200 : 500, resPush);
+      }
+      send(200, { ok: true, ...pushJob });
       return true;
     }
     // 「设置 › 数据」：快照要备的个人数据各有多大（范围见 core/snapshot-plan.mjs）
@@ -1914,9 +1944,8 @@ try {
       });
       return true;
     }
-    // 「设置 › 备份与仓库」选备份存到哪（core/backup-target.mjs）：只在本机选，文件夹是这台电脑上的
+    // 「设置 › 备份与仓库」选备份存到哪（core/backup-target.mjs）：文件夹是这台电脑上的
     if (req.method === 'POST' && p === '/api/dev/backup-target') {
-      if (remote) { send(403, { error: '只能在这台电脑上选' }); return true; }
       if (process.env.CATBOX_STAGING) { send(403, { error: '试用版不改备份设置' }); return true; }
       if (!schedules) { send(500, { error: '定时任务没起来' }); return true; }
       const b = (await body()) || {};

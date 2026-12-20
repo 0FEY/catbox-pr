@@ -1,5 +1,5 @@
 // 上线长程：从这台电脑连别的电脑上的猫窝（手机、另一台电脑连进来走的就是这条路）：连得上、看得到列表和状态、界面打得开；
-// 在那边把一个睡着的按需服务叫起来、经 /svc/ 打开、再停掉、看状态跟着变；没配对的、只给本机的接口一律挡住。
+// 在那边把一个睡着的按需服务叫起来、经 /svc/ 打开、再停掉、看状态跟着变；没配对的一律挡住，配过对的跟本机一样。
 // 要先配对：在那台电脑「设置 › 设备」点「配对」，把地址交给 node platform/bin/release-test.mjs pair <地址>。没配过的跳过。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -21,20 +21,16 @@ for (const h of hosts) {
     assert.ok(r.json.computer, '报了电脑名');
   });
 
-  test(`${h.name}：没配对的一律挡住，只给本机的接口配了对也不给`, async () => {
+  test(`${h.name}：没配对的一律挡住，配过对的跟本机一样`, async () => {
     assert.equal((await request(h.base, '/api/tree', { pin: h.pin })).status, 403, '没凭据拿不到列表');
     assert.equal((await request(h.base, '/api/tree', { pin: h.pin, cookie: '0'.repeat(64) })).status, 403, '假凭据拿不到列表');
     const page = await request(h.base, '/', { pin: h.pin, headers: { Accept: 'text/html' } });
     assert.ok(page.status === 200 && !/"nodes"/.test(page.text), '没配对打开首页给配对页');
-    assert.notEqual((await go('/api/devices')).status, 200, '配过的设备列表只给本机');
-    assert.notEqual((await go('/api/devices/pair', { method: 'POST', body: {} })).status, 200, '拿配对地址只给本机');
-    assert.notEqual((await go('/api/devices/web')).status, 200, '网页版密码只给本机');
-    assert.notEqual((await go('/api/devices/web', { method: 'POST', body: { enabled: true } })).status, 200, '开关网页版只给本机');
+    assert.equal((await go('/api/devices')).status, 200, '配过对的也能看设备列表');
     const mode = await request(h.base, '/api/devices/auth-mode', { pin: h.pin });
     assert.equal(mode.status, 200, '登录页能查是否开启密码登录');
     assert.equal(typeof mode.json?.password, 'boolean');
     assert.equal((await request(h.base, '/api/devices/login', { method: 'POST', pin: h.pin, body: { password: 'wrong-password-0000' } })).status, 403, '错密码登录被挡住');
-    assert.notEqual((await go('/api/runs', { method: 'POST', body: { cmd: 'echo hi', id: 'catbox' } })).status, 200, '起临时进程只给本机');
     assert.equal((await go('/api/tree/add', { method: 'POST', body: {}, headers: { 'X-Catbox': '' } })).status, 403, '改东西要带本机标记');
   });
 

@@ -4,7 +4,7 @@
 //   google  —— OAuth 钥匙在 runtime/connections/google/（google-auth.mjs），GET /api/connections/token?id=google&scopes=photos 换临时令牌
 //   web     —— 网页登录（B站、抖音、视频号、小红书、YouTube 后台、TikTok）：登录态在桌面外壳的共享登录空间 WEB_PARTITION 里，
 //              外壳起来后把自己的本机口子报给这里（/api/connections/shell），查登录、弹登录窗、带登录态发请求（/api/connections/fetch）、退出都经外壳
-// 钥匙和令牌只给本机（127.0.0.1 明文口），配对设备那个口不给。
+// 配过对的设备跟本机一样能用钥匙和令牌（权限不分手机和电脑；没配对的进不来）。
 import { copyFile, mkdir, readFile } from 'node:fs/promises';
 import { readTarget } from './backup-target.mjs';
 import { existsSync } from 'node:fs';
@@ -43,7 +43,6 @@ export function parseDeclared(list) {
   return out;
 }
 
-const loopback = req => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket?.remoteAddress) && !req.socket?.encrypted;
 const hostOk = (u, domains) => { try { const h = new URL(u).hostname; return /^https:$/.test(new URL(u).protocol) && domains.some(d => h === d || h.endsWith(`.${d}`)); } catch { return false; } };
 
 export function createConnections({ home, chat = null, rootDir = '', legacyDirs = [], tree, skills, events, staging = false, dataDir = '', platformUses = platformUsesOf(dataDir), fetch: get = fetch, alerts = null } = {}) {
@@ -155,9 +154,6 @@ export function createConnections({ home, chat = null, rootDir = '', legacyDirs 
     const get_ = req.method === 'GET', post = req.method === 'POST';
     const answer = async job => { try { send(200, (await job()) || {}); } catch (e) { send(400, { error: String(e.message || e).slice(0, 300) }); } return true; };
     if (get_ && p === '/api/connections') return answer(async () => ({ list: await list() }));
-    // 以下只给本机
-    const local = loopback(req);
-    if (!local) { send(403, { error: '只给本机用' }); return true; }
     if (get_ && p === '/api/connections/token') {
       if (req.headers['x-catbox'] !== '1') { send(403, { error: '缺少本机请求标记' }); return true; }
       return answer(async () => {

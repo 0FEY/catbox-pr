@@ -1,14 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createClaudeDriver } from '../lib/agent/drivers/claude.mjs';
+import { fakeCommand } from './_fake.mjs';
 
 async function makeFakeClaude(dir) {
-  const script = path.join(dir, 'fake-claude.mjs');
-  await writeFile(script, `#!/usr/bin/env node
-import readline from 'node:readline';
+  // Windows 不能直接起脚本：fakeCommand 配一个同名 .cmd 转给 node
+  return fakeCommand(dir, 'fake-claude.mjs', `import readline from 'node:readline';
 const rl = readline.createInterface({ input: process.stdin });
 const out = o => process.stdout.write(JSON.stringify(o) + '\\n');
 let sent = false;
@@ -28,8 +28,6 @@ rl.on('line', line => {
   }
 });
 `);
-  await chmod(script, 0o755);
-  return script;
 }
 
 test('Claude 驱动：开启「每步先问」时工具调用发权限确认卡片，关闭时自动放行', async () => {

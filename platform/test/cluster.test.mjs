@@ -111,6 +111,12 @@ test('背景任务：带 talks=1 时，范围内正在跑或等你回答的对�
     assert.deepEqual(nodes.map(n => [n.id, n.busy, n.phase]), [['a', 'run', 'run'], ['a.x', 'ask', 'wait']]);
     const all = await c.snapshot('catbox', { talks: true });
     assert.deepEqual(all.nodes.map(n => n.id).sort(), ['a', 'a.x', 'b']);
+    // 前台停了、后台还在跑测试或等别的对话回话的（waits 给的）也列上，不带 busy；不带 talks=1 不列；waits 出错不影响
+    const w = createCluster({ tree, selfDir: self, claudeDir: path.join(top, 'claude'), ps, phases, waits: () => ['a.y', 'zz'] });
+    assert.deepEqual((await w.snapshot('a', { talks: true })).nodes.map(n => [n.id, n.busy, n.phase]), [['a', 'run', 'run'], ['a.x', 'ask', 'wait'], ['a.y', undefined, 'anchor']]);
+    assert.deepEqual((await w.snapshot('a')).nodes, []);
+    const bad = createCluster({ tree, selfDir: self, claudeDir: path.join(top, 'claude'), ps, phases, waits: () => { throw new Error('坏了'); } });
+    assert.equal((await bad.snapshot('a', { talks: true })).nodes.length, 2);
   } finally { await rm(top, { recursive: true, force: true }); }
 });
 

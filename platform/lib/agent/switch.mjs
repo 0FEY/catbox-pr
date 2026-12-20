@@ -182,11 +182,13 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
     const out = [];
     for (const a of await agents.names()) {
       const { models, efforts } = await agents.choices(a.id);
-      if (!models.length && a.builtin === false) {
+      // 拿不到模型清单的（自定义的，或装了但还没跑过一次、清单还没生成的，比如新装的 Codex）也列一项「默认」：
+      // 不然选单里没有这一家，这段明明在用它，输入框底下却落到排第一的那家、写「默认模型」
+      if (!models.length) {
         const key = `${a.id}:`;
         const isKeep = keep && keep.agent === a.id && !keep.model;
         if (includeHidden || !hidden.has(key) || isKeep) {
-          out.push({ agent: a.id, group: a.name || a.id, model: '', name: '默认', efforts: [] });
+          out.push({ agent: a.id, group: a.name || a.id, model: '', name: '默认', efforts: a.builtin === false ? [] : efforts || [] });
         }
         continue;
       }
@@ -327,7 +329,6 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
     }
     const answer = async run => { const j = (await body()) || {}; try { send(200, await run(j)); } catch (e) { send(400, { error: String(e.message || e).slice(0, 200) }); } return true; };
     if (p === '/api/agent/login' && req.method === 'POST') {
-      if (remote) { send(403, { error: '只能在这台电脑上登录' }); return true; }
       return answer(j => startLogin(String(j.agent || '')));
     }
     if (p === '/api/chat/model' && req.method === 'POST') return answer(j => choose(String(j.id || ''), { agent: String(j.agent || ''), model: String(j.model || ''), effort: String(j.effort || '') }));

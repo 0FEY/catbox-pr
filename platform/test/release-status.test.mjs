@@ -1,0 +1,103 @@
+// 发布状态（core/release.mjs）：版本号只认 v主.次.修订、下一版是最大的加 0.0.1；本机导出克隆和线上的关系（一致、导出了没发、本机提交没推、线上有本机没有的）；
+// 上次导出锁的哪个提交、之后 main 又多了几个；正在导出的从 tests-live.json 读
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { githubSlug, latestVersion, nextVersion, parseVersion, prepareClone, releaseStatus } from '../core/release.mjs';
+import { readFileSync } from 'node:fs';
+
+test('版本号：只认 v主.次.修订，下一版是所有仓库里最大的那个加 0.0.1，没有就从 v0.0.1 起', () => {
+  assert.deepEqual(parseVersion('v1.2.3'), [1, 2, 3]);
+  assert.equal(parseVersion('1.2.3'), null);
+  assert.equal(parseVersion('v1.2'), null);
+  assert.equal(latestVersion(['v0.0.9', 'v0.0.10', 'v0.1.0-rc', 'nightly']), 'v0.0.10');
+  assert.equal(nextVersion(['v0.0.9', 'v0.0.10']), 'v0.0.11');
+  assert.equal(nextVersion(['v0.2.0', 'v0.1.7']), 'v0.2.1');
+  assert.equal(nextVersion([]), 'v0.0.1');
+  assert.equal(githubSlug('https://github.com/someone/thing.git'), 'someone/thing');
+  assert.equal(githubSlug('git@github.com:someone/thing'), 'someone/thing');
+  assert.equal(githubSlug('/tmp/bare.git'), '');
+});
+
+const g = (dir, ...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } }).trim();
+
+test('本机导出克隆和线上：一致、导出了没发、本机提交没推、线上有本机没有的；锁定的提交和之后 main 多出来的', async () => {
+  const top = mkdtempSync(path.join(tmpdir(), 'release-status-'));
+  try {
+    const clones = path.join(top, 'oss'), home = path.join(top, 'home'), root = path.join(top, 'root');
+    mkdirSync(clones, { recursive: true }); mkdirSync(path.join(home, 'release'), { recursive: true }); mkdirSync(root);
+    // 四个仓库各一个裸仓库当 GitHub
+    for (const r of ['same', 'pending', 'ahead', 'behind']) {
+      const bare = path.join(top, `${r}.git`);
+      execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare]);
+      const dir = path.join(clones, r);
+      execFileSync('git', ['clone', '-q', bare, dir], { stdio: 'ignore' });
+      writeFileSync(path.join(dir, 'a.txt'), '1');
+      g(dir, 'add', '-A'); g(dir, 'commit', '-qm', 'v0.0.1'); g(dir, 'tag', '-a', 'v0.0.1', '-m', 'v0.0.1'); g(dir, 'push', '-q', 'origin', 'HEAD:main', 'v0.0.1');
+    }
+    writeFileSync(path.join(clones, 'pending', 'b.txt'), '2');
+    writeFileSync(path.join(clones, 'ahead', 'b.txt'), '2'); g(path.join(clones, 'ahead'), 'add', '-A'); g(path.join(clones, 'ahead'), 'commit', '-qm', 'x');
+    // 线上有别人合进来的提交
+    const other = path.join(top, 'other');
+    execFileSync('git', ['clone', '-q', path.join(top, 'behind.git'), other], { stdio: 'ignore' });
+    writeFileSync(path.join(other, 'c.txt'), '3'); g(other, 'add', '-A'); g(other, 'commit', '-qm', 'pr'); g(other, 'push', '-q', 'origin', 'HEAD:main');
+    // 私有总仓库：锁在第一个提交，之后又多了两个
+    g(root, 'init', '-q', '-b', 'main');
+    for (const n of ['1', '2', '3']) { writeFileSync(path.join(root, 'f'), n); g(root, 'add', '-A'); g(root, 'commit', '-qm', `c${n}`); }
+    const frozen = g(root, 'rev-parse', 'HEAD~2');
+    writeFileSync(path.join(home, 'release', 'state.json'), JSON.stringify({ commit: frozen, ok: true, at: 1 }));
+    writeFileSync(path.join(home, 'export-tests.json'), JSON.stringify({ runs: [{ at: 5, ok: false, failed: ['逐文件审查'], commit: frozen }] }));
+    writeFileSync(path.join(home, 'tests-live.json'), JSON.stringify({ export: { pid: process.pid, at: 7, doing: ['私人词'] } }));
+
+    const s = await releaseStatus({ root, home, repos: ['same', 'pending', 'ahead', 'behind', 'missing'], clones, gh: false, alive: pid => pid === process.pid });
+    const by = Object.fromEntries(s.repos.map(r => [r.name, r]));
+    assert.equal(by.same.sync, 'same');
+    assert.equal(by.pending.sync, 'pending');
+    assert.equal(by.pending.local.pending, 1);
+    assert.equal(by.ahead.sync, 'ahead');
+    assert.equal(by.behind.sync, 'behind');
+    assert.equal(by.missing.sync, 'none');
+    assert.equal(by.same.remote.version, 'v0.0.1');
+    assert.equal(by.same.local.version, 'v0.0.1');
+    assert.equal(by.same.local.atVersion, true);
+    assert.equal(by.ahead.local.atVersion, false);
+    assert.equal(s.next, 'v0.0.2');
+    assert.deepEqual({ commit: s.export.frozen.commit, ok: s.export.frozen.ok, subject: s.export.frozen.subject, mainAhead: s.export.frozen.mainAhead }, { commit: frozen, ok: true, subject: 'c1', mainAhead: 2 });
+    assert.deepEqual(s.export.last, { at: 5, ok: false, failed: ['逐文件审查'], partial: false, commit: frozen });
+    assert.deepEqual(s.export.live.doing, ['私人词']);
+  } finally { rmSync(top, { recursive: true, force: true }); }
+});
+
+test('发之前先跟线上合并：线上改了别的文件就合进来并报出来，同一处都改了停下报冲突，解决了再跑接着提交；没改动不推', () => {
+  const top = mkdtempSync(path.join(tmpdir(), 'release-merge-'));
+  try {
+    const bare = path.join(top, 'r.git'), dir = path.join(top, 'oss', 'r'), web = path.join(top, 'web');
+    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare]);
+    execFileSync('git', ['clone', '-q', bare, dir], { stdio: 'ignore' });
+    for (const d of [dir]) { g(d, 'config', 'user.name', 't'); g(d, 'config', 'user.email', 't@t'); }
+    writeFileSync(path.join(dir, 'a.txt'), 'a1\n'); writeFileSync(path.join(dir, 'b.txt'), 'b1\n');
+    g(dir, 'add', '-A'); g(dir, 'commit', '-qm', 'v0.0.1'); g(dir, 'push', '-q', 'origin', 'HEAD:main');
+    assert.deepEqual(prepareClone(dir, 'v0.0.2'), { push: false, online: [], conflicts: [] }, '没改动、线上也没变：不推');
+    // 在网页上改了 a.txt；这次导出改了 b.txt
+    execFileSync('git', ['clone', '-q', bare, web], { stdio: 'ignore' });
+    writeFileSync(path.join(web, 'a.txt'), 'a-web\n'); g(web, 'commit', '-qam', 'web'); g(web, 'push', '-q', 'origin', 'HEAD:main');
+    writeFileSync(path.join(dir, 'b.txt'), 'b2\n');
+    g(dir, 'fetch', '-q', 'origin');
+    assert.deepEqual(prepareClone(dir, 'v0.0.2'), { push: true, online: ['a.txt'], conflicts: [] });
+    assert.equal(readFileSync(path.join(dir, 'a.txt'), 'utf8'), 'a-web\n', '线上的改动留着');
+    assert.equal(readFileSync(path.join(dir, 'b.txt'), 'utf8'), 'b2\n', '这次导出的也在');
+    g(dir, 'push', '-q', 'origin', 'HEAD:main');
+    // 同一处两边都改了：停下报冲突
+    g(web, 'pull', '-q', '--no-rebase'); writeFileSync(path.join(web, 'b.txt'), 'b-web\n'); g(web, 'commit', '-qam', 'web2'); g(web, 'push', '-q', 'origin', 'HEAD:main');
+    writeFileSync(path.join(dir, 'b.txt'), 'b3\n');
+    g(dir, 'fetch', '-q', 'origin');
+    assert.deepEqual(prepareClone(dir, 'v0.0.3'), { push: false, online: ['b.txt'], conflicts: ['b.txt'] });
+    // 解决了（git add）再跑：把合并提交上，接着推
+    writeFileSync(path.join(dir, 'b.txt'), 'b3\n'); g(dir, 'add', 'b.txt');
+    assert.deepEqual(prepareClone(dir, 'v0.0.3'), { push: true, online: [], conflicts: [] });
+    assert.equal(g(dir, 'merge-base', '--is-ancestor', 'origin/main', 'HEAD'), '', '线上的提交都在本机历史里，推上去不用强推');
+  } finally { rmSync(top, { recursive: true, force: true }); }
+});

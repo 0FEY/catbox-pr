@@ -8,7 +8,9 @@
 //   node bin/test-log.mjs --tier <类> bug --title <问题> --status fixed|triage|todo [--detail <怎么出的、怎么修的>] [--commit <提交>]
 //   node bin/test-log.mjs --tier <类> finish [--note <收尾说明>]                   收尾（做完或用户喊停）
 //   node bin/test-log.mjs --tier <类> show                                     打印正在跑的这次
+//   node bin/test-log.mjs --tier <类> since                                    上一次收了尾的从哪个提交开始：打印时间、起点提交和从那以后的提交（优化上溯只到这里）
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { codeStamp, MANUAL_TIERS, testHome } from '../core/dev.mjs';
 import { readJson, writeJson } from '../lib/agent/jsonfile.mjs';
@@ -36,12 +38,13 @@ const tally = r => {
 const close = (r, note) => { tally(r); delete r.running; delete r.doing; if (note) r.note = note; };
 
 const chatId = process.env.CATBOX_EDIT_ID || '';
+const git = a => { try { return execFileSync('git', a, { cwd: plat, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }).trim(); } catch { return ''; } };
 const touch = r => { r.updatedAt = Date.now(); if (!r.chat && chatId) r.chat = chatId; };
 
 if (cmd === 'start') {
   if (cur) close(cur, '中断：开了新的一次');
   const stopWhen = val('stop').trim();
-  const r = { ...(stopWhen ? { stopWhen } : {}), at: Date.now(), updatedAt: Date.now(), ...(chatId ? { chat: chatId } : {}), stamp: codeStamp(plat), running: true, kind: tier.id, items: [], bugs: [], ok: true, pass: 0, fail: 0, skipped: 0, durationMs: 0, platform: process.platform };
+  const r = { ...(stopWhen ? { stopWhen } : {}), at: Date.now(), updatedAt: Date.now(), ...(chatId ? { chat: chatId } : {}), stamp: codeStamp(plat), head: git(['rev-parse', 'HEAD']), running: true, kind: tier.id, items: [], bugs: [], ok: true, pass: 0, fail: 0, skipped: 0, durationMs: 0, platform: process.platform };
   runs.unshift(r);
   if (runs.length > 30) runs.length = 30;
   console.log(`${what}开始：${r.at}`);
@@ -72,5 +75,14 @@ if (cmd === 'start') {
 } else if (cmd === 'show') {
   console.log(JSON.stringify(cur || null, null, 1));
   process.exit(0);
-} else die('用法见文件开头：start | now | item | bug | finish | show');
+} else if (cmd === 'since') {
+  // 上一次收了尾的（正在跑的这次不算）：起点是它开始时的提交；老记录没记就按开始时间在 main 上找
+  const last = runs.find(r => !r.running);
+  if (!last) { console.log(`还没做过${what}：上溯看最近一周的提交`); process.exit(0); }
+  const from = last.head || git(['rev-list', '-1', `--before=${new Date(last.at).toISOString()}`, 'HEAD']);
+  const log = from ? git(['log', '--no-merges', '--format=%h %s', `${from}..HEAD`]) : '';
+  console.log(`上一次${what}：${new Date(last.at).toLocaleString()}，起点提交 ${from ? from.slice(0, 9) : '找不到'}；从那以后 ${log ? log.split('\n').length : 0} 个提交`);
+  if (log) console.log(log.split('\n').map(l => l.length > 160 ? `${l.slice(0, 160)}…` : l).join('\n'));
+  process.exit(0);
+} else die('用法见文件开头：start | now | item | bug | finish | show | since');
 await writeJson(file, { runs });

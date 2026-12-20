@@ -115,7 +115,8 @@ test('界面健壮性：代码页推送不误切待办页，英文模式周/行/
     const pushBtn = page.locator('button', { hasText: '推送远端' });
     await pushBtn.waitFor();
     await pushBtn.click();
-    await page.locator('.todo-err', { hasText: '远端拒绝' }).waitFor();
+    await page.locator('.push-err', { hasText: '远端拒绝' }).waitFor();
+    assert.equal(await page.$eval('.push-err', e => getComputedStyle(e).borderTopLeftRadius), '0px', '卡片里的报错平铺，不套圆角框');
     assert.equal(await page.locator('text=不应该在代码页冒出来').count(), 0, '点击推送不能把代码页重画成待办页');
     assert.equal(await pushBtn.isDisabled(), false, '即使 /api/dev 失败，推送按钮也不能卡死在禁用状态');
 

@@ -1,4 +1,4 @@
-// 「开发」页面：代码、后台（在跑的 Agent、服务和临时进程）、数据库、日志、依赖（工具 + 技能）；view=todo 时是「系统 › 任务」：进行中、待办、待议，下面接定时（sched.js）。
+// 「开发」页面：代码、后台（在跑的 Agent、服务和临时进程）、数据库、日志、依赖（工具 + 技能）；view=todo 时是「系统 › 任务」：三栏——进行中、待办 / 待议、定时（sched.js）。
 import { mountSched } from './sched.js';
 import { createDeps } from './deps.js';
 import { parseTriage } from './triage.js';
@@ -77,7 +77,7 @@ let logLevel = 'all';
 let runErr = '';
 let runningDispatch = '';
 let pushing = false;
-let pushErr = '';
+let pushErr = null;
 
 // 看大图：弹窗一律交给外壳，盖在整个 App 上
 function showLightbox(src) {
@@ -519,9 +519,11 @@ async function openSwarm(picks) {
 }
 
 // —— 进行中：哪段对话在跑、在做哪件事、到第几步、跑了多久、后台的测试还要多久 ——
-// 在跑的对话（/api/cluster 的 busy）加上挂着执行中待办的对话，各取一份运行概况（/api/chat/waiting/detail?brief=1），页面看得见时每 2 秒一次
-const liveBox = el('div', 'live-runs');
-let liveDoing = [], liveTalks = new Map(), liveDetail = new Map(), liveTimer = 0, liveBusy = false;
+// 在跑的对话（/api/cluster?talks=1 列出的：前台在跑的带 busy，前台停了、后台还有命令、测试、子 Agent 或在等别的对话回话的也在）加上挂着执行中待办的对话，各取一份运行概况（/api/chat/waiting/detail?brief=1），页面看得见时每 2 秒一次
+// 「进行中」单独一栏（任务页三栏：进行中、待办 / 待议、定时），只建一次，待办重画时原样挂回去
+const liveGrp = el('section', 'group live-sec'), liveHead = el('div', 'gname'), liveBox = el('div', 'live-runs');
+liveGrp.append(liveHead, liveBox);
+let liveDoing = [], liveTalks = new Map(), liveDetail = new Map(), liveTimer = 0, liveBusy = false, liveLoaded = false;
 const clockOf = ms => { const s = Math.max(0, Math.floor((ms || 0) / 1000)); return s >= 3600 ? `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
 const minsOf = ms => { const m = Math.max(1, Math.round(ms / 60000)); return m >= 60 ? `${Math.floor(m / 60)} 小时 ${m % 60} 分钟` : `${m} 分钟`; };
 const BG_KIND = { test: '测试', job: '后台命令', agent: '子 Agent', relay: '等对话回话', wake: '定时回来', monitor: '后台命令' };
@@ -534,33 +536,32 @@ async function tickLive() {
     const j = await fetch(`/api/cluster?id=${encodeURIComponent(scopeId)}&talks=1`, { cache: 'no-store' }).then(r => r.json()).catch(() => null);
     if (!j) return;
     liveTalks = new Map((j.nodes || []).filter(n => n.kind === 'talk').map(n => [n.id, n]));
-    const ids = new Set([...[...liveTalks.values()].filter(n => n.busy).map(n => n.id), ...liveDoing.map(runChatOf)]);
+    const ids = new Set([...liveTalks.keys(), ...liveDoing.map(runChatOf)]);
     const got = await Promise.all([...ids].map(id => fetch(`/api/chat/waiting/detail?id=${encodeURIComponent(id)}&brief=1`, { cache: 'no-store' }).then(r => (r.ok ? r.json() : null)).catch(() => null).then(d => [id, d?.items || []])));
     liveDetail = new Map(got);
+    liveLoaded = true;
     drawLive();
   } finally { liveBusy = false; }
 }
 function startLive() { if (!liveTimer) { liveTimer = setInterval(() => void tickLive(), 2000); void tickLive(); } }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && activeTab === 'todo') void tickLive(); });
 function drawLive() {
-  const busyIds = [...liveTalks.values()].filter(n => n.busy).map(n => n.id);
   // 自己这段排最上面，下级按层级往下排（同一层照原来的顺序）
   const depth = id => (id === scopeId ? -1 : id.split('.').length);
-  const ids = [...new Set([...busyIds, ...liveDoing.map(runChatOf)])].map((id, i) => [id, i]).sort((a, b) => depth(a[0]) - depth(b[0]) || a[1] - b[1]).map(x => x[0]);
+  const ids = [...new Set([...liveTalks.keys(), ...liveDoing.map(runChatOf)])].map((id, i) => [id, i]).sort((a, b) => depth(a[0]) - depth(b[0]) || a[1] - b[1]).map(x => x[0]);
+  const left = el('span', 'gname-left');
+  left.append(el('span', '', '进行中'));
+  if (ids.length) { const db = el('span', 'doing-badge'); db.append(el('span', 'pulse-dot'), el('span', '', String(ids.length))); left.append(db); }
+  liveHead.replaceChildren(left);
   liveBox.replaceChildren();
-  if (ids.length) {
-    const sh = el('div', 'todo-subhead doing');
-    sh.append(el('span', 'pulse-dot'), el('span', '', `进行中 (${ids.length})`));
-    liveBox.append(sh);
-  }
+  // 第一次取回来之前转圈；取回来确实没有才写没有
+  if (!ids.length) liveBox.append(liveLoaded ? el('div', 'empty', '现在没有在跑的') : el('div', 'cb-loading inline'));
   for (const id of ids) liveBox.append(runCard(id));
-  const empty = liveBox.parentElement?.querySelector('.todo-empty');
-  if (empty) empty.hidden = ids.length > 0;
 }
 function runCard(id) {
   const node = liveTalks.get(id), items = liveDetail.get(id) || [], todos = liveDoing.filter(it => runChatOf(it) === id);
   const fg = items.find(x => x.kind === 'fg'), bg = items.filter(x => x.kind !== 'fg');
-  const known = liveDetail.has(id), running = !!node?.busy || !!fg || bg.length > 0;
+  const known = liveDetail.has(id), running = !!node || !!fg || bg.length > 0;
   const card = el('div', `run-card${running || !known ? '' : ' stale'}`);
   card.dataset.chat = id;
   // 头一行：哪段对话 · 哪家 Agent · 跑了多久（停了的写「对话已停」）
@@ -634,15 +635,10 @@ function drawTodoPanel(body, items) {
   const grp = el('section', 'group');
   const head = el('div', 'gname');
   const left = el('span', 'gname-left');
-  left.append(el('span', '', '任务'));
-  if (doing.length) {
-    const db = el('span', 'doing-badge');
-    db.append(el('span', 'pulse-dot'), el('span', '', `进行中 ${doing.length}`));
-    left.append(db);
-  }
+  left.append(el('span', '', '待办 / 待议'));
   if (open.length) left.append(el('small', '', `待办 ${open.length}`));
   if (triage.length) left.append(el('small', '', `待议 ${triage.length}`));
-  if (!doing.length && !openAll.length && done.length) left.append(el('small', '', `已完成 ${done.length}`));
+  if (!openAll.length && done.length) left.append(el('small', '', `已完成 ${done.length}`));
 
   const right = el('span', 'gname-right');
   if (done.length) {
@@ -721,19 +717,17 @@ function drawTodoPanel(body, items) {
     grp.append(r);
   }
 
-  // 进行中：按对话一张卡，实时画（见 drawLive），待办重画时原样挂回去
+  // 进行中：上面单独一栏，按对话一张卡，实时画（见 drawLive）
   liveDoing = doing;
-  grp.append(liveBox);
+  body.append(liveGrp);
   drawLive();
   startLive();
-  if (!items.length) {
-    const empty = el('div', 'empty todo-empty', '还没有任务');
-    empty.hidden = liveBox.childElementCount > 0;
-    grp.append(empty);
+  if (!openAll.length && !done.length) {
+    grp.append(el('div', 'empty todo-empty', '还没有待办'));
     body.append(grp);
     return;
   }
-  const sections = (open.length ? 1 : 0) + (triage.length ? 1 : 0) + (done.length ? 1 : 0) + (liveBox.childElementCount ? 1 : 0);
+  const sections = (open.length ? 1 : 0) + (triage.length ? 1 : 0) + (done.length ? 1 : 0);
 
   // 待办的一行：能勾选执行，右边是多久前、转待议、删除；带过小讨论记录的折成一行可展开
   const openRow = it => {
@@ -938,26 +932,37 @@ function appendCommitsSection(body, j) {
   left.append(el('span', '', '提交历史'), el('small', '', metaParts.join(' · ')));
 
   const right = el('span', 'gname-right');
-  if (p.commits > 0) {
-    const pushBtn = el('button', 'btn main sm', pushing ? '推送中…' : '推送远端');
-    if (!pushing) pushBtn.append(` (${p.commits})`);   // 个数单独一段，「推送远端」整句才翻得到
+  // 推送在服务端后台跑（钩子先跑推送档测试，可能要很久）：照服务端给的 push 状态画，推完它发 commits 事件再重画
+  const job = j.push || {};
+  const busyPush = pushing || !!job.running;
+  if (job.running) pushErr = null;   // 又在推了：上一回的失败不再挂着
+  if (p.commits > 0 || busyPush) {
+    const pushBtn = el('button', 'btn main sm', busyPush ? '推送中…' : '推送远端');
+    if (!busyPush) pushBtn.append(` (${p.commits})`);   // 个数单独一段，「推送远端」整句才翻得到
     pushBtn.type = 'button';
-    pushBtn.disabled = pushing;
+    pushBtn.disabled = busyPush;
     pushBtn.onclick = async () => {
-      if (pushing) return;
+      if (pushing || job.running) return;
       pushing = true;
-      pushErr = '';
+      pushErr = null;
       drawTests(lastData);
       const r = await post('/api/dev/push', {}).catch(e => ({ ok: false, error: e.message }));
       pushing = false;
-      if (!r?.ok) pushErr = r?.error || '推送失败';
+      if (!r?.ok) pushErr = r?.error || '';
       await refreshDevPartial('commits');
     };
     right.append(pushBtn);
   }
   ch.append(left, right);
   cg.append(ch);
-  if (pushErr) cg.append(el('div', 'todo-err', pushErr));
+  const pushMsg = busyPush ? null : pushErr ?? (job.ok === false ? job.error : null);
+  if (pushMsg != null) {   // 卡片里平铺一行，不再套圆角框；「推送失败」单独一段好翻译，后面是原因（钩子里哪条没过）
+    const row = el('div', 'push-err');
+    row.append(el('b', '', '推送失败'));
+    if (pushMsg) row.append(el('span', '', pushMsg));
+    cg.append(row);
+  }
+  if (job.running) cg.append(el('div', 'push-note', '推送前先跑推送档测试，这一版没整档测过时要跑一阵；推完自己刷新'));
   const list = j.recent || [];
   if (!list.length) {
     cg.append(el('div', 'empty', '暂无提交记录'));

@@ -74,9 +74,12 @@
   function paceColor(w, key) {
     const base = `oklch(0.72 0.17 ${paceHue(w, key)})`;
     const left = Math.max(0, Math.min(100, Number(w.left) || 0)), r = left > 0 ? paceRatio(w, key) : null;
-    if (r == null || r <= 1) return base;
-    if (r >= 2) return PLENTY;
-    return `color-mix(in oklab, ${PLENTY} ${Math.round((r - 1) * 100)}%, ${base})`;
+    if (r == null) return base;
+    // 按取整后的百分比判：差一点点到 1 或 2 的（时间走了几毫秒）不画成「混 0%」「混 100%」
+    const pct = Math.round((r - 1) * 100);
+    if (pct <= 0) return base;
+    if (pct >= 100) return PLENTY;
+    return `color-mix(in oklab, ${PLENTY} ${pct}%, ${base})`;
   }
   function ringsOf(windows) {
     const img = (windows || []).find(x => x.key === 'image');

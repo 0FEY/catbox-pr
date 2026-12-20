@@ -19,7 +19,7 @@ const [name, ...flags] = process.argv.slice(2);
 if (!name || name.startsWith('-')) { console.error('用法：worktree-done.mjs <名> [--no-merge] [--no-test]'); process.exit(2); }
 const wt = path.join(main, '.worktrees', name);
 if (!existsSync(wt)) { console.error(`没有这个工作树：${wt}`); process.exit(1); }
-const git = (...a) => execFileSync('git', ['-C', main, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+const git = (...a) => execFileSync('git', ['-C', main, '-c', 'core.quotePath=false', ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const real = p => { try { return realpathSync(p); } catch { return p; } };
 const norm = p => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '');
 const wtReal = real(wt), wtN = norm(wt), wtRealN = norm(wtReal);

@@ -74,6 +74,17 @@ test('自定义第三方 Agent（无预置模型清单）在 catalog() 中保留
   assert.ok(!saved.imageAgents.includes(null) && !saved.imageAgents.includes(1));
 });
 
+test('装了但还拿不到模型清单的 Agent（新装还没跑过的 Codex）也列一项「默认」：这段用它时输入框底下写它，不落到排第一的那家', async () => {
+  const { createSwitch } = await import('../lib/agent/switch.mjs');
+  let cfg = { current: 'codex' };
+  const store = { read: async () => cfg, write: async v => { cfg = v; } };
+  const agents = createAgents({ store, has: a => ['claude', 'codex'].includes(a.bin), models: async () => ({}) });
+  const sw = createSwitch({ agents, edit: { dir: async () => '/tmp', agent: async () => '', tune: async () => ({}), setAgent: async () => {}, setTune: async () => {}, handoff: async () => '' }, open: async () => [], close: async () => {}, reopen: async () => {} });
+  const codex = (await sw.catalog()).filter(x => x.agent === 'codex');
+  assert.deepEqual(codex.map(x => [x.model, x.name, x.group]), [['', '默认', 'Codex']]);
+  assert.ok(codex[0].efforts.includes('high'), '强度照这家的能选');
+});
+
 const FAKE = [{ id: 'a1', bin: 'fake-a1', acp: ['acp'] }, { id: 'a2', bin: 'fake-a2', acp: ['acp'] }];
 test('没装的 ACP Agent 给空模型清单（不去起它），装了的问它', async () => {
   const asked = [];

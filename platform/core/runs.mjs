@@ -256,8 +256,6 @@ export function createRuns({
     }
     if (req.method === 'GET' && p === '/api/runs/log') return answer(async () => ({ text: await tail(url.searchParams.get('id') || '') }));
     if (req.method !== 'POST') return false;
-    // 起命令、认领、杀本机残留进程只给本机（配对的手机能停登记的临时进程，不能起或杀宿主残留）
-    if (remote && (p === '/api/runs' || p === '/api/runs/adopt' || p === '/api/runs/kill')) { send(403, { error: '只能在本机操作' }); return true; }
     if (p === '/api/runs/kill' && process.env.CATBOX_STAGING) { send(403, { error: '试用版不停本机残留进程' }); return true; }
     const j = await body();
     if (p === '/api/runs') return answer(() => startQ(j));

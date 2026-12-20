@@ -9,6 +9,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { chatAgentsFile, ensureChatAgents } from '../core/chat-agents.mjs';
+// 迁移脚本的备份照原来的绝对路径摆（Windows 盘符变成一层目录）
+const bakOf = (dir, file) => { const { root } = path.parse(file); return path.join(dir, root.replace(/[:\\/]/g, ''), file.slice(root.length)); };
 
 const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const run = promisify(execFile);
@@ -71,8 +73,8 @@ test('迁移：默认空跑不动文件；--write 挪到该放的地方、改 do
     assert.equal(await readFile(path.join(repo, '.catbox', 'AGENTS.md'), 'utf8'), '# 仓库\n\n见 docs/a.md\n', '.catbox/ 里的 docs/ 路径照旧');
     assert.ok(existsSync(path.join(far, '.catbox', 'AGENTS.md')), 'roots.json 里登记在外面的也挪');
     for (const d of [chats, plain, linked, merged, repo, far]) assert.equal(existsSync(path.join(d, '.catbox', 'context.md')), false);
-    assert.equal(await readFile(path.join(bak, path.relative('/', path.join(merged, 'AGENTS.md'))), 'utf8'), '# 合并\n\n已有的规矩\n', '合并前原样备份');
-    assert.match((await cli()).stdout, /空跑：要改 0 段/, '再跑没有要改的');
+    assert.equal(await readFile(bakOf(bak, path.join(merged, 'AGENTS.md')), 'utf8'), '# 合并\n\n已有的规矩\n', '合并前原样备份');
+    assert.match((await cli()).stdout, /没有要改的对话/, '再跑没有要改的');
   } finally { await rm(top, { recursive: true, force: true }); }
 });
 
@@ -88,6 +90,12 @@ test('迁移：对话总目录可由 CATBOX_CHATS 环境变量给，不传 --cha
     assert.match((await cli()).stdout, /空跑：要改 1 段/, '认 CATBOX_CHATS 指向的目录');
     assert.match((await cli('--write')).stdout, /改了 1 段/);
     assert.equal(await readFile(path.join(one, 'AGENTS.md'), 'utf8'), '# 甲\n');
+    // 再跑一遍：一段都没得改，不提备份、也不建备份目录
+    await rm(bak, { recursive: true, force: true });
+    const again = (await cli('--write')).stdout;
+    assert.match(again, /没有要改的对话/);
+    assert.doesNotMatch(again, /备份/);
+    assert.equal(existsSync(bak), false);
   } finally { await rm(top, { recursive: true, force: true }); }
 });
 

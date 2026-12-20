@@ -17,7 +17,7 @@ function row(t) {
   if (t.install.how === 'auto') {
     const b = el('button', '', t.state === 'running' ? '正在装' : t.state === 'failed' ? '重试' : '安装');
     b.type = 'button'; b.disabled = t.state === 'running';
-    // 没装起来（手机上点的只能在电脑上装、连不上）：按钮回到「重试」，下面写为什么
+    // 没装起来（装失败、连不上）：按钮回到「重试」，下面写为什么
     b.onclick = async () => {
       b.disabled = true; b.textContent = '正在装'; why.hidden = true;
       const r = await post('/api/tools/install', { id: t.id });

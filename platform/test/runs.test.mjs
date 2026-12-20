@@ -131,20 +131,6 @@ test('临时进程：进程号被系统复用给了别的程序就不收它，�
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test('起和认领只给本机：配对的手机只能停', async () => {
-  const home = mkdtempSync(path.join(tmpdir(), 'catbox-runs-'));
-  try {
-    const runs = createRuns({ home, tree: { nodes: async () => [] }, rootDir: home, rows: async () => [], cwds: async () => new Map(), listeners: async () => new Map() });
-    let code = 0;
-    const send = c => { code = c; };
-    await runs.handle({ req: { method: 'POST' }, url: new URL('http://x/api/runs'), send, body: async () => ({ command: 'true' }), remote: true });
-    assert.equal(code, 403);
-    await runs.handle({ req: { method: 'POST' }, url: new URL('http://x/api/runs/adopt'), send, body: async () => ({ pid: process.pid }), remote: true });
-    assert.equal(code, 403);
-    assert.deepEqual(await runs.list(), []);
-  } finally { rmSync(home, { recursive: true, force: true }); }
-});
-
 test('写给 Agent 的技能说明和平台脚本里没有 nohup / & 甩后台（一律用 catbox-run）', () => {
   const root = path.resolve(here, '..', '..'), bad = [];
   const files = [];

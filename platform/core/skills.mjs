@@ -603,7 +603,6 @@ export function createSkills({ skillsDir, templatesDir = '', selfDir = '', bundl
       return true;
     }
     if (req.method === 'POST' && p === '/api/about/readme') {
-      if (remote) { send(403, { error: '只给本机用' }); return true; }
       if (process.env.CATBOX_STAGING) { send(403, { error: '试用版不改说明' }); return true; }
       try {
         const j = (await body()) || {};
@@ -652,13 +651,11 @@ export function createSkills({ skillsDir, templatesDir = '', selfDir = '', bundl
       return true;
     }
     if (req.method === 'POST' && p === '/api/skills/sync') {
-      if (remote) { send(403, { error: '只能在这台电脑上同步' }); return true; }
       if (process.env.CATBOX_STAGING) { send(403, { error: '试用版不同步共用的东西' }); return true; }
       send(200, await sync()); return true;
     }
-    // 试用版和测试另起的一套用的是同一份全局技能：不在里面删（删了正在用的那份也没了）；也不给远端配对设备删
+    // 试用版和测试另起的一套用的是同一份全局技能：不在里面删（删了正在用的那份也没了）；配过对的设备跟电脑权限一样，能删
     if (req.method === 'POST' && p === '/api/skills/remove') {
-      if (remote) { send(403, { error: '只能在这台电脑上删' }); return true; }
       if (process.env.CATBOX_STAGING) { send(403, { error: '试用版不删共用的东西' }); return true; }
       send(200, await remove(String((await body()).id || ''))); return true;
     }

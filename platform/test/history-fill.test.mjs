@@ -82,7 +82,7 @@ test('跨 Agent 对话重启/清缓存后仍保住完整历史；会话丢失与
     await writeFile(path.join(home, 'roots.json'), JSON.stringify([{ id: 'proj', dir: proj }]));
     const tree = createTree({ home, self: { id: 'catbox', dir: self, name: '平台' } });
     let storeData = null;
-    const agents = createAgents({ store: { read: async f => storeData ?? f, write: async v => { storeData = v; } }, workDir: home, models: async () => ({}), present: () => true });
+    const agents = createAgents({ store: { read: async f => storeData ?? f, write: async v => { storeData = v; } }, workDir: home, models: async () => ({}), has: () => true });
     const chats = createChats({ file: path.join(home, 'chats.json'), tree, agents });
 
     // 1. 会话丢失（lost）或换新编号都不应推进 clearedAt

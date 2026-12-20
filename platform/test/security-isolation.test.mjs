@@ -53,7 +53,7 @@ test('安全：/term/api/quit 禁止经主服务代理转发，不触达对话�
   }
 });
 
-test('安全：远端设备不能改 Agent 命令、触发本机登录或执行宿主危险写操作', async () => {
+test('配过对的设备能改 Agent 命令；试用版不碰宿主（全局技能、残留进程、备份目标、模板服务）', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'cb-sec-'));
   try {
     let saved = { current: 'claude', overrides: {}, custom: [] };
@@ -62,15 +62,10 @@ test('安全：远端设备不能改 Agent 命令、触发本机登录或执行�
       has: () => true,
       models: async () => ({}),
     });
-    const rCmd = await call(agents, { pathname: '/api/agents', body: { overrides: { claude: 'evil' } }, remote: true });
-    assert.equal(rCmd.status, 403);
-    const rImgCmd = await call(agents, { pathname: '/api/agents', body: { imageOverrides: { codex: 'evil' } }, remote: true });
-    assert.equal(rImgCmd.status, 403);
-    const rCustom = await call(agents, { pathname: '/api/agents', body: { custom: [{ id: 'x', command: 'evil' }] }, remote: true });
-    assert.equal(rCustom.status, 403);
-    const rSafe = await call(agents, { pathname: '/api/agents', body: { askBeforeAct: true }, remote: true });
-    assert.equal(rSafe.status, 200);
-    assert.equal(saved.askBeforeAct, true);
+    // 配过对的设备跟本机一样能改 Agent 命令
+    const rCmd = await call(agents, { pathname: '/api/agents', body: { overrides: { claude: 'my-claude' } }, remote: true });
+    assert.equal(rCmd.status, 200);
+    assert.equal(saved.overrides.claude, 'my-claude');
 
     const sw = createSwitch({
       agents,
@@ -79,22 +74,15 @@ test('安全：远端设备不能改 Agent 命令、触发本机登录或执行�
       dir: path.join(dir, 'handoffs'),
       usage: { forModel: async () => [], authNeeded: async () => false },
     });
-    const rLogin = await call(sw, { pathname: '/api/agent/login', body: { agent: 'claude' }, remote: true });
-    assert.equal(rLogin.status, 403);
 
     const tree = { nodes: async () => [{ id: 'catbox', name: '猫窝', dir, services: [] }], find: async () => ({ id: 'catbox', name: '猫窝', dir, services: [] }), trail: async () => [] };
     const skills = createSkills({ tree, skillsDir: path.join(dir, 'skills'), tplDir: path.join(dir, 'tpls'), rootDir: dir });
-    assert.equal((await call(skills, { pathname: '/api/skills/remove', body: { id: 'foo' }, remote: true })).status, 403);
-    assert.equal((await call(skills, { pathname: '/api/skills/sync', remote: true })).status, 403);
 
     const inv = createInventory({ home: dir, tree, toolsDir: path.join(dir, 'tools') });
-    assert.equal((await call(inv, { pathname: '/api/inventory/trash', body: { path: '/tmp/a' }, remote: true })).status, 403);
 
     const runs = createRuns({ home: dir, tree, rootDir: dir });
-    assert.equal((await call(runs, { pathname: '/api/runs/kill', body: { pid: 999999 }, remote: true })).status, 403);
 
     const dev = createDev({ home: dir, dataDir: dir, tree, selfDir: dir });
-    assert.equal((await call(dev, { pathname: '/api/dev/push', remote: true })).status, 403);
 
     // 试用版隔离：CATBOX_STAGING 下不准同步全局技能、杀宿主残留、改备份目标、停模板服务
     const prevStaging = process.env.CATBOX_STAGING;
@@ -109,7 +97,6 @@ test('安全：远端设备不能改 Agent 命令、触发本机登录或执行�
     }
 
     const procs = createProcs({ home: dir, tree, canStart: false });
-    assert.equal((await call(procs, { method: 'GET', pathname: '/api/procs/quit', remote: true })).status, 403);
     await assert.rejects(() => procs.stop('catbox', 'svc'), /试用版不停模板服务/);
   } finally {
     await rm(dir, { recursive: true, force: true });

@@ -195,11 +195,8 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
     await change(st => { const s = st[keyOf(owner, id)]; if (s) { s.next = 0; s.when = ''; } });
     return { id };
   }
-  // 刚删的任务记 10 分钟（键 → 命令）：配对的设备删了带命令的任务，点「撤销」放回原样的命令也认
-  const removed = new Map();
   async function removeNow(owner, id) {
     const { n, t } = await find(owner, id);
-    if (t?.command) removed.set(keyOf(owner, id), { command: String(t.command).trim(), at: now() });
     await stop(owner, id).catch(() => {});
     await writeTasks(n, (await tasksToWrite(n)).filter(x => x.id !== id));
     await change(st => { delete st[keyOf(owner, id)]; });
@@ -391,14 +388,6 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
       if (req.method !== 'POST') return false;
       const j = await body(), owner = String(j.owner || ''), id = String(j.id || '');
       if (p === '/api/schedules/save') {
-        // 跑命令的定时任务只能在本机写：配对的手机能改时间、开关，不能新写或改命令
-        const command = String(j.task?.command || '').trim();
-        if (remote && command) {
-          const n = await tree.find(owner), had = n ? (await tasksOf(n)).find(x => x.id === j.task?.id) : null;
-          const gone = removed.get(keyOf(owner, String(j.task?.id || ''))), undo = !had && gone && now() - gone.at < 10 * 60000 && gone.command === command;
-          if (!undo && String(had?.command || '').trim() !== command) { send(403, { error: '只能在本机写命令' }); return true; }
-          if (undo) removed.delete(keyOf(owner, String(j.task?.id || '')));
-        }
         send(200, await save(owner, j.task || {}));
       }
       else if (p === '/api/schedules/remove') { await remove(owner, id); send(200, {}); }

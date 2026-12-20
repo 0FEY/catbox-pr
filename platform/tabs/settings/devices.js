@@ -1,4 +1,4 @@
-// 设置 › 连接 › 设备：配过对的手机、平板、别的电脑，和「连一台新的」配对面板（只在本机打开时有）。
+// 设置 › 连接 › 设备：配过对的手机、平板、别的电脑，和「连一台新的」配对面板。
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const post = (u, data = {}) => fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify(data) }).catch(e => { throw e instanceof TypeError ? new Error('没连上，稍后再试') : e; }).then(async r => { const j = await r.json().catch(() => null); return r.ok ? j : { ...(j && typeof j === 'object' ? j : {}), ok: false, error: j?.error || '没连上，稍后再试' }; });

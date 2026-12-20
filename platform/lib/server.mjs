@@ -116,25 +116,25 @@ export function createPlatform({ devices, term, svc = null, handlers = [], files
       }
       // 本机项目服务反向代理（/svc/<端口>/… 及来自它的同源子资源）：让手机和外网配对设备直接打开各项目界面
       if (!outside && svc?.match(req, url)) return await svc(req, res, url);
-      // 设备配对与网页版访问密码只在本机管：拿一次性地址、查看/开关/重置网页密码、看配过的、移除
+      // 设备配对与网页版访问密码：拿一次性地址、查看/开关/重置网页密码、看配过的、移除（配过对的设备跟本机一样能管）
       const webUrls = () => (tls ? [...new Set([...hosts(), ...reachHosts()])].map(h => `https://${h}:${sitePort}/`) : []);
-      if (!remote && url.pathname === '/api/devices/web' && req.method === 'GET') {
+      if (url.pathname === '/api/devices/web' && req.method === 'GET') {
         const info = devices.webInfo ? await devices.webInfo() : { enabled: false, password: '', at: 0 };
         return send(200, { ...info, urls: webUrls(), name: computerName() });
       }
-      if (!remote && url.pathname === '/api/devices/web' && req.method === 'POST' && req.headers['x-catbox'] === '1') {
+      if (url.pathname === '/api/devices/web' && req.method === 'POST' && req.headers['x-catbox'] === '1') {
         if (!devices.setWeb) return send(400, { error: '不支持网页版密码' });
         const j = await body();
         const info = await devices.setWeb({ ...(typeof j.enabled === 'boolean' ? { enabled: j.enabled } : {}), reset: !!j.reset, ...(typeof j.password === 'string' ? { password: j.password } : {}) });
         return send(200, { ...info, urls: webUrls(), name: computerName() });
       }
-      if (!remote && url.pathname === '/api/devices' && req.method === 'GET') return send(200, { devices: await devices.list() });
-      if (!remote && url.pathname === '/api/devices/pair' && req.method === 'POST' && req.headers['x-catbox'] === '1') {
+      if (url.pathname === '/api/devices' && req.method === 'GET') return send(200, { devices: await devices.list() });
+      if (url.pathname === '/api/devices/pair' && req.method === 'POST' && req.headers['x-catbox'] === '1') {
         const code = devices.newCode();
         const pin = tls?.cert ? createHash('sha256').update(new X509Certificate(tls.cert).raw).digest('hex') : '';
         return send(200, { links: tls ? [...new Set([...hosts(), ...reachHosts()])].map(h => `https://${h}:${sitePort}/p/${code}`) : [], pin, digits: devices.pinOf(code), name: computerName() });
       }
-      if (!remote && url.pathname === '/api/devices/remove' && req.method === 'POST' && req.headers['x-catbox'] === '1') return send(200, { removed: await devices.remove(String((await body()).id || '')) });
+      if (url.pathname === '/api/devices/remove' && req.method === 'POST' && req.headers['x-catbox'] === '1') return send(200, { removed: await devices.remove(String((await body()).id || '')) });
       if (req.method !== 'GET' && req.headers.origin) {
         let ok = false;
         try {
@@ -145,7 +145,7 @@ export function createPlatform({ devices, term, svc = null, handlers = [], files
         if (!ok) return send(403, { error: '来源不对' });
       }
       if (req.method === 'POST' && req.headers['x-catbox'] !== '1') return send(403, { error: '缺少本机请求标记' });
-      // remote：从外网口（4502）来的，到这里已经是配对过的设备；只能在本机做的事（起命令）按它挡
+      // remote：从外网口（4502）来的，到这里已经是配对过的设备；权限跟本机一样，不再按它挡
       const ctx = { req, res, url, send, body, remote };
       for (const h of handlers) if (await h(ctx)) return;
       if (req.method !== 'GET') return send(405, { error: '不支持的方法' });

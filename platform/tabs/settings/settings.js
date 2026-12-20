@@ -1,4 +1,4 @@
-// 设置页四个 Tab：通用（皮肤/语言）、Agent（对话模型勾选 + 生图模型选择）、连接（设备——只在本机打开时有、备份与仓库、各平台账号）、数据（本地需要备份的数据各多大）。
+// 设置页四个 Tab：通用（皮肤/语言）、Agent（对话模型勾选 + 生图模型选择）、连接（设备、网页版、备份与仓库、各平台账号）、数据（本地需要备份的数据各多大）。
 import { drawDevices } from './devices.js';
 import { drawWebAccess } from './web-access.js';
 import { drawHosts } from './hosts.js';
@@ -15,8 +15,8 @@ const wire = new BroadcastChannel('catbox-theme');
 const system = matchMedia('(prefers-color-scheme: dark)');
 
 let activeTab = (() => { try { return localStorage.getItem('catbox-settings-tab') || 'general'; } catch { return 'general'; } })();
-// 设备只能在这台电脑上管（配对码、移除），从手机平板打开的不给
-const canDevices = location.protocol !== 'https:';
+// 配过对的手机、平板跟电脑权限一样：设备、网页版、连接都能管。只有 Google 授权例外——谷歌授权完跳回电脑本机地址，手机上走不通
+const onPhone = location.protocol === 'https:';
 if (activeTab === 'devices') activeTab = 'conn';
 // 地址带 #conn 之类直接打开那个页签（别的页面让用户来授权、登录时用）
 if (['general', 'agent', 'conn', 'data'].includes(location.hash.slice(1))) activeTab = location.hash.slice(1);
@@ -44,7 +44,7 @@ function syncTabs() {
   $('pane-conn').hidden = activeTab !== 'conn';
   $('pane-data').hidden = activeTab !== 'data';
   if (activeTab === 'data') void drawData();
-  if (activeTab === 'conn') { void drawHosts(); if (canDevices) { void drawWebAccess(); void drawDevices(); } }
+  if (activeTab === 'conn') { void drawHosts(); void drawWebAccess(); void drawDevices(); }
 }
 window.addEventListener('message', e => {
   if (e.data?.catbox === 'settings-tab' && ['general', 'agent', 'conn', 'data'].includes(e.data.tab)) {
@@ -53,8 +53,6 @@ window.addEventListener('message', e => {
     syncTabs();
   }
 });
-$('sec-web').hidden = !canDevices;
-$('sec-devices').hidden = !canDevices;
 
 $('subtabs').addEventListener('click', e => {
   const b = e.target.closest('button[data-tab]');
@@ -384,22 +382,21 @@ function drawConnections() {
     }
     const acts = el('div', 'int-acts');
     const button = (label, fn) => { const btn = el('button', 'int-btn', label); btn.type = 'button'; btn.onclick = () => fn(btn); acts.append(btn); return btn; };
-    // 授权、登录、删除连接只能在这台电脑上做（接口只给本机）：配对的手机、平板上不放这几个按钮
-    if (canDevices && c.kind === 'google' && !c.connected) button('授权', async btn => {
+    if (!onPhone && c.kind === 'google' && !c.connected) button('授权', async btn => {
       btn.disabled = true;
       const res = await post('/api/connections/login', { id: c.id }).catch(() => null);
       btn.disabled = false;
       if (res?.url) window.open(res.url, '_blank');
       else failed(info, res);
     });
-    if (canDevices && c.kind === 'web' && !c.unknown && !c.connected) button('登录', async btn => {
+    if (c.kind === 'web' && !c.unknown && !c.connected) button('登录', async btn => {
       btn.disabled = true;
       const res = await post('/api/connections/login', { id: c.id }).catch(() => null);
       if (res?.handed) { btn.textContent = '已交给对话'; setTimeout(() => { if (btn.isConnected) { btn.disabled = false; btn.textContent = '登录'; } }, 4000); return; }
       if (!res || res.error) { btn.disabled = false; failed(info, res); return; }
       setTimeout(() => { btn.disabled = false; }, 1500);
     });
-    if (canDevices && c.removable) button('删除', async btn => {
+    if (c.removable) button('删除', async btn => {
       // 已连接的都能删；还有项目在用的，第二下写明「在用」再确认
       if (!btn.classList.contains('sure')) { btn.classList.add('sure'); btn.textContent = c.users.length ? '在用，确认删除' : '确认删除'; setTimeout(() => { if (btn.isConnected) { btn.classList.remove('sure'); btn.textContent = '删除'; } }, 4000); return; }
       btn.disabled = true;
@@ -413,7 +410,7 @@ function drawConnections() {
   }
 }
 const onConnEvent = async () => { const [, ig] = await Promise.all([loadConns(), fetch('/api/dev/integrations').then(r => r.json()).catch(() => null)]); if (ig) integrations = ig; drawConnections(); drawIntegrations(); };
-const onDevices = () => { if (canDevices && activeTab === 'conn') { void drawWebAccess(); void drawDevices(); } };
+const onDevices = () => { if (activeTab === 'conn') { void drawWebAccess(); void drawDevices(); } };
 // 存储：通用里一个按钮，点开在整个 App 上弹出
 // 存储旁边先写 CatBox 一共占了多大（和弹窗里「下面这些占」同一个数），算不出来就不写
 const bytes = n => (n >= 1073741824 ? `${(n / 1073741824).toFixed(1)} GB` : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);

@@ -14,7 +14,7 @@
 // 最上面一层记在数据目录的 roots.json：[{ id, dir }]；平台自己（猫窝）永远排第一：目录是 chats/猫窝（个人数据），清单在平台代码的 catbox.json（self.manifest）。
 // 编号是一路的 id 用点连起来（life.reading），对话、文件、服务都按它认。
 import { statSync } from 'node:fs';
-import { mkdir, readdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { readJson, writeJson } from '../lib/agent/jsonfile.mjs';
@@ -317,31 +317,8 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
 
   const walk = (m, trail) => { let list = m.children ||= [], hit = null; for (const [i, part] of trail.entries()) { hit = list.find(c => c?.id === part); if (!hit) return null; if (i < trail.length - 1) list = hit.children ||= []; } return { list, hit }; };
 
-  // remote：配对的手机、平板来建的。它挑的目录只能在对话总目录或上级对话的目录里面，CatBox 以外的目录要在电脑上挑（不然登记成对话就能从 /raw 读到那里的文件）
-  // 解析目标路径最近已存在祖先目录的真实路径，堵住用目录内符号链接绕出边界
-  async function realTarget(p) {
-    let cur = path.resolve(p);
-    const tail = [];
-    while (true) {
-      const r = await realpath(cur).catch(() => null);
-      if (r) return tail.length ? path.join(r, ...tail) : r;
-      const up = path.dirname(cur);
-      if (up === cur) return path.resolve(p);
-      tail.unshift(path.basename(cur));
-      cur = up;
-    }
-  }
-  async function insideAny(real, tops) {
-    const resolved = await realTarget(real);
-    for (const t of tops.filter(Boolean)) {
-      const r = await realTarget(t);
-      if (resolved === r || resolved.startsWith(r + path.sep)) return true;
-    }
-    return false;
-  }
-  const farDir = () => Object.assign(new Error('CatBox 以外的目录只能在电脑上选'), { status: 403 });
   // fresh(id)：目录是这次新建的（以前没有）时调，调用方据此记下「不接目录里以前的会话」——同一路径上归档掉的旧对话不能被新对话接回来
-  async function add({ parent = '', name, dir = '', group = '', id: want = '', template = '', plain = false, remote = false, fresh = null }) {
+  async function add({ parent = '', name, dir = '', group = '', id: want = '', template = '', plain = false, fresh = null }) {
     name = cleanName(name);
     const tplId = String(template || '').trim();
     const part = PART.test(want) ? want : slug(name);
@@ -377,7 +354,6 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
       // 没给目录：放在对话总目录下，目录名照名字起（跟下级对话同一套规矩），那里已经是对话了就往后编号
       if (!dir && !chatsDir) throw new Error('最上层的对话要给目录');
       let real = dir ? resolveRoot(dir) : path.join(chatsDir, dirStem(name) || part);
-      if (remote && dir && !(await insideAny(real, [chatsDir]))) throw farDir();
       // 没给目录时，那里已经有目录（别的对话、或删掉的对话没收走的残留）就往后编号，新对话不接上别人的记录
       if (!dir) for (let i = 2; all.some(n => n.dir && path.resolve(n.dir) === real) || await stat(real).then(() => true, () => false); i++) real = path.join(chatsDir, `${dirStem(name) || part} ${i}`);
       const list = await fixedOf(rootsFile, []), rs = await roots();
@@ -401,7 +377,6 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
     const useChildrenIn = !plain && p.childrenIn && (p.suggests.length ? p.suggests.includes(tplId) : true);
     // 目录名：斜杠冒号换成 -，去掉开头的点（点开头的目录左栏不认，建了就看不见）；那里已经是一段对话了就往后编号，不跟它共用一个目录
     let real = dir ? path.resolve(p.dir, untilde(dir)) : '';
-    if (remote && real && !(await insideAny(real, [chatsDir, p.dir]))) throw farDir();
     if (!real) {
       const stem = dirStem(name) || part, under = path.join(p.dir, useChildrenIn ? p.childrenIn : '');
       real = path.join(under, stem);

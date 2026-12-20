@@ -1,4 +1,4 @@
-// 审核第三步「审代码」补齐的回归测试：远程软链建对话拦截、about/readme 隔离、并发 open/limits 串行、Windows 跨平台与 review-tests 监听
+// 审核第三步「审代码」补齐的回归测试：about/readme 试用版隔离、并发 open/limits 串行、Windows 跨平台与 review-tests 监听
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
@@ -12,32 +12,7 @@ import { createAgentHost } from '../lib/agent/host.mjs';
 
 const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
-test('安全：远程 /api/tree/add 通过目录内符号链接指向外部目录必须被 403 拦截', async () => {
-  const top = await mkdtemp(path.join(tmpdir(), 'cb-tree-sym-'));
-  const home = path.join(top, 'home'), chats = path.join(top, 'chats'), outside = path.join(top, 'outside');
-  await mkdir(home, { recursive: true });
-  await mkdir(chats, { recursive: true });
-  await mkdir(outside, { recursive: true });
-  const link = path.join(chats, 'escape');
-  await symlink(outside, link);
-  const tree = createTree({ home, chatsDir: chats, self: { id: 'catbox', name: '猫窝', dir: path.join(chats, '猫窝') } });
-  try {
-    await assert.rejects(
-      tree.add({ name: 'bad', dir: link, remote: true }),
-      e => e?.status === 403 && /CatBox 以外/.test(e.message),
-      '指向外部的符号链接目录必须被拒绝',
-    );
-    await assert.rejects(
-      tree.add({ name: 'bad-sub', dir: path.join(link, 'sub'), remote: true }),
-      e => e?.status === 403 && /CatBox 以外/.test(e.message),
-      '符号链接下尚未创建的子目录同样必须被拒绝',
-    );
-  } finally {
-    await rm(top, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }); // 关掉的会话还在往 chat-cache 落盘：删目录撞上就重试
-  }
-});
-
-test('安全：POST /api/about/readme 拦截远端设备与试用版写操作', async () => {
+test('安全：POST /api/about/readme 试用版不写', async () => {
   const top = await mkdtemp(path.join(tmpdir(), 'cb-readme-guard-'));
   const skills = createSkills({ root: top, selfDir: plat });
   const call = async (opts = {}) => {
@@ -55,8 +30,6 @@ test('安全：POST /api/about/readme 拦截远端设备与试用版写操作', 
   const prev = process.env.CATBOX_STAGING;
   try {
     delete process.env.CATBOX_STAGING;
-    const rRemote = await call({ remote: true });
-    assert.equal(rRemote?.code, 403);
     process.env.CATBOX_STAGING = '1';
     const rStage = await call({ remote: false });
     assert.equal(rStage?.code, 403);
