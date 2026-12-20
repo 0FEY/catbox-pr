@@ -6,7 +6,7 @@ import base64, io, re, pathlib
 from PIL import Image
 
 web = pathlib.Path(__file__).resolve().parent.parent / 'web'
-src = re.search(r'base64,([A-Za-z0-9+/=]+)', (web / 'logo.svg').read_text()).group(1)
+src = re.search(r'base64,([A-Za-z0-9+/=]+)', (web / 'logo.svg').read_text(encoding='utf-8')).group(1)
 logo = Image.open(io.BytesIO(base64.b64decode(src))).convert('RGBA')
 logo = logo.crop(logo.getchannel('A').getbbox())
 TOP, BOTTOM = (248, 241, 220), (240, 228, 190)

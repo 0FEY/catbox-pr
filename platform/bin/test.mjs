@@ -32,16 +32,20 @@ const loadAtStart = Math.round(loadavg()[0] * 10) / 10;
 const stamp = codeStamp(plat);
 // 这一轮的临时目录：测试里建的临时文件夹、无头浏览器的资料都落在这里，跑完整个删掉
 const scratch = mkdtempSync(path.join(tmpdir(), 'catbox-t-'));
-const baseEnv = { ...process.env, CATBOX_TEST: '1', TMPDIR: scratch, TMP: scratch, TEMP: scratch };
+// 测试里 git 检出不改换行：Windows 上 git 默认开着 core.autocrlf，检出的文件变成 CRLF，跟 Mac 上读到的不一样（接在已有的 GIT_CONFIG_* 后面）
+const gitN = Number(process.env.GIT_CONFIG_COUNT) || 0;
+const baseEnv = { ...process.env, CATBOX_TEST: '1', TMPDIR: scratch, TMP: scratch, TEMP: scratch, GIT_CONFIG_COUNT: String(gitN + 1), [`GIT_CONFIG_KEY_${gitN}`]: 'core.autocrlf', [`GIT_CONFIG_VALUE_${gitN}`]: 'false' };
 
 // 跑一次 node --test，输出照样打出来（quiet 时攒着最后一起打），回 { code, text, ms, durations }（durations：各文件用例耗时加起来）
 // 默认并发压在核数一半以内（最多 4 路），避免多核机吃满并发拉起大量 Node 与 Chromium 子进程；支持 CATBOX_TEST_CONCURRENCY 覆盖
 const testConcurrency = Math.max(1, Number(process.env.CATBOX_TEST_CONCURRENCY) || Math.max(2, Math.min(4, Math.floor(availableParallelism() / 2))));
+// 一条测试最多跑这么久，到点算没过并报出名字；测完不等残留的句柄、文件进程直接退：不然一条卡住整批静默挂到 CI 超时，看不出是谁
+const TEST_TIMEOUT_MS = Number(process.env.CATBOX_TEST_TIMEOUT_MS) || (pushMode ? 15 : 5) * 60000;
 function nodeTest(files, { env = {}, quiet = false } = {}) {
   return new Promise(resolve => {
     const durFile = path.join(scratch, `dur-${Math.random().toString(36).slice(2)}.json`);
     const conc = Math.min(testConcurrency, Math.max(1, files.length));
-    const args = ['--test', `--test-concurrency=${conc}`, '--test-reporter=spec', '--test-reporter-destination=stdout', `--test-reporter=${pathToFileURL(path.join(plat, 'test', '_dur-reporter.mjs')).href}`, `--test-reporter-destination=${durFile}`, ...files.map(f => (f.includes('/') ? f : `test/${f}`))];
+    const args = ['--test', `--test-concurrency=${conc}`, `--test-timeout=${TEST_TIMEOUT_MS}`, '--test-force-exit', '--test-reporter=spec', '--test-reporter-destination=stdout', `--test-reporter=${pathToFileURL(path.join(plat, 'test', '_dur-reporter.mjs')).href}`, `--test-reporter-destination=${durFile}`, ...files.map(f => (f.includes('/') ? f : `test/${f}`))];
     const t0 = Date.now(), chunks = [];
     const child = spawn(process.execPath, args, { cwd: plat, env: { ...baseEnv, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
     const out = d => { if (!quiet) process.stdout.write(d); chunks.push(d); };

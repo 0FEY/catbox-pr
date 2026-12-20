@@ -14,12 +14,18 @@
 import base64, io, json, re, sys, pathlib
 from PIL import Image, ImageDraw
 
+# Windows 控制台默认不是 UTF-8：输出统一用 UTF-8，打中文不报错
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 spec_path = pathlib.Path(sys.argv[1]).resolve()
-spec = json.loads(spec_path.read_text())
+spec = json.loads(spec_path.read_text(encoding='utf-8'))
 here = spec_path.parent
 src = here / spec['src']
 if src.suffix == '.svg':
-    data = re.search(r'base64,([A-Za-z0-9+/=]+)', src.read_text()).group(1)
+    data = re.search(r'base64,([A-Za-z0-9+/=]+)', src.read_text(encoding='utf-8')).group(1)
     icon = Image.open(io.BytesIO(base64.b64decode(data))).convert('RGBA')
 else:
     icon = Image.open(src).convert('RGBA')
