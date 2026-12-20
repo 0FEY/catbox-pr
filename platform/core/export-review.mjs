@@ -3,6 +3,11 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 
+// 导出目录变成自己的 Git 仓库：不然 Git 往上找到外面的总仓库，用它的 .gitignore，盖住公开仓库自己缺的规则
+export function ownRepo(dir) {
+  if (!existsSync(path.join(dir, '.git'))) execFileSync('git', ['init', '-q'], { cwd: dir, windowsHide: true });
+}
+
 // 会发出去的文件（相对仓库根，用 /）：有 .git 的按 Git 算（跟踪的加没忽略的新文件），没有的整个目录走一遍（跳过 .git）
 export function publishFiles(dir) {
   if (existsSync(path.join(dir, '.git'))) {

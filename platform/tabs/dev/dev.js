@@ -544,7 +544,9 @@ function startLive() { if (!liveTimer) { liveTimer = setInterval(() => void tick
 document.addEventListener('visibilitychange', () => { if (!document.hidden && activeTab === 'todo') void tickLive(); });
 function drawLive() {
   const busyIds = [...liveTalks.values()].filter(n => n.busy).map(n => n.id);
-  const ids = [...new Set([...busyIds, ...liveDoing.map(runChatOf)])];
+  // 自己这段排最上面，下级按层级往下排（同一层照原来的顺序）
+  const depth = id => (id === scopeId ? -1 : id.split('.').length);
+  const ids = [...new Set([...busyIds, ...liveDoing.map(runChatOf)])].map((id, i) => [id, i]).sort((a, b) => depth(a[0]) - depth(b[0]) || a[1] - b[1]).map(x => x[0]);
   liveBox.replaceChildren();
   if (ids.length) {
     const sh = el('div', 'todo-subhead doing');

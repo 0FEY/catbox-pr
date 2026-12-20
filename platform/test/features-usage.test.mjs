@@ -433,3 +433,18 @@ test('CodeBuddy 额度：从会话记录里读这个模型用了多少、几点�
   assert.deepEqual(await usage.forModel('codebuddy', 'other'), [], '没用过的模型不显示');
   assert.ok(usage.has('codebuddy'));
 });
+
+test('Antigravity 登录过没有：看最近几次日志里有没有登录成功，只有目录或只有「没登录」不算（不然一查额度就弹登录页）', async () => {
+  const { agyLoggedIn } = await import('../lib/agent/usage.mjs');
+  const fs = await import('node:fs'), os = await import('node:os'), p = await import('node:path');
+  const top = fs.mkdtempSync(p.join(os.tmpdir(), 'catbox-agylogin-'));
+  try {
+    assert.equal(agyLoggedIn(p.join(top, 'nope')), false, '没有目录');
+    fs.mkdirSync(p.join(top, 'log'));
+    assert.equal(agyLoggedIn(top), false, '只有空目录');
+    fs.writeFileSync(p.join(top, 'log', 'cli-20260101_000000.log'), 'You are not logged into Antigravity.\n');
+    assert.equal(agyLoggedIn(top), false, '只有没登录的日志');
+    fs.writeFileSync(p.join(top, 'log', 'acp-server-20260102_000000-1.log'), 'You are not logged into Antigravity.\nOAuth: authenticated successfully as someone@example.com\n');
+    assert.equal(agyLoggedIn(top), true, '登录成功过');
+  } finally { fs.rmSync(top, { recursive: true, force: true }); }
+});

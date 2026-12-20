@@ -2,11 +2,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
-import { badFiles, publishFiles, realLeaks } from '../core/export-review.mjs';
-import { scan } from '../bin/export-oss.mjs';
+import { badFiles, ownRepo, publishFiles, realLeaks } from '../core/export-review.mjs';
+import { findManifests, scan } from '../bin/export-oss.mjs';
 
 const put = (dir, rel, text = 'x') => { mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true }); writeFileSync(path.join(dir, rel), text); };
 
@@ -55,4 +55,38 @@ test('本机路径与凭据：只查给的文件，白名单里那一段所在�
     assert.deepEqual(hits.map(h => h.split(':')[0]).sort(), ['a.md', 'b.py']);
     assert.deepEqual(scan(dir, { files: ['a.md', 'b.py'], ignore: ['"access_token": "FAKE-'] }).map(h => h.split(':')[0]), ['a.md']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('导出目录自成仓库：不再借用外面总仓库的 .gitignore', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'export-review-'));
+  try {
+    execFileSync('git', ['init', '-q', dir]);
+    put(dir, '.gitignore', '*.sqlite3\n');
+    const sub = path.join(dir, 'out', 'repo');
+    put(sub, 'a.js');
+    const ignored = () => { try { execFileSync('git', ['check-ignore', '-q', '--no-index', 'x/a.sqlite3'], { cwd: sub }); return true; } catch { return false; } };
+    assert.equal(ignored(), true);
+    ownRepo(sub);
+    assert.equal(ignored(), false, '导出的仓库自己没写这条规则，就该查得出来');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// 各公开仓库根上的 .gitignore（清单里导到仓库根的那一份）兜底拦着数据库、视频原片、大模型和钥匙
+const roots = findManifests().filter(m => m.repo).map(m => ({ repo: m.repo, from: (m.include || []).find(i => i.to === '.')?.from })).filter(r => r.from);
+test('每个公开仓库的 .gitignore 都拦着数据库、视频原片、大模型、钥匙和 Python 缓存', { skip: !roots.length && '没有导出清单（导出的公开版）' }, () => {
+  const root = path.resolve(import.meta.dirname, '..', '..');
+  for (const { repo, from } of roots) {
+    const dir = mkdtempSync(path.join(tmpdir(), 'export-ignore-'));
+    try {
+      execFileSync('git', ['init', '-q', dir]);
+      let rules = '';
+      try { rules = readFileSync(path.join(root, from, '.gitignore'), 'utf8'); } catch { /* 没有 */ }
+      put(dir, '.gitignore', rules);
+      for (const f of ['x/a.sqlite3', 'x/a.db', 'x/a.mp4', 'x/a.mov', 'x/a.gguf', 'x/a.safetensors', 'x/a.keystore', 'x/.env', 'x/__pycache__/a.pyc', 'x/.venv/bin/python']) {
+        let ignored = true;
+        try { execFileSync('git', ['check-ignore', '-q', '--no-index', f], { cwd: dir }); } catch { ignored = false; }
+        assert.ok(ignored, `${repo} 的 .gitignore（${from}）该拦着 ${f}`);
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
 });

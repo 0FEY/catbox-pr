@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { codeStamp, recordTestRun } from '../core/dev.mjs';
-import { badFiles, publishFiles, realLeaks } from '../core/export-review.mjs';
+import { badFiles, ownRepo, publishFiles, realLeaks } from '../core/export-review.mjs';
 import { EXPORT_REVIEW, setLive } from '../core/test-plan.mjs';
 import { exportPack, findManifests, scan } from './export-oss.mjs';
 import { historyScan, ignoreArgs, ignoreFile, mainRoot, missing, scripts, words } from '../test/release/_export.mjs';
@@ -52,6 +52,7 @@ const run = {
   async export() {
     mkdirSync(target, { recursive: true });
     for (const m of manifests) { const r = exportPack(m, dirOf(m.repo)); console.log(`已导出 ${r.repo}：${r.files} 个文件 → ${r.dest}`); }
+    for (const repo of repos) ownRepo(dirOf(repo));
     for (const repo of repos) files[repo] = publishFiles(dirOf(repo));
     return { ok: true, note: repos.map(r => `${r} ${files[r].length} 个文件`).join('，') };
   },
@@ -108,7 +109,9 @@ const run = {
     if (flag('--no-tests')) return { skip: '这次没跑（--no-tests）' };
     if (!existsSync(path.join(scripts, 'test-export.mjs'))) return { skip: '没有导出技能的 test-export.mjs' };
     const bad = [];
-    for (const repo of repos) if ((await sh(process.execPath, [path.join(scripts, 'test-export.mjs'), dirOf(repo)])).code !== 0) bad.push(repo);
+    // Git 不许往导出目录外面找，测的跟别人克隆下来的一样
+    const env = { ...process.env, GIT_CEILING_DIRECTORIES: target };
+    for (const repo of repos) if ((await sh(process.execPath, [path.join(scripts, 'test-export.mjs'), dirOf(repo)], { env })).code !== 0) bad.push(repo);
     return { ok: !bad.length, note: bad.length ? `${bad.join('、')} 自己的测试没全过` : '' };
   },
   async history() {

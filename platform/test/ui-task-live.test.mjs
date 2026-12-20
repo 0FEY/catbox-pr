@@ -28,8 +28,10 @@ test('任务 › 进行中：在跑的对话一张卡写清在做什么、到哪
   try {
     const json = body => ({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
     await page.route('**/api/cluster?*', route => route.fulfill(json({ nodes: [
+      { id: 'catbox.pub.deep', kind: 'talk', name: '下下级', busy: 'run', phase: 'run' },
       { id: 'catbox.pub', kind: 'talk', name: '发布助手', busy: 'run', phase: 'run' },
       { id: 'catbox.helper', kind: 'talk', name: '小帮手', busy: '' },
+      { id: 'catbox', kind: 'talk', name: '猫窝', busy: 'run', phase: 'run' },
     ] })));
     await page.route('**/api/chat/waiting/detail?*', route => {
       const id = new URL(route.request().url()).searchParams.get('id');
@@ -58,7 +60,8 @@ test('任务 › 进行中：在跑的对话一张卡写清在做什么、到哪
     assert.ok(await old.evaluate(c => c.classList.contains('stale')));
     assert.equal(await old.locator('.run-time').textContent(), '对话已停');
     assert.match(await old.locator('.todo-row.doing').textContent(), /核对上回的修复/);
-    assert.deepEqual(await page.$$eval('.todo-subhead', hs => hs.map(h => h.textContent)), ['进行中 (2)', '待办 (1)']);
+    assert.deepEqual(await page.$$eval('.todo-subhead', hs => hs.map(h => h.textContent)), ['进行中 (4)', '待办 (1)']);
+    assert.deepEqual(await page.$$eval('.run-card', cs => cs.map(c => c.dataset.chat)), ['catbox', 'catbox.pub', 'catbox.helper', 'catbox.pub.deep'], '自己在最上面，下级按层级往下');
     await old.locator('.todo-row.doing button', { hasText: '完成' }).click();
     for (let i = 0; i < 40; i++) { if (JSON.parse(await readFile(file, 'utf8')).items.find(x => x.id === 't_old')?.status === 'done') break; await page.waitForTimeout(50); }
     assert.equal(JSON.parse(await readFile(file, 'utf8')).items.find(x => x.id === 't_old').status, 'done', '停了的能直接勾完成');
@@ -66,7 +69,7 @@ test('任务 › 进行中：在跑的对话一张卡写清在做什么、到哪
     // 英文
     await page.goto(`http://127.0.0.1:${box.server.address().port}/raw/catbox/tabs/dev/index.html?id=catbox&view=todo&lang=en`);
     await pub.waitFor({ timeout: 5000 });
-    await page.waitForFunction(() => document.querySelector('.run-card .run-time')?.textContent === 'Running 12:34');
+    await page.waitForFunction(() => document.querySelector('.run-card[data-chat="catbox.pub"] .run-time')?.textContent === 'Running 12:34');
     assert.equal(await pub.locator('.run-eta').textContent(), 'About 3 min left');
     assert.equal(await pub.locator('.run-step').textContent(), 'Step 42');
   } finally {

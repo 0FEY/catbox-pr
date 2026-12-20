@@ -105,14 +105,19 @@ test('命令行参数：CodeBuddy 带 --model；没有选模型参数的不带�
   assert.deepEqual(parseArgs(['junie', '--acp', 'true']), { bin: 'junie', args: ['--acp', 'true'], model: '', effort: '' });
 });
 
-test('这台电脑没用过 Antigravity（没有它的目录）就不跑 agy models：没登录的 agy 一跑就弹浏览器登录页', async () => {
+test('Antigravity 没登录过（没有目录，或有目录但日志里从没登录成功）就不跑 agy models：没登录的 agy 一跑就弹浏览器登录页', async () => {
   const top = await mkdtemp(path.join(os.tmpdir(), 'catbox-agy-')), mark = path.join(top, 'ran');
   const agy = await fakeCommand(top, 'agy', `require('fs').writeFileSync(${JSON.stringify(mark)}, ''); process.stdout.write('gemini-x-high\\tGemini X (High)\\n');`);
   try {
     const none = await findModels({ codexCache: '/nonexistent', agy, agyHome: path.join(top, 'nope'), acp: [] });
     assert.equal(existsSync(mark), false, '没有 agy 目录不该跑 agy');
     assert.equal(none.antigravity, undefined);
-    await mkdir(path.join(top, 'home'));
+    // 没登录的 agy 跑过一次也会建目录、写日志（开头总有一句没登录）：照样不该跑
+    await mkdir(path.join(top, 'home', 'log'), { recursive: true });
+    await writeFile(path.join(top, 'home', 'log', 'cli-20260101_000000.log'), 'E0101 error getting token source: You are not logged into Antigravity.\n');
+    await findModels({ codexCache: '/nonexistent', agy, agyHome: path.join(top, 'home'), acp: [] });
+    assert.equal(existsSync(mark), false, '只有目录、没登录成功过不该跑 agy');
+    await writeFile(path.join(top, 'home', 'log', 'cli-20260102_000000.log'), 'E0102 You are not logged into Antigravity.\nI0102 OAuth: authenticated successfully as someone@example.com\n');
     const got = await findModels({ codexCache: '/nonexistent', agy, agyHome: path.join(top, 'home'), acp: [] });
     assert.ok(existsSync(mark));
     assert.deepEqual(got.antigravity, [{ id: 'gemini-x', name: 'Gemini X', efforts: ['high'] }]);
@@ -122,7 +127,8 @@ test('这台电脑没用过 Antigravity（没有它的目录）就不跑 agy mod
 test('agy models 没回（没登录，在浏览器里开了登录页等着）：半小时内不再跑，不会每分钟开一页登录', async () => {
   const top = await mkdtemp(path.join(os.tmpdir(), 'catbox-agyhold-')), count = path.join(top, 'n');
   const agy = await fakeCommand(top, 'agy', `require('fs').appendFileSync(${JSON.stringify(count)}, 'x\\n'); setTimeout(() => {}, 5000);`);
-  await mkdir(path.join(top, 'home'));
+  await mkdir(path.join(top, 'home', 'log'), { recursive: true });
+  await writeFile(path.join(top, 'home', 'log', 'cli-20260101_000000.log'), 'OAuth: authenticated successfully as someone@example.com\n');
   try {
     const agyHold = { until: 0 };
     for (let i = 0; i < 3; i++) await findModels({ agyWait: 1500, agyHold, codexCache: '/nonexistent', agy, agyHome: path.join(top, 'home'), acp: [] });

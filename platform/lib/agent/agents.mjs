@@ -9,6 +9,7 @@ import path from 'node:path';
 import { DEFAULT_LOCAL_MODEL, listOllamaModels } from './local.mjs';
 import { ACP_AGENTS, acpAgent, acpModels, hasCommand, onceCommand } from './acp-agents.mjs';
 import { spawnCommand, withPath } from '../os.mjs';
+import { agyLoggedIn } from './usage.mjs';
 
 export const BUILTIN_AGENTS = [
   { id: 'antigravity', name: 'Antigravity', bin: 'agy', command: 'agy -p {prompt} --sandbox' },                        // agy 从标准输入读不到提示，要当参数（实测）
@@ -73,8 +74,8 @@ export async function findModels({ agyWait = 8000, agyHold = agyHeld, codexCache
     if (list.length) out.codex = list;
   } catch { /* 没装 Codex、没存过清单 */ }
   // 等最多 8 秒；它留下的子进程占着输出不放也不干等，进程一退就收。
-  // 这台电脑上没用过 agy（没有它的目录）就不问：没登录的 agy 一问就自己打开浏览器登录页
-  const text = !existsSync(agyHome) || Date.now() < agyHold.until ? '' : await new Promise(resolve => {
+  // agy 没登录过就不问：没登录的 agy 一问就自己打开浏览器登录页
+  const text = !agyLoggedIn(agyHome) || Date.now() < agyHold.until ? '' : await new Promise(resolve => {
     let got = '', done = false;
     const settle = v => { if (done) return; done = true; clearTimeout(timer); resolve(v); };
     const child = spawnCommand(agy, ['models'], { stdio: ['ignore', 'pipe', 'ignore'], env: withPath(process.env) });

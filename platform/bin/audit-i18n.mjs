@@ -60,6 +60,7 @@ try {
           let tn;
           while ((tn = walker.nextNode())) {
             if (!tn.nodeValue.trim()) continue;
+            if (tn.parentElement?.closest('.ttext, .desc, .card-desc, .msg, .aibody, .bubble')) continue;
             const range = document.createRange();
             range.selectNodeContents(tn);
             const ys = [];

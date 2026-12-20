@@ -378,7 +378,8 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
       if (!dir && !chatsDir) throw new Error('最上层的对话要给目录');
       let real = dir ? resolveRoot(dir) : path.join(chatsDir, dirStem(name) || part);
       if (remote && dir && !(await insideAny(real, [chatsDir]))) throw farDir();
-      if (!dir) for (let i = 2; all.some(n => n.dir && path.resolve(n.dir) === real); i++) real = path.join(chatsDir, `${dirStem(name) || part} ${i}`);
+      // 没给目录时，那里已经有目录（别的对话、或删掉的对话没收走的残留）就往后编号，新对话不接上别人的记录
+      if (!dir) for (let i = 2; all.some(n => n.dir && path.resolve(n.dir) === real) || await stat(real).then(() => true, () => false); i++) real = path.join(chatsDir, `${dirStem(name) || part} ${i}`);
       const list = await fixedOf(rootsFile, []), rs = await roots();
       if (all.some(n => n.dir && path.resolve(n.dir) === real)) throw new Error('这个目录已经是一段对话了，换个名字或目录');
       let id = part; for (let i = 2; rs.some(r => r.id === id); i++) id = `${part}-${i}`;
@@ -438,9 +439,14 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
     if (!n) throw new Error('没有这段对话');
     if (id === self.id) throw new Error('平台自己删不掉');
     const ids = all.filter(x => x.id === id || x.id.startsWith(`${id}.`)).map(x => x.id);
-    if (!n.parent) { const list = await fixedOf(rootsFile, []), item = list.find(r => r?.id === id); await writeJson(rootsFile, list.filter(r => r?.id !== id)); return { ids, trashed: '', from: n.dir, undo: { kind: 'root', item: item || null, index: list.indexOf(item) } }; }
     let undo = { kind: 'auto' };
-    if (!n.auto) {
+    if (!n.parent) {
+      const list = await fixedOf(rootsFile, []), item = list.find(r => r?.id === id);
+      await writeJson(rootsFile, list.filter(r => r?.id !== id));
+      undo = { kind: 'root', item: item || null, index: list.indexOf(item) };
+      // 对话总目录外面的（用户自己的仓库、别处的目录）只摘出清单、目录不动；总目录里的跟下级对话一样连目录一起归档，不然再建同名对话会接上旧记录
+      if (!chatsDir || !path.resolve(n.dir).startsWith(path.resolve(chatsDir) + path.sep)) return { ids, trashed: '', from: n.dir, undo };
+    } else if (!n.auto) {
       const m = await fixedOf(n.src.file, {}), at = walk(m, n.src.trail);
       if (!at?.hit) throw new Error('清单里找不到这一条');
       undo = { kind: 'child', file: n.src.file, trail: n.src.trail, index: at.list.indexOf(at.hit), item: at.hit };

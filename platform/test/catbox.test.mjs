@@ -329,6 +329,32 @@ test('最上层清单 roots.json 写坏了：报一次；新建最上层对话�
   } finally { await rm(top, { recursive: true, force: true }); }
 });
 
+test('最上层对话删掉连目录一起归档，再建同名对话是空的；恢复回到原处；总目录外面的目录不动；残留目录不接上', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-rootrm-')), home = path.join(top, 'home'), self = path.join(top, 'self'), chats = path.join(top, 'chats'), outside = path.join(top, 'repo'), trash = path.join(top, 'trash');
+  await mkdir(home, { recursive: true }); await mkdir(self, { recursive: true }); await mkdir(outside, { recursive: true });
+  const tree = createTree({ home, self: { id: 'catbox', dir: self, name: '平台' }, chatsDir: chats, trash });
+  try {
+    const id = await tree.add({ name: '新对话' }), dir = path.join(chats, '新对话');
+    await mkdir(path.join(dir, '.catbox', 'history'), { recursive: true }); await writeFile(path.join(dir, '.catbox', 'history', 'talk.jsonl'), '{"k":"me","text":"旧的"}\n');
+    const r = await tree.remove(id);
+    assert.ok(r.trashed, '目录挪进归档');
+    assert.equal(await stat(dir).then(() => true, () => false), false, '原位置没了');
+    const again = await tree.add({ name: '新对话' });
+    assert.equal(await stat(path.join(dir, '.catbox', 'history')).then(() => true, () => false), false, '同名新对话没有旧记录');
+    await tree.remove(again);
+    await tree.restore({ id, ...r });
+    assert.match(await readFile(path.join(dir, '.catbox', 'history', 'talk.jsonl'), 'utf8'), /旧的/, '恢复回原处');
+    assert.ok((await tree.nodes()).some(n => n.id === id), '恢复后回到清单');
+    const ext = await tree.add({ name: '仓库', dir: outside });
+    const r2 = await tree.remove(ext);
+    assert.equal(r2.trashed, '', '总目录外面的不挪');
+    assert.ok(await stat(outside).then(() => true, () => false), '外面的目录还在');
+    await mkdir(path.join(chats, '残留', '.catbox'), { recursive: true });
+    await tree.add({ name: '残留' });
+    assert.ok((await tree.nodes()).some(n => n.dir === path.join(chats, '残留 2')), '磁盘上有同名目录就往后编号');
+  } finally { await rm(top, { recursive: true, force: true }); }
+});
+
 test('定时遇上夏令时：春天拨快跳过的那一小时里的任务跑在跳过以后，不整天跳过；秋天拨回重来的那一小时不跑两遍', () => {
   const was = process.env.TZ; process.env.TZ = 'America/Los_Angeles';
   try {

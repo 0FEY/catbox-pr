@@ -3,7 +3,7 @@
 // Antigravity 的生图模型 /usage 里没有：agy 生图撞上额度时会在自己的日志里记下哪个模型、几点恢复，从最近一天的日志里读。
 import { tmpdir, homedir } from 'node:os';
 import { open, readdir, stat } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { agentEnv, createRpc } from './proc.mjs';
 import { spawnCommand } from '../os.mjs';
@@ -174,7 +174,20 @@ export function codebuddyFor(quota, model) {
   return hit ? hit[1] : null;
 }
 
-export function createUsage({ run = runCmd, codex = codexLimits, ttl = TTL, now = Date.now, onFresh = null, agyLog = () => agyLogExhausted(AGY_LOG, now()), agyReady = () => existsSync(AGY_HOME), cbQuota = () => codebuddyQuota(CB_ROOT, now()) } = {}) {
+// Antigravity 登录过没有：最近几次运行的日志里有「登录成功」才算。光看它的目录不行：没登录的 agy 跑一次也会建目录，
+// 之后一问额度、模型就自己打开浏览器登录页。令牌在钥匙串里，目录里看不出来；启动时日志里总会先写一句没登录，不能拿来判断。
+const AGY_OK = /authenticated successfully/;
+export function agyLoggedIn(home = AGY_HOME, recent = 8) {
+  let names;
+  try { names = readdirSync(path.join(home, 'log')).filter(n => /\d{8}_\d{6}.*\.log$/.test(n)); } catch { return false; }
+  const at = n => n.match(/\d{8}_\d{6}/)[0];
+  names.sort((a, b) => at(b).localeCompare(at(a)));
+  for (const n of names.slice(0, recent)) {
+    try { if (AGY_OK.test(readFileSync(path.join(home, 'log', n), 'utf8'))) return true; } catch { /* 读不了的跳过 */ }
+  }
+  return false;
+}
+export function createUsage({ run = runCmd, codex = codexLimits, ttl = TTL, now = Date.now, onFresh = null, agyLog = () => agyLogExhausted(AGY_LOG, now()), agyReady = () => agyLoggedIn(), cbQuota = () => codebuddyQuota(CB_ROOT, now()) } = {}) {
   const cache = new Map();
   // 生图额度用完的记录：半分钟内问过的用上次的
   let logAt = 0, logJob = null;
