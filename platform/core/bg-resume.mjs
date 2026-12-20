@@ -1,0 +1,90 @@
+// 重启后接着做后台的活：对话服务一停，挂在后台的东西（后台命令、Monitor、工作流、后台子 Agent、定好的回来时间）跟着 Agent 一起没了，
+// 也不会再有完成通知把对话叫醒。这一轮已经说完、只在后台等着的对话，不在「被打断的对话」里（那只记正在说话的），得另外接上。
+// 主服务每 30 秒记一次各对话在后台等什么、当时是哪一个对话服务（term.json 的钥匙每次启动都换）；
+// 发现对话服务换了，就给记录里还在等的对话发一句，让它查做到哪了、接着做完。只重启主服务时对话服务没换，后台的东西还在，不发。
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { writeJson } from '../lib/agent/jsonfile.mjs';
+
+const KINDS = new Set(['job', 'agent', 'wake']);
+const MAX_AGE = 24 * 3600e3;
+
+export const genOf = token => (token ? createHash('sha1').update(String(token)).digest('hex').slice(0, 12) : '');
+
+// 发给对话的那句
+export function resumeText(items) {
+  const lines = items.map(it => (it.kind === 'wake' ? `- 定好 ${it.task || '某个时间'} 回来接着干` : `- ${it.name || '后台任务'}：${it.task || ''}`.replace(/：$/, '')));
+  return ['CatBox 刚才重启了，你挂在后台的这些跟着停了，也不会再有完成通知：', ...lines, '', '先查一下做到哪了（做完的别重做），把没做完的接着做完，再照原来的计划往下走。'].join('\n');
+}
+
+// file：记录放哪；gen()：现在的对话服务是哪一个（没起来回空）；waitingAll()：{ 对话编号: [{ kind, name, task }] }；send(id, text)：发进那段对话
+export function createBgResume({ file, gen, waitingAll, send, now = Date.now }) {
+  const read = async () => { try { return JSON.parse(await readFile(file, 'utf8').catch(() => 'null') || 'null'); } catch { return null; } };
+  const save = j => writeJson(file, j);
+  // 一圈没走完（打开对话可能要等一会儿）不再起下一圈
+  let busy = null;
+  const tick = () => (busy ||= step().finally(() => { busy = null; }));
+  async function step() {
+    const g = await gen();
+    if (!g) return [];
+    const saved = await read(), sent = [];
+    if (saved?.gen && saved.gen !== g && now() - (saved.at || 0) < MAX_AGE) {
+      const left = {};
+      for (const [id, items] of Object.entries(saved.chats || {})) {
+        if (!items?.length) continue;
+        if (await send(id, resumeText(items)).catch(() => false)) sent.push(id); else left[id] = items;
+      }
+      // 有没发出去的（对话服务刚起来、还打不开那段）：旧记录只留这几段，下一圈再发
+      if (Object.keys(left).length) { await save({ ...saved, chats: left }); return sent; }
+    }
+    const chats = {};
+    for (const [id, items] of Object.entries(await waitingAll())) {
+      const keep = (items || []).filter(it => KINDS.has(it.kind));
+      if (keep.length) chats[id] = keep;
+    }
+    await save({ gen: g, at: now(), chats });
+    return sent;
+  }
+  return { tick };
+}
+
+// 审核、模拟（用户叫起、一直做到做完或喊停）停住了推一句的话；tier 是 core/dev.mjs TEST_TIERS 里那一类
+export const tierWatchdogText = (cur, tier = { id: 'tester', name: '模拟', file: 'release-tests.json' }) => [
+  `${tier.name}测试还没收尾（${tier.file} 仍在进行中），但当前对话已经停下、后台也没有在跑的任务。`,
+  ...(cur?.doing?.length ? [`记录里正在做：${cur.doing.join('、')}`] : []),
+  ...(cur?.stopWhen ? [`用户定的停止条件：${cur.stopWhen}。先查到没到：到了就把手上这一项收个尾、运行 \`finish\` 收掉起的东西并回报告；没到接着做。`] : []),
+  `请先看 \`node platform/bin/test-log.mjs --tier ${tier.id} show\` 核对进度，立刻在同一轮调用工具接着做下一项（不要只写计划就结束回合）；如果已经做完或用户已经喊停，请运行 \`finish\` 收尾。`,
+].join('\n');
+
+// 审核、模拟的看门狗（各类一只）：记录里有 running: true 且记了负责对话（chat），但该对话既不在干活/等确认、也没在等额度、后台也没挂任何任务，
+export function createTierWatchdog({ file, tier, busy, waiting, limited = async () => false, send, stallMs = 60e3, cooldownMs = 5 * 60e3, maxNudges = 3, now = Date.now }) {
+  let runAt = 0, progress = '', stalledAt = 0, lastNudge = 0, nudges = 0, pending = null;
+  const reset = () => { runAt = 0; progress = ''; stalledAt = 0; lastNudge = 0; nudges = 0; };
+  const tick = () => (pending ||= step().finally(() => { pending = null; }));
+  async function step() {
+    let book = null;
+    try { book = JSON.parse(await readFile(file, 'utf8').catch(() => 'null') || 'null'); } catch { book = null; }
+    const cur = Array.isArray(book?.runs) ? book.runs.find(r => r?.running) : null;
+    if (!cur?.chat || now() - (Number(cur.at) || 0) >= MAX_AGE) { reset(); return false; }
+    const prog = `${cur.updatedAt || 0}:${(cur.items || []).length}:${(cur.bugs || []).length}:${(cur.doing || []).length}`;
+    if (cur.at !== runAt || prog !== progress) {
+      if (cur.at !== runAt) lastNudge = 0;
+      runAt = cur.at; progress = prog; stalledAt = 0; nudges = 0;
+    }
+    const id = cur.chat;
+    if (await busy(id).catch(() => true) || await waiting(id).catch(() => true) || await limited(id).catch(() => true)) {
+      stalledAt = 0;
+      return false;
+    }
+    const t = now();
+    if (!stalledAt) { stalledAt = t; return false; }
+    if (t - stalledAt < stallMs) return false;
+    if (nudges >= maxNudges || (lastNudge && t - lastNudge < cooldownMs)) return false;
+    if (await send(id, tierWatchdogText(cur, tier)).catch(() => false)) {
+      lastNudge = t; stalledAt = 0; nudges++;
+      return true;
+    }
+    return false;
+  }
+  return { tick };
+}

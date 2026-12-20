@@ -1,0 +1,990 @@
+package local.catbox.workbench;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.net.Uri;
+import android.net.http.SslError;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.speech.RecognizerIntent;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.View;
+import android.view.Window;
+import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
+import android.webkit.SslErrorHandler;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.security.MessageDigest;
+import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class MainActivity extends Activity {
+  private static final int REQ_FILE = 101;
+  private static final int REQ_MIC = 102;
+  private static final int REQ_SPEECH = 103;
+
+  private final ExecutorService pool = Executors.newCachedThreadPool();
+  private final Handler main = new Handler(Looper.getMainLooper());
+  private SharedPreferences prefs;
+  private FrameLayout root;
+  private WebView web;
+  private String pin = "";
+  private String activeUrl = "";
+  private ValueCallback<Uri[]> fileCb;
+  private PermissionRequest pendingPerm;
+  private boolean dark;
+  private boolean full;
+  // 离线：页面那边存好离线版的地址（web/sw.js）；连不上电脑时照样打开它，由它拿存着的那份；opening 防止打不开时来回重试
+  private boolean offlineTry;
+  private boolean bootProbing;
+  private boolean mainHttpErr;
+  // 主页面这次没打开（断网、DNS、证书、离线缓存交回错误）：WebView 随后照样调 onPageFinished，传的还是原来的地址，不能凭它把错误页亮出来
+  private boolean mainNetErr;
+  private boolean borrowedOnce;
+  private boolean showingOffline;
+  private int bootSeq;
+
+  @Override protected void onCreate(Bundle saved) {
+    super.onCreate(saved);
+    prefs = getSharedPreferences("catbox", MODE_PRIVATE);
+    migrate();
+    setRequestedOrientation(defaultOrientation());
+    dark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+    root = new FrameLayout(this);
+    applySystemBars(dark);
+    setContentView(root);
+    WebView.setWebContentsDebuggingEnabled(prefs.getBoolean("webview_debug", false));
+    if (!handleIntent(getIntent())) boot();
+  }
+
+  @Override protected void onResume() {
+    super.onResume();
+    if (showingOffline && cur() != null) boot();
+  }
+
+  @Override protected void onNewIntent(Intent intent) {
+    super.onNewIntent(intent);
+    setIntent(intent);
+    handleIntent(intent);
+  }
+
+  private void applySystemBars(boolean isDark) {
+    dark = isDark;
+    int bg = isDark ? Color.parseColor("#16171C") : Color.WHITE;
+    Window w = getWindow();
+    w.setStatusBarColor(bg);
+    w.setNavigationBarColor(bg);
+    w.getDecorView().setSystemUiVisibility(full ? FULL_FLAGS : isDark ? 0 : (View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR));
+    if (root != null) root.setBackgroundColor(full ? Color.BLACK : bg);
+  }
+
+  // 手机平时锁定竖屏，平板（smallestScreenWidthDp >= 600）不锁方向；全屏时按重力自由转向
+  private int defaultOrientation() {
+    return getResources().getConfiguration().smallestScreenWidthDp >= 600
+      ? ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+      : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+  }
+
+  // 页面全屏：状态栏、导航栏藏起来（从边上划出来一会儿又藏回去），转向跟着重力走、不看系统的方向锁；退出全屏还原
+  private static final int FULL_FLAGS = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION;
+  private void setFull(boolean on) {
+    full = on;
+    setRequestedOrientation(on ? ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR : defaultOrientation());
+    applySystemBars(dark);
+  }
+
+  @Override public void onConfigurationChanged(Configuration newConfig) {
+    super.onConfigurationChanged(newConfig);
+    if (!full) setRequestedOrientation(defaultOrientation());
+  }
+
+  @Override public void onWindowFocusChanged(boolean hasFocus) {
+    super.onWindowFocusChanged(hasFocus);
+    if (hasFocus && full) applySystemBars(dark);
+  }
+
+  // 只认本机地址：按解析出来的主机判断，不看前缀（http://127.0.0.1:1@别处/ 的主机是别处）
+  static boolean isLocalUrl(String s) {
+    if (s == null) return false;
+    try {
+      java.net.URI u = new java.net.URI(s);
+      String h = u.getHost();
+      return "http".equals(u.getScheme()) && u.getRawUserInfo() == null && u.getPort() > 0 && ("127.0.0.1".equals(h) || "localhost".equals(h));
+    } catch (Exception e) { return false; }
+  }
+
+  private boolean handleIntent(Intent intent) {
+    if (intent == null) return false;
+    String direct = intent.getStringExtra("direct");
+    if (isLocalUrl(direct)) {
+      pin = "";
+      showingOffline = false;
+      openWeb(direct);
+      return true;
+    }
+    final String links = intent.getStringExtra("links");
+    final String gotPin = intent.getStringExtra("pin");
+    final String name = intent.getStringExtra("name");
+    if (links == null || gotPin == null || !gotPin.matches("[0-9a-fA-F]{64}") || parseLinks(links).isEmpty()) return false;
+    final String normPin = gotPin.toLowerCase();
+    JSONObject had = host(normPin);
+    // 已经在连这台、地址也没变：照常开（顺手记下名字）
+    if (had != null && had.optString("links").equals(links) && normPin.equals(prefs.getString("current", ""))) {
+      if (name != null && !name.trim().isEmpty() && !name.trim().equals(had.optString("name"))) { put(had, "name", name.trim()); putHost(had); }
+      return false;
+    }
+    // 新电脑加进来、配过的电脑换了地址就更新，都切到这台；原来配过的别的电脑留着，能随时换回去。
+    // 同一台电脑更新 App 时已有配对凭据就保留 paired，不退回整屏连接页
+    boolean keepPaired = had != null && had.optBoolean("paired", false) && hasAnyDevToken(links);
+    savePair(links, normPin, keepPaired, name);
+    activeUrl = "";
+    boot();
+    return true;
+  }
+
+  private boolean hasAnyDevToken(String links) {
+    for (String l : parseLinks(links)) if (!devToken(originOf(l)).isEmpty()) return true;
+    return false;
+  }
+
+  // 这台手机配过的几台电脑（多对多：一台电脑能配几台手机，一台手机也能配几台电脑）：每台各记配对地址 links、证书指纹 pin（也当编号）、
+  // 配没配好 paired、存好离线版的地址 offline、名字 name；current 是现在连的那台的指纹
+  private JSONArray hosts() {
+    try { return new JSONArray(prefs.getString("hosts", "[]")); } catch (Exception e) { return new JSONArray(); }
+  }
+  private void saveHosts(JSONArray a) { prefs.edit().putString("hosts", a.toString()).apply(); }
+  private static void put(JSONObject o, String k, Object v) { try { o.put(k, v); } catch (Exception ignored) { } }
+  private JSONObject host(String id) {
+    JSONArray a = hosts();
+    for (int i = 0; i < a.length(); i++) { JSONObject h = a.optJSONObject(i); if (h != null && h.optString("pin").equals(id)) return h; }
+    return null;
+  }
+  private JSONObject cur() { return host(prefs.getString("current", "")); }
+  private void putHost(JSONObject h) {
+    JSONArray a = hosts(), out = new JSONArray();
+    boolean done = false;
+    for (int i = 0; i < a.length(); i++) {
+      JSONObject x = a.optJSONObject(i);
+      if (x == null) continue;
+      if (x.optString("pin").equals(h.optString("pin"))) { out.put(h); done = true; } else out.put(x);
+    }
+    if (!done) out.put(h);
+    saveHosts(out);
+  }
+  private String fullId(String id) {
+    if (id == null || !id.matches("[0-9a-f]{12}")) return "";
+    JSONArray a = hosts();
+    for (int i = 0; i < a.length(); i++) { JSONObject h = a.optJSONObject(i); if (h != null && h.optString("pin").startsWith(id)) return h.optString("pin"); }
+    return "";
+  }
+  private String curStr(String k) { JSONObject h = cur(); return h == null ? "" : h.optString(k, ""); }
+  private boolean curPaired() { JSONObject h = cur(); return h != null && h.optBoolean("paired", false); }
+  private void setCur(String k, Object v) { JSONObject h = cur(); if (h == null) return; put(h, k, v); putHost(h); }
+  private static String nameOf(JSONObject h) {
+    String n = h.optString("name", "").trim();
+    if (!n.isEmpty()) return n;
+    List<String> l = parseLinks(h.optString("links"));
+    if (l.isEmpty()) return "CatBox";
+    String host = Uri.parse(l.get(0)).getHost();
+    return host.matches("[0-9.]+") ? host : host.split("\\.")[0];
+  }
+  private String curName() { JSONObject h = cur(); return h == null ? "CatBox" : nameOf(h); }
+
+  // 旧版只记一台电脑（links / pin / paired / offline 四个键）：第一次打开搬成一台
+  private void migrate() {
+    if (prefs.contains("hosts")) return;
+    String links = prefs.getString("links", ""), p = prefs.getString("pin", "");
+    JSONArray a = new JSONArray();
+    if (!parseLinks(links).isEmpty() && p.matches("[0-9a-f]{64}")) {
+      JSONObject h = new JSONObject();
+      put(h, "pin", p); put(h, "links", links); put(h, "paired", prefs.getBoolean("paired", false)); put(h, "offline", prefs.getString("offline", ""));
+      a.put(h);
+    }
+    prefs.edit().putString("hosts", a.toString()).putString("current", a.length() > 0 ? p : "").remove("links").remove("pin").remove("paired").remove("offline").apply();
+  }
+
+  private void savePair(String links, String normPin, boolean keepPaired, String name) {
+    JSONObject h = host(normPin);
+    if (h == null) h = new JSONObject();
+    put(h, "pin", normPin); put(h, "links", links); put(h, "paired", keepPaired);
+    if (name != null && !name.trim().isEmpty()) put(h, "name", name.trim());
+    putHost(h);
+    prefs.edit().putString("current", normPin).apply();
+  }
+
+  // 换电脑：列出配过的几台（现在这台打勾），加一台、移除一台
+  private void chooseHost() {
+    final JSONArray a = hosts();
+    final String now = prefs.getString("current", "");
+    final List<String> ids = new ArrayList<>(), names = new ArrayList<>(), labels = new ArrayList<>();
+    for (int i = 0; i < a.length(); i++) {
+      JSONObject h = a.optJSONObject(i);
+      if (h == null) continue;
+      ids.add(h.optString("pin"));
+      names.add(nameOf(h));
+      labels.add((h.optString("pin").equals(now) ? "✓  " : "     ") + nameOf(h));
+    }
+    final int n = ids.size();
+    labels.add("添加电脑");
+    if (n > 0) labels.add("移除电脑");
+    new AlertDialog.Builder(this).setTitle("连哪台电脑").setItems(labels.toArray(new String[0]), (d, w) -> {
+      if (w < n) {
+        if (ids.get(w).equals(now) && !showingOffline) return;
+        prefs.edit().putString("current", ids.get(w)).apply();
+        activeUrl = "";
+        boot();
+      } else if (w == n) showSetup();
+      else removeHost(ids, names);
+    }).setNegativeButton("取消", null).show();
+  }
+
+  private void removeHost(final List<String> ids, final List<String> names) {
+    new AlertDialog.Builder(this).setTitle("移除哪台电脑").setItems(names.toArray(new String[0]), (d, w) ->
+      new AlertDialog.Builder(this).setMessage("移除「" + names.get(w) + "」？手机上不再记它，以后要连得重新配对。")
+        .setPositiveButton("移除", (d2, x) -> dropHost(ids.get(w))).setNegativeButton("取消", null).show()
+    ).setNegativeButton("取消", null).show();
+  }
+
+  private void dropHost(String id) {
+    JSONObject h = host(id);
+    if (h != null) for (String l : parseLinks(h.optString("links"))) CookieManager.getInstance().setCookie(originOf(l), "catbox_dev=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict");
+    CookieManager.getInstance().flush();
+    JSONArray a = hosts(), out = new JSONArray();
+    for (int i = 0; i < a.length(); i++) { JSONObject x = a.optJSONObject(i); if (x != null && !x.optString("pin").equals(id)) out.put(x); }
+    saveHosts(out);
+    if (!id.equals(prefs.getString("current", ""))) return;
+    prefs.edit().putString("current", out.length() > 0 ? out.optJSONObject(0).optString("pin") : "").apply();
+    activeUrl = "";
+    boot();
+  }
+
+  private static List<String> parseLinks(String text) {
+    List<String> out = new ArrayList<>();
+    for (String s : (text == null ? "" : text).split("[,\\s]+")) {
+      if (s.matches("https://[A-Za-z0-9.\\-]+:\\d{2,5}/p/[0-9a-f]{18}")) out.add(s);
+    }
+    return out;
+  }
+
+  // 配对凭据（Cookie catbox_dev）只认配对时用的那个地址；同一台电脑的几个地址（Tailscale 名字 / IP、局域网 IP、.local）共用一份，
+  // 不然在 Wi-Fi 下用局域网地址配的对，断了 Wi-Fi 改走 Tailscale 就成了「没配对」
+  private static final Pattern DEV = Pattern.compile("(?:^|;\\s*)catbox_dev=([0-9a-f]+)");
+
+  private static String originOf(String url) {
+    Uri u = Uri.parse(url);
+    return "https://" + u.getHost() + ":" + u.getPort() + "/";
+  }
+
+  private List<String> pairOrigins() {
+    List<String> out = new ArrayList<>();
+    for (String l : parseLinks(curStr("links"))) out.add(originOf(l));
+    return out;
+  }
+
+  private static String devToken(String origin) {
+    String c = CookieManager.getInstance().getCookie(origin);
+    if (c == null) return "";
+    Matcher m = DEV.matcher(c);
+    return m.find() ? m.group(1) : "";
+  }
+
+  private static void putDevToken(String origin, String token) {
+    CookieManager.getInstance().setCookie(origin, "catbox_dev=" + token + "; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Strict");
+  }
+
+  // 这个地址刚确认能用：把它的凭据抄给其它地址
+  private void spreadDev(String from) {
+    String token = devToken(from);
+    if (token.isEmpty()) return;
+    for (String o : pairOrigins()) if (!o.equals(from) && !token.equals(devToken(o))) putDevToken(o, token);
+    CookieManager.getInstance().flush();
+  }
+
+  // 这个地址没凭据（或凭据不认）：从别的地址借一份不一样的；借到了回 true
+  private boolean borrowDev(String to) {
+    String mine = devToken(to);
+    for (String o : pairOrigins()) {
+      String t = devToken(o);
+      if (!t.isEmpty() && !t.equals(mine)) { putDevToken(to, t); CookieManager.getInstance().flush(); return true; }
+    }
+    return false;
+  }
+
+  private void boot() {
+    bootExcluding("");
+  }
+
+  private void bootExcluding(final String skipHost) {
+    String links = curStr("links");
+    pin = curStr("pin");
+    List<String> all = parseLinks(links);
+    if (all.isEmpty() || !pin.matches("[0-9a-f]{64}")) { showSetup(); return; }
+    List<String> list = new ArrayList<>();
+    for (String l : all) {
+      String h = Uri.parse(l).getHost();
+      if (skipHost.isEmpty() || !skipHost.equals(h)) list.add(l);
+    }
+    // 刚断的那个地址也接着试（排在最后）：Tailscale 断几秒又会回来，不能就此只剩局域网地址
+    if (!skipHost.isEmpty()) for (String l : all) if (!list.contains(l)) list.add(l);
+    if (list.isEmpty()) list = all;
+    final int seq = ++bootSeq;
+    showingOffline = false;
+    bootProbing = true;
+    final boolean paired = curPaired();
+    // 存过离线版的：先把存着的那份打开给人看（?boot=1：离线缓存 0ms 直接返回存货），后台接着试连；连电脑的事在右上角和浮层显示，不再整屏「正在连电脑」。
+    // 换地址重试（skipHost）时不走这条
+    final String kept = paired && skipHost.isEmpty() ? curStr("offline") : "";
+    final String keptHost = kept.isEmpty() ? "" : Uri.parse(kept).getHost();
+    if (!kept.isEmpty()) { offlineTry = true; openWeb(kept + "?boot=1"); }
+    else showStatus("正在连「" + curName() + "」…", false);
+    // 几个地址一起试，但按配对时的先后挑（Tailscale 排最前）：在家走 Tailscale 也是直连，切到流量时地址不变、不会断。
+    // 若排后面的地址（如局域网 IP）已经通了，排前面的最多再等 1 秒就切过去，不干等满 3.5 秒
+    final List<String> order = list;
+    final int[] state = new int[order.size()]; // 0 在试，1 通，2 不通
+    final AtomicBoolean picked = new AtomicBoolean(false);
+    final AtomicBoolean graceArmed = new AtomicBoolean(false);
+    final Runnable pickAnyConnected = () -> {
+      int hit = -1;
+      synchronized (state) {
+        if (picked.get()) return;
+        for (int k = 0; k < state.length; k++) if (state[k] == 1) { hit = k; break; }
+        if (hit < 0) return;
+        picked.set(true);
+      }
+      Uri bu = Uri.parse(order.get(hit));
+      final String url = paired ? ("https://" + bu.getHost() + ":" + bu.getPort() + "/") : order.get(hit);
+      main.post(() -> {
+        if (seq != bootSeq) return;
+        bootProbing = false;
+        if (bu.getHost().equals(keptHost) && web != null && web.getParent() == root && web.getVisibility() == View.VISIBLE) return;
+        if (paired && devToken(url).isEmpty()) borrowDev(url);
+        openWeb(url);
+      });
+    };
+    for (int i = 0; i < order.size(); i++) {
+      final int idx = i;
+      final String link = order.get(i);
+      pool.execute(() -> {
+        Uri u = Uri.parse(link);
+        boolean ok = false;
+        try (Socket sk = new Socket()) {
+          sk.connect(new InetSocketAddress(u.getHost(), u.getPort()), 3500);
+          ok = true;
+        } catch (Exception ignored) { }
+        synchronized (state) {
+          state[idx] = ok ? 1 : 2;
+          if (picked.get()) return;
+          int best = -1;
+          boolean pending = false;
+          for (int k = 0; k < state.length; k++) {
+            if (state[k] == 0) { pending = true; break; }
+            if (state[k] == 1) { best = k; break; }
+          }
+          if (best >= 0) {
+            picked.set(true);
+            Uri bu = Uri.parse(order.get(best));
+            final String url = paired ? ("https://" + bu.getHost() + ":" + bu.getPort() + "/") : order.get(best);
+            main.post(() -> {
+              if (seq != bootSeq) return;
+              bootProbing = false;
+              // 存着的那份就是这个地址且已正常显示：离线缓存自己会连上电脑，不用再开一遍
+              if (bu.getHost().equals(keptHost) && web != null && web.getParent() == root && web.getVisibility() == View.VISIBLE) return;
+              if (paired && devToken(url).isEmpty()) borrowDev(url);
+              openWeb(url);
+            });
+          } else if (ok && pending && graceArmed.compareAndSet(false, true)) {
+            main.postDelayed(() -> { if (seq == bootSeq) pickAnyConnected.run(); }, 1000);
+          } else if (!pending) {
+            picked.set(true);
+            main.post(() -> {
+              if (seq != bootSeq) return;
+              bootProbing = false;
+              if (!kept.isEmpty() && web != null && web.getParent() == root && web.getVisibility() == View.VISIBLE) return;   // 已经正常显示着存着的那份，浮层标离线
+              if (kept.isEmpty()) {
+                String off = curStr("offline");
+                if (!off.isEmpty()) { offlineTry = true; openWeb(off + "?boot=1"); return; }
+              }
+              showingOffline = true;
+              showStatus("连不上「" + curName() + "」", true);
+            });
+          }
+        }
+      });
+    }
+  }
+
+  private GradientDrawable roundBg(int fill, float radiusDp, int stroke) {
+    GradientDrawable g = new GradientDrawable();
+    g.setColor(fill);
+    g.setCornerRadius(dp(radiusDp));
+    if (stroke != 0) g.setStroke(Math.max(1, dp(1)), stroke);
+    return g;
+  }
+
+  private TextView makeBtn(String label, boolean primary) {
+    TextView b = new TextView(this);
+    b.setText(label);
+    b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+    b.setGravity(Gravity.CENTER);
+    b.setMinHeight(dp(48));
+    b.setPadding(dp(24), dp(12), dp(24), dp(12));
+    int honey = Color.parseColor("#F5B92E");
+    int honeyInk = Color.parseColor("#2B1F00");
+    int ink = dark ? Color.parseColor("#ECEEF3") : Color.parseColor("#14151A");
+    int line = dark ? Color.parseColor("#2A2C35") : Color.parseColor("#E7E8EC");
+    int fill = primary ? honey : (dark ? Color.parseColor("#22242C") : Color.parseColor("#F4F5F7"));
+    b.setTextColor(primary ? honeyInk : ink);
+    b.setTypeface(Typeface.DEFAULT, primary ? Typeface.BOLD : Typeface.NORMAL);
+    GradientDrawable bg = roundBg(fill, 14, primary ? 0 : line);
+    GradientDrawable mask = roundBg(Color.BLACK, 14, 0);
+    b.setBackground(new RippleDrawable(ColorStateList.valueOf(dark ? 0x33FFFFFF : 0x22000000), bg, mask));
+    b.setClickable(true);
+    b.setFocusable(true);
+    return b;
+  }
+
+  private void showStatus(String msg, boolean retry) {
+    LinearLayout box = new LinearLayout(this);
+    box.setOrientation(LinearLayout.VERTICAL);
+    box.setGravity(Gravity.CENTER);
+    int pad = dp(32);
+    box.setPadding(pad, pad, pad, pad);
+
+    ImageView logo = new ImageView(this);
+    logo.setImageResource(R.mipmap.ic_launcher);
+    LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(56), dp(56));
+    iconLp.bottomMargin = dp(18);
+    box.addView(logo, iconLp);
+
+    TextView tv = new TextView(this);
+    tv.setText(msg);
+    tv.setGravity(Gravity.CENTER);
+    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+    tv.setTextColor(dark ? Color.parseColor("#9A9CAB") : Color.parseColor("#7B7F8C"));
+    box.addView(tv, new LinearLayout.LayoutParams(-1, -2));
+
+    if (retry) {
+      TextView b = makeBtn("重试", true);
+      b.setOnClickListener(v -> boot());
+      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(50));
+      lp.topMargin = dp(24);
+      box.addView(b, lp);
+
+      TextView reset = makeBtn("换电脑", false);
+      reset.setOnClickListener(v -> chooseHost());
+      LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(-1, dp(48));
+      lp2.topMargin = dp(10);
+      box.addView(reset, lp2);
+    }
+    root.removeAllViews();
+    root.addView(box, new FrameLayout.LayoutParams(-1, -1));
+  }
+
+  private void showSetup() {
+    showingOffline = false;
+    LinearLayout box = new LinearLayout(this);
+    box.setOrientation(LinearLayout.VERTICAL);
+    box.setGravity(Gravity.CENTER_VERTICAL);
+    int pad = dp(28);
+    box.setPadding(pad, pad, pad, pad);
+
+    LinearLayout top = new LinearLayout(this);
+    top.setOrientation(LinearLayout.HORIZONTAL);
+    top.setGravity(Gravity.CENTER_VERTICAL);
+    ImageView logo = new ImageView(this);
+    logo.setImageResource(R.mipmap.ic_launcher);
+    LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(40), dp(40));
+    ilp.rightMargin = dp(12);
+    top.addView(logo, ilp);
+    TextView head = new TextView(this);
+    head.setText(cur() == null ? "连接 CatBox 电脑" : "添加电脑");
+    head.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+    head.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+    head.setTextColor(dark ? Color.parseColor("#ECEEF3") : Color.parseColor("#14151A"));
+    top.addView(head);
+    box.addView(top);
+
+    final EditText in = new EditText(this);
+    in.setHint("贴入电脑「手机和别的电脑」里的地址和指纹");
+    in.setTextColor(dark ? Color.parseColor("#ECEEF3") : Color.parseColor("#14151A"));
+    in.setHintTextColor(dark ? Color.parseColor("#9A9CAB") : Color.parseColor("#7B7F8C"));
+    in.setMinLines(3);
+    in.setPadding(dp(14), dp(12), dp(14), dp(12));
+    int wash = dark ? Color.parseColor("#22242C") : Color.parseColor("#F4F5F7");
+    int line = dark ? Color.parseColor("#2A2C35") : Color.parseColor("#E7E8EC");
+    in.setBackground(roundBg(wash, 14, line));
+    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+    lp.topMargin = dp(20);
+    box.addView(in, lp);
+
+    TextView go = makeBtn("连接", true);
+    LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(-1, dp(50));
+    lp2.topMargin = dp(16);
+    box.addView(go, lp2);
+    go.setOnClickListener(v -> {
+      String text = in.getText().toString();
+      List<String> links = parseLinks(text);
+      Matcher m = Pattern.compile("\\b[0-9a-fA-F]{64}\\b").matcher(text);
+      if (links.isEmpty() || !m.find()) { in.setError("要有配对地址和 64 位指纹"); return; }
+      savePair(String.join(",", links), m.group().toLowerCase(), false, null);
+      activeUrl = "";
+      boot();
+    });
+    // 已经配过电脑：加电脑加到一半可以回去
+    if (cur() != null) {
+      TextView back = makeBtn("取消", false);
+      back.setOnClickListener(v -> boot());
+      LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(-1, dp(48));
+      lp3.topMargin = dp(10);
+      box.addView(back, lp3);
+    }
+    root.removeAllViews();
+    root.addView(box, new FrameLayout.LayoutParams(-1, -1));
+  }
+
+  // JS 桥会注入到 WebView 里每一层框（包括别的网站嵌进来的框）：能动配对、换电脑、开调试的方法要带这把钥匙。
+  // 钥匙每次启动随机生成，只在主页面确实是配过的电脑时放进主页面（window.__catboxKey）；跨源的框读不到它
+  private final String bridgeKey = randomKey();
+  private static String randomKey() {
+    byte[] b = new byte[16];
+    new java.security.SecureRandom().nextBytes(b);
+    StringBuilder sb = new StringBuilder();
+    for (byte x : b) sb.append(String.format("%02x", x));
+    return sb.toString();
+  }
+  private boolean keyOk(String k) {
+    return k != null && MessageDigest.isEqual(k.getBytes(), bridgeKey.getBytes());
+  }
+  // 同一台电脑的页面：协议、主机、端口都对得上；http 只认本机回环（模拟器、试用版经 adb reverse）
+  // 存到手机（Saver）：在后台取、存完提示一句；配过对的那台电脑才带凭据、认指纹
+  private void saveToPhone(String url, String mime, String disposition) {
+    final boolean ours = url.startsWith("data:") || sameSite(Uri.parse(url), activeUrl == null || activeUrl.isEmpty() ? null : Uri.parse(activeUrl));
+    final String p = pin;
+    pool.execute(() -> {
+      String msg;
+      try {
+        Saver.Saved got = Saver.save(this, url, mime, disposition, ours, p);
+        msg = got.image ? Saver.t("已存到相册", "Saved to Photos") : Saver.t("已存到「下载」：", "Saved to Downloads: ") + got.name;
+      } catch (Exception e) {
+        msg = Saver.t("没存上", "Couldn't save");
+      }
+      final String m = msg;
+      main.post(() -> Toast.makeText(MainActivity.this, m, Toast.LENGTH_SHORT).show());
+    });
+  }
+
+  private static boolean sameSite(Uri a, Uri b) {
+    if (a == null || b == null || a.getScheme() == null || a.getHost() == null) return false;
+    boolean scheme = "https".equals(a.getScheme()) || ("http".equals(a.getScheme()) && (a.getHost().equals("127.0.0.1") || a.getHost().equals("localhost")));
+    return scheme && a.getScheme().equals(b.getScheme()) && a.getHost().equals(b.getHost()) && a.getPort() == b.getPort();
+  }
+  private void giveKey(WebView view, String loaded) {
+    if (loaded == null || activeUrl == null || activeUrl.isEmpty()) return;
+    Uri a = Uri.parse(loaded), b = Uri.parse(activeUrl);
+    if (!sameSite(a, b)) return;
+    view.evaluateJavascript("window.__catboxKey=" + JSONObject.quote(bridgeKey) + ";window.dispatchEvent(new Event('catbox-key'));", null);
+  }
+
+  private final class Bridge {
+    // 页面靠它知道这一版要带钥匙
+    @JavascriptInterface public boolean keyed() { return true; }
+    @JavascriptInterface public void setTheme(final String mode) {
+      main.post(() -> {
+        boolean wantDark = "dark".equals(mode) || ("system".equals(mode) && (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES);
+        applySystemBars(wantDark);
+      });
+    }
+    @JavascriptInterface public void haptic() {
+      main.post(() -> { if (root != null) root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); });
+    }
+    @JavascriptInterface public void toast(final String msg) {
+      if (msg != null && !msg.isEmpty()) main.post(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show());
+    }
+    @JavascriptInterface public void listen() {
+      main.post(() -> {
+        Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN");
+        i.putExtra(RecognizerIntent.EXTRA_PROMPT, "说话");
+        try { startActivityForResult(i, REQ_SPEECH); }
+        catch (Exception e) { Toast.makeText(MainActivity.this, "系统语音输入不可用", Toast.LENGTH_SHORT).show(); }
+      });
+    }
+    @JavascriptInterface public void offlineReady(final String url) {
+      if (url == null || !url.matches("(https://[A-Za-z0-9.\\-]+(:\\d{2,5})?|http://(127\\.0\\.0\\.1|localhost):\\d{2,5})/")) return;
+      // 记在地址所属的那台电脑下面（不在配过的哪台里就记给现在这台）
+      main.post(() -> {
+        String h = Uri.parse(url).getHost();
+        JSONArray a = hosts();
+        for (int i = 0; i < a.length(); i++) {
+          JSONObject x = a.optJSONObject(i);
+          if (x == null) continue;
+          for (String l : parseLinks(x.optString("links"))) if (Uri.parse(l).getHost().equals(h)) { put(x, "offline", url); putHost(x); return; }
+        }
+        setCur("offline", url);
+      });
+    }
+    // 外壳报这台电脑的名字（/api/tree 的 computer）：换电脑时显示
+    @JavascriptInterface public void hostName(final String name) {
+      if (name == null || name.trim().isEmpty() || name.length() > 80) return;
+      main.post(() -> { if (!name.trim().equals(curStr("name"))) setCur("name", name.trim()); });
+    }
+    // 配过的几台电脑：{ current, list: [{ id, name }] }（id 是证书指纹的前 12 位；外壳左栏顶上显示现在这台的名字）
+    @JavascriptInterface public String hostList(final String k) {
+      if (!keyOk(k)) return null;
+      JSONObject o = new JSONObject();
+      JSONArray list = new JSONArray(), a = hosts();
+      for (int i = 0; i < a.length(); i++) {
+        JSONObject h = a.optJSONObject(i);
+        if (h == null) continue;
+        JSONObject x = new JSONObject();
+        String id = h.optString("pin");
+        put(x, "id", id.substring(0, Math.min(12, id.length())));
+        put(x, "name", nameOf(h));
+        list.put(x);
+      }
+      String now = prefs.getString("current", "");
+      put(o, "current", now.substring(0, Math.min(12, now.length())));
+      put(o, "list", list);
+      return o.toString();
+    }
+    @JavascriptInterface public void chooseHost(final String k) {
+      if (!keyOk(k)) return;
+      main.post(() -> MainActivity.this.chooseHost());
+    }
+    // 页面上的「换电脑」菜单调这几个（id 是 hostList 给的前 12 位）：换到这台、加一台（回配对界面）、移除一台（页面那边先问过）
+    @JavascriptInterface public void useHost(final String id, final String k) {
+      if (!keyOk(k)) return;
+      main.post(() -> {
+        String full = fullId(id);
+        if (full.isEmpty()) return;
+        if (full.equals(prefs.getString("current", "")) && !showingOffline) return;
+        prefs.edit().putString("current", full).apply();
+        activeUrl = "";
+        boot();
+      });
+    }
+    @JavascriptInterface public void addHost(final String k) {
+      if (!keyOk(k)) return;
+      main.post(() -> showSetup());
+    }
+    @JavascriptInterface public void removeHost(final String id, final String k) {
+      if (!keyOk(k)) return;
+      main.post(() -> { String full = fullId(id); if (!full.isEmpty()) dropHost(full); });
+    }
+    @JavascriptInterface public void fullscreen(final boolean on) {
+      main.post(() -> setFull(on));
+    }
+    @JavascriptInterface public void reconnect() {
+      main.post(() -> boot());
+    }
+    // 离线横条的「重试」：不整屏「正在连电脑」，悄悄把配对的几个地址按先后试一遍；能连的就是现在这个回页面 true，是别的就换过去，都不通回 false
+    @JavascriptInterface public void retry() {
+      main.post(() -> quietRetry());
+    }
+    // 离线横条的「重新配对」：换了电脑地址或证书时，回到配对界面
+    @JavascriptInterface public void pair(final String k) {
+      if (!keyOk(k)) return;
+      main.post(() -> showSetup());
+    }
+    // WebView 调试默认关，避免插 USB 时暴露配对凭据与页面内容；验收时在「设置 › 通用」手动打开
+    @JavascriptInterface public boolean webDebug() {
+      return prefs.getBoolean("webview_debug", false);
+    }
+    @JavascriptInterface public void setWebDebug(final boolean on, final String k) {
+      if (!keyOk(k)) return;
+      prefs.edit().putBoolean("webview_debug", on).apply();
+      main.post(() -> WebView.setWebContentsDebuggingEnabled(on));
+    }
+  }
+
+  private void quietRetry() {
+    final List<String> all = parseLinks(curStr("links"));
+    final String cur = activeUrl == null || activeUrl.isEmpty() ? "" : Uri.parse(activeUrl).getHost();
+    pool.execute(() -> {
+      String hit = null;
+      for (String l : all) {
+        Uri u = Uri.parse(l);
+        try (Socket sk = new Socket()) { sk.connect(new InetSocketAddress(u.getHost(), u.getPort()), 3500); hit = l; break; }
+        catch (Exception ignored) { }
+      }
+      final String got = hit;
+      main.post(() -> {
+        if (web == null) return;
+        if (got == null) { web.evaluateJavascript("window.catboxRetried&&window.catboxRetried(false)", null); return; }
+        Uri bu = Uri.parse(got);
+        if (bu.getHost().equals(cur)) { web.evaluateJavascript("window.catboxRetried&&window.catboxRetried(true)", null); return; }
+        String url = curPaired() ? ("https://" + bu.getHost() + ":" + bu.getPort() + "/") : got;
+        if (devToken(url).isEmpty()) borrowDev(url);
+        openWeb(url);
+      });
+    });
+  }
+
+  // 主页面报错后看页面到底打开没有：外壳在（从离线缓存打开的）就照常显示；还在载入的过一会儿再看；真打不开才走「连不上」
+  private static final String SERVED_JS = "(function(){try{if(document.getElementById('cols'))return 'shell';"
+      + "return (String(location.href).indexOf('chrome-error')===0||document.readyState==='complete')?'error':'wait';}catch(e){return 'error';}})()";
+  private void checkServed(final WebView view, final String failedHost, final boolean wasOffline, final int tries) {
+    main.postDelayed(() -> view.evaluateJavascript(SERVED_JS, v -> {
+      if ("\"shell\"".equals(v)) {
+        offlineTry = false; showingOffline = false;
+        view.setVisibility(View.VISIBLE);
+        if (web != null && web.getParent() != root) { root.removeAllViews(); root.addView(web, new FrameLayout.LayoutParams(-1, -1)); }
+        return;
+      }
+      if ("\"wait\"".equals(v) && tries < 10) { checkServed(view, failedHost, wasOffline, tries + 1); return; }
+      notServed(failedHost, wasOffline);
+    }), tries == 0 ? 400 : 500);
+  }
+
+  private void notServed(final String failedHost, final boolean wasOffline) {
+    offlineTry = false;
+    // 启动时并行探活还在试其它地址（如局域网 IP）：不抢先闪「连不上电脑」，等探活挑出能连的或全部不通时再决定
+    if (wasOffline && bootProbing) return;
+    // 连不上时打开的离线版也打不开（还没存过）：就停在「连不上电脑」，不再换地址重试
+    if (wasOffline) { showingOffline = true; showStatus("连不上「" + curName() + "」", true); return; }
+    // 切网或旧 IP 失效时自动尝试其它候选地址（Tailscale / 局域网 / .local）
+    List<String> all = parseLinks(curStr("links"));
+    if (!failedHost.isEmpty() && all.size() > 1 && activeUrl.contains(failedHost)) {
+      activeUrl = "";
+      bootExcluding(failedHost);
+      return;
+    }
+    showingOffline = true;
+    showStatus("连不上「" + curName() + "」", true);
+  }
+
+  private void openWeb(String url) {
+    activeUrl = url;
+    if (web == null) {
+      web = new WebView(this);
+      WebSettings s = web.getSettings();
+      s.setJavaScriptEnabled(true);
+      s.setDomStorageEnabled(true);
+      s.setDatabaseEnabled(true);
+      s.setAllowFileAccess(false);
+      s.setMediaPlaybackRequiresUserGesture(false);
+      s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+      web.addJavascriptInterface(new Bridge(), "CatboxAndroid");
+      CookieManager cm = CookieManager.getInstance();
+      cm.setAcceptCookie(true);
+      cm.setAcceptThirdPartyCookies(web, true);
+      web.setWebViewClient(new WebViewClient() {
+        @Override public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+          try {
+            X509Certificate cert = error.getCertificate().getX509Certificate();
+            if (cert != null && !pin.isEmpty()) {
+              byte[] d = MessageDigest.getInstance("SHA-256").digest(cert.getEncoded());
+              StringBuilder sb = new StringBuilder();
+              for (byte b : d) sb.append(String.format("%02x", b));
+              if (sb.toString().equalsIgnoreCase(pin)) { handler.proceed(); return; }
+            }
+          } catch (Exception ignored) { }
+          handler.cancel();
+        }
+        @Override public void onPageStarted(WebView view, String started, Bitmap favicon) {
+          mainHttpErr = false;
+          mainNetErr = false;
+        }
+        @Override public void onReceivedHttpError(WebView view, WebResourceRequest req, WebResourceResponse resp) {
+          if (req == null || !req.isForMainFrame() || resp == null) return;
+          int code = resp.getStatusCode();
+          if (code == 403) {
+            mainHttpErr = true;
+            setCur("paired", false);
+            main.post(() -> showStatus("配对已过期，请在电脑上重新点「配对」", true));
+          } else if (code >= 500) {
+            // 服务端重启瞬间或代理回 5xx：不把原始错误页露给用户，走外壳检查/切换地址
+            mainHttpErr = true;
+            view.setVisibility(View.INVISIBLE);
+            final String failedHost = req.getUrl() != null ? req.getUrl().getHost() : "";
+            checkServed(view, failedHost, offlineTry, 0);
+          }
+        }
+        @Override public void onPageFinished(WebView view, String loaded) {
+          offlineTry = false;
+          final boolean failed = mainHttpErr || mainNetErr;
+          if (!failed) giveKey(view, loaded);
+          if (!failed && loaded != null && !loaded.startsWith("chrome-error")) view.setVisibility(View.VISIBLE);
+          if (!failed && loaded != null && loaded.startsWith("https://") && !loaded.contains("/p/")) {
+            setCur("paired", true);
+            CookieManager.getInstance().flush();
+            showingOffline = false;
+            // 落到配对码页 = 这个地址的凭据不认：借别的地址的凭据重进一次；进了正经页面就把凭据抄给其它地址
+            final String origin = originOf(loaded);
+            view.evaluateJavascript("!!document.querySelector('script[src*=\"pair.js\"]')", v -> {
+              if ("true".equals(v)) {
+                if (!borrowedOnce && borrowDev(origin)) { borrowedOnce = true; view.reload(); }
+              } else {
+                borrowedOnce = false;
+                spreadDev(origin);
+              }
+            });
+          }
+        }
+        @Override public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
+          if (req == null || !req.isForMainFrame()) return;
+          // 藏起 WebView 防露原始错误页，离线外壳就绪后由 checkServed 恢复
+          mainNetErr = true;
+          view.setVisibility(View.INVISIBLE);
+          final String failedHost = req.getUrl() != null ? req.getUrl().getHost() : "";
+          checkServed(view, failedHost, offlineTry, 0);
+        }
+      });
+      // 长按图片：问一句「保存图片」，存进相册；页面里点了下载链接：直接存进「下载」（内嵌浏览器自己不带这两样）
+      web.setOnLongClickListener(v -> {
+        WebView.HitTestResult hit = web.getHitTestResult();
+        int type = hit == null ? 0 : hit.getType();
+        if (type != WebView.HitTestResult.IMAGE_TYPE && type != WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) return false;
+        final String src = hit.getExtra();
+        if (src == null || !(src.startsWith("http") || src.startsWith("data:image/"))) return false;
+        new android.app.AlertDialog.Builder(this)
+          .setItems(new String[] { Saver.t("保存图片", "Save image") }, (d, which) -> saveToPhone(src, "", ""))
+          .show();
+        return true;
+      });
+      web.setDownloadListener((link, ua, disposition, mime, length) -> saveToPhone(link, mime, disposition));
+      web.setWebChromeClient(new WebChromeClient() {
+        @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> cb, FileChooserParams params) {
+          if (fileCb != null) fileCb.onReceiveValue(null);
+          fileCb = cb;
+          Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+          pick.addCategory(Intent.CATEGORY_OPENABLE);
+          pick.setType("*/*");
+          pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+          if (pick.resolveActivity(getPackageManager()) == null) {
+            pick = new Intent(Intent.ACTION_GET_CONTENT);
+            pick.addCategory(Intent.CATEGORY_OPENABLE);
+            pick.setType("*/*");
+            pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+          }
+          try {
+            startActivityForResult(Intent.createChooser(pick, "选文件"), REQ_FILE);
+            return true;
+          } catch (Exception e) {
+            fileCb = null;
+            return false;
+          }
+        }
+        @Override public void onPermissionRequest(PermissionRequest req) {
+          boolean wantsAudio = false;
+          for (String r : req.getResources()) if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) wantsAudio = true;
+          // 只给配过的那台电脑的页面开麦克风：别的网站嵌进来的框要麦克风一律拒
+          Uri from = req.getOrigin(), at = activeUrl == null || activeUrl.isEmpty() ? null : Uri.parse(activeUrl);
+          boolean ours = sameSite(from, at);
+          if (!wantsAudio || !ours) { req.deny(); return; }
+          if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            req.grant(new String[] { PermissionRequest.RESOURCE_AUDIO_CAPTURE });
+          } else {
+            pendingPerm = req;
+            requestPermissions(new String[] { Manifest.permission.RECORD_AUDIO }, REQ_MIC);
+          }
+        }
+      });
+    }
+    web.setBackgroundColor(dark ? Color.parseColor("#16171C") : Color.WHITE);
+    // 上一页没打开时画面上还是那张错误页：换地址重开先别亮，等新页面载完（onPageFinished）再亮
+    web.setVisibility(mainNetErr || mainHttpErr ? View.INVISIBLE : View.VISIBLE);
+    root.removeAllViews();
+    root.addView(web, new FrameLayout.LayoutParams(-1, -1));
+    web.loadUrl(url);
+  }
+
+  @Override protected void onActivityResult(int code, int result, Intent data) {
+    if (code == REQ_SPEECH) {
+      if (result == RESULT_OK && data != null && web != null) {
+        ArrayList<String> got = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+        String text = got != null && !got.isEmpty() ? got.get(0) : "";
+        if (!text.isEmpty()) {
+          String js = "window.catboxSpeechResult && window.catboxSpeechResult(" + JSONObject.quote(text) + ")";
+          web.evaluateJavascript(js, null);
+        }
+      }
+      return;
+    }
+    if (code != REQ_FILE || fileCb == null) return;
+    ValueCallback<Uri[]> cb = fileCb;
+    fileCb = null;
+    if (result != RESULT_OK || data == null) { cb.onReceiveValue(null); return; }
+    List<Uri> uris = new ArrayList<>();
+    ClipData clip = data.getClipData();
+    if (clip != null) {
+      for (int i = 0; i < clip.getItemCount(); i++) {
+        Uri u = clip.getItemAt(i).getUri();
+        if (u != null) uris.add(u);
+      }
+    } else if (data.getData() != null) {
+      uris.add(data.getData());
+    }
+    cb.onReceiveValue(uris.isEmpty() ? null : uris.toArray(new Uri[0]));
+  }
+
+  @Override public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
+    if (code != REQ_MIC || pendingPerm == null) return;
+    PermissionRequest req = pendingPerm;
+    pendingPerm = null;
+    if (res.length > 0 && res[0] == PackageManager.PERMISSION_GRANTED) {
+      req.grant(new String[] { PermissionRequest.RESOURCE_AUDIO_CAPTURE });
+    } else {
+      req.deny();
+    }
+  }
+
+  @Override public void onBackPressed() {
+    if (web != null && web.getParent() == root) {
+      web.evaluateJavascript(
+        "(() => { if (typeof window.catboxBack === 'function' && window.catboxBack()) return '1'; const d = document.querySelector('dialog[open]'); if (d) { d.close(); return '1'; } const m = document.getElementById('menu'); if (m && !m.hidden) { m.hidden = true; return '1'; } return ''; })()",
+        v -> {
+          if ("\"1\"".equals(v)) return;
+          if (web.canGoBack()) web.goBack();
+          else MainActivity.super.onBackPressed();
+        });
+      return;
+    }
+    super.onBackPressed();
+  }
+
+  private int dp(float n) { return Math.round(n * getResources().getDisplayMetrics().density); }
+}

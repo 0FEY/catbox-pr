@@ -1,0 +1,98 @@
+// 手机横竖都是手机布局：横过来宽过 760 也不切到电脑三栏（平板、电脑照旧）；手机上回车是换行，发送点发送钮
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createCatbox } from '../server.mjs';
+import { chatPageServer, openBrowser } from './_browser.mjs';
+
+const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const browser = await openBrowser();
+const ui = { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' };
+test.after(() => browser?.close());
+
+test('手机横过来（844×390）还是手机布局：顶上三个主页签，一次只看一栏；平板横屏照旧三栏', ui, async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-land-'));
+  const home = path.join(top, 'home');
+  await mkdir(path.join(top, 'aa', '.catbox'), { recursive: true });
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(top, 'aa', '.catbox', 'chat.json'), JSON.stringify({ id: 'aa', name: 'aa' }));
+  await writeFile(path.join(home, 'roots.json'), JSON.stringify([{ id: 'aa', dir: path.join(top, 'aa') }]));
+  const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), agentOptions: { models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${box.server.address().port}/`;
+  const look = async (viewport, touch) => {
+    const ctx = await browser.newContext({ viewport, hasTouch: touch, isMobile: touch });
+    const page = await ctx.newPage();
+    try {
+      await page.goto(base);
+      await page.waitForSelector('.node[data-id="aa"] button.name', { state: 'attached' });
+      await page.waitForTimeout(300);
+      return await page.evaluate(() => {
+        const tabs = document.querySelector('.mtop-tabs'), mid = document.getElementById('mid').getBoundingClientRect();
+        return { tabs: !!tabs && getComputedStyle(tabs).display !== 'none' && tabs.getBoundingClientRect().height > 0, midW: Math.round(mid.width) };
+      });
+    } finally { await ctx.close(); }
+  };
+  try {
+    const phone = await look({ width: 844, height: 390 }, true);
+    assert.ok(phone.tabs, '手机横屏有顶上三个主页签');
+    assert.equal(phone.midW, 844, '对话那一栏占满整个宽度');
+    const pad = await look({ width: 1180, height: 820 }, true);
+    assert.ok(!pad.tabs && pad.midW < 1180, `平板横屏照旧三栏：${JSON.stringify(pad)}`);
+    const laptop = await look({ width: 1280, height: 480 }, false);
+    assert.ok(!laptop.tabs, '电脑窗口拉矮了也还是三栏');
+
+    // 桌面端折叠（.cols.wide）后进入 <= 760px 窄屏：列表与对话栏依然可见，不被 visibility: hidden 盖成白屏
+    const narrowCtx = await browser.newContext({ viewport: { width: 759, height: 900 } });
+    const narrowPage = await narrowCtx.newPage();
+    try {
+      await narrowPage.addInitScript(() => localStorage.setItem('catbox.wide', 'true'));
+      await narrowPage.goto(`http://127.0.0.1:${box.server.address().port}/`);
+      await narrowPage.waitForSelector('.cols.wide', { timeout: 5000 });
+      const vis = await narrowPage.evaluate(() => ({
+        left: getComputedStyle(document.getElementById('left')).visibility,
+        mid: getComputedStyle(document.getElementById('mid')).visibility,
+      }));
+      assert.deepEqual(vis, { left: 'visible', mid: 'visible' }, '窄屏下列表与对话栏不能被 .cols.wide 隐藏');
+    } finally { await narrowCtx.close(); }
+  } finally {
+    box.server.closeAllConnections?.(); box.server.close();
+    await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('手机上回车换行、不发送（键盘上那个键写换行）；电脑上回车照旧发送', ui, async () => {
+  const sent = [];
+  const srv = await chatPageServer(async (req, res, p) => {
+    if (p === '/term/api/agent/send') { let b = ''; for await (const c of req) b += c; sent.push(JSON.parse(b || '{}').text); res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end('{"ok":true}'); }
+  });
+  const run = async (viewport, touch) => {
+    const ctx = await browser.newContext({ viewport, hasTouch: touch, isMobile: touch, userAgent: touch ? 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148' : undefined });
+    const page = await ctx.newPage();
+    try {
+      await page.goto(`${srv.base}/term/chat?id=x`);
+      await page.waitForFunction(() => document.documentElement.classList.contains('booted'));
+      // 没有真的对话服务，「正在打开」的遮罩一直盖着：拿掉它，只测回车这一下
+      await page.addStyleTag({ content: '#cover { display: none !important; }' });
+      await page.click('#text');
+      await page.keyboard.type('第一行');
+      await page.keyboard.press('Enter');
+      await page.keyboard.type('第二行');
+      await page.waitForTimeout(300);
+      return { value: await page.$eval('#text', t => t.value), hint: await page.$eval('#text', t => t.getAttribute('enterkeyhint')) };
+    } finally { await ctx.close(); }
+  };
+  try {
+    const phone = await run({ width: 390, height: 844 }, true);
+    assert.equal(phone.value, '第一行\n第二行', '手机上回车换行');
+    assert.equal(phone.hint, 'enter');
+    assert.deepEqual(sent, [], '手机上回车没发出去');
+    const desk = await run({ width: 1280, height: 820 }, false);
+    for (let i = 0; i < 30 && !sent.length; i++) await new Promise(r => setTimeout(r, 50));
+    assert.deepEqual(sent, ['第一行'], '电脑上回车发送');
+    assert.equal(desk.hint, 'send');
+  } finally { srv.server.closeAllConnections?.(); srv.server.close(); }
+});

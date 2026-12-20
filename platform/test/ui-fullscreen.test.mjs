@@ -1,0 +1,157 @@
+// 全屏：右栏每一页都能一键盖满整个屏幕，跟着手机方向转（竖着进、横过来照样铺满），Esc / 退出钮 / 返回键退出；页面里也能自己发消息进出
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createCatbox } from '../server.mjs';
+import { openBrowser } from './_browser.mjs';
+
+const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const browser = await openBrowser();
+test.after(() => browser?.close());
+
+async function setup() {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-full-'));
+  const home = path.join(top, 'home'), proj = path.join(top, 'game');
+  await mkdir(home, { recursive: true });
+  await mkdir(proj, { recursive: true });
+  const game = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end('<!doctype html><body style="margin:0;background:#0a0"><canvas id="c"></canvas>'); });
+  await new Promise(r => game.listen(0, '127.0.0.1', r));
+  await writeFile(path.join(home, 'roots.json'), JSON.stringify([{ id: 'game', dir: proj }]));
+  await mkdir(path.join(proj, '.catbox'), { recursive: true });
+  await writeFile(path.join(proj, '.catbox', 'chat.json'), JSON.stringify({ id: 'game', name: '贪吃蛇', tabs: [{ name: '游戏', url: `http://127.0.0.1:${game.address().port}/` }] }));
+  const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), agentOptions: { models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  return {
+    base: `http://127.0.0.1:${box.server.address().port}/`,
+    async close() { box.server.closeAllConnections?.(); box.server.close(); game.close(); await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); },
+  };
+}
+// 正在露着的那一页在屏幕上的位置
+const shown = page => page.evaluate(() => {
+  const v = [...document.getElementById('views').children].find(x => !x.hasAttribute('data-off') && x.tagName === 'IFRAME');
+  if (!v) return null;
+  const r = v.getBoundingClientRect(), hit = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+  return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), vw: innerWidth, vh: innerHeight, top: hit === v, exit: !document.getElementById('full-exit').hidden };
+});
+// 进出全屏后位置要等外壳下一次排版才到位：机器忙时量早了是半新半旧的位置，等它停在要的样子（最多 3 秒）再比
+const settle = async (page, want) => { let got; for (let i = 0; i < 60; i++) { got = await shown(page); if (JSON.stringify(got) === JSON.stringify(want)) break; await page.waitForTimeout(50); } return got; };
+const waitFrame = async page => { for (let i = 0; i < 100; i++) { if (await shown(page)) return; await page.waitForTimeout(50); } throw new Error('右栏页面没出来'); };
+
+test('全屏：桌面点全屏铺满窗口、Esc 和退出钮退出；页面自己发消息也能进出', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+  const s = await setup();
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  // 模拟浏览器全屏：进出事件都是异步到的，退出那次故意晚 300 毫秒（机器忙时真会这样）
+  await page.addInitScript(() => {
+    let el = null;
+    Object.defineProperty(Document.prototype, 'fullscreenElement', { configurable: true, get: () => el });
+    const fire = ms => setTimeout(() => document.dispatchEvent(new Event('fullscreenchange')), ms);
+    // 跟真浏览器一样：不是用户点出来的（页面发消息要全屏）不让进浏览器全屏
+    Element.prototype.requestFullscreen = function () { if (window.event?.type === 'message') return Promise.reject(new TypeError('Permissions check failed')); el = this; fire(20); return Promise.resolve(); };
+    Document.prototype.exitFullscreen = function () { el = null; fire(300); return Promise.resolve(); };
+  });
+  try {
+    await page.goto(s.base);
+    await page.click('.node[data-id="game"] button.name');
+    await waitFrame(page);
+    const before = await shown(page);
+    assert.ok(before.w < 1280 && !before.exit, '平时在右栏里');
+    await page.click('#desk-full');
+    assert.deepEqual(await settle(page, { x: 0, y: 0, w: 1280, h: 800, vw: 1280, vh: 800, top: true, exit: true }), { x: 0, y: 0, w: 1280, h: 800, vw: 1280, vh: 800, top: true, exit: true });
+    // 外壳有焦点时按 Esc
+    await page.evaluate(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+    assert.deepEqual(await settle(page, before), before, 'Esc 退回右栏');
+    // 页面自己要全屏（游戏开局）、自己退
+    await page.evaluate(() => [...document.querySelectorAll('#views iframe')].find(x => !x.hasAttribute('data-off')).contentWindow.eval("parent.postMessage({ catbox: 'fullscreen', on: true }, '*')"));
+    // 消息是异步到的：机器忙时 100 毫秒不一定到，等它到位（最多 3 秒）
+    for (let i = 0; i < 60 && (await shown(page)).w !== 1280; i++) await page.waitForTimeout(50);
+    assert.equal((await shown(page)).w, 1280);
+    // 前面 Esc 退出时浏览器那边的「已退出全屏」晚到（模拟的是 300 毫秒后）：不能把这次又进的全屏关掉
+    await page.waitForTimeout(500);
+    assert.equal((await shown(page)).exit, true, '迟到的退出事件不算');
+    await page.click('#full-exit');
+    // 用户自己退了浏览器全屏（不是外壳退的）：跟着退
+    await page.click('#desk-full');
+    await page.waitForTimeout(100);
+    await page.evaluate(() => document.exitFullscreen());
+    await page.waitForTimeout(500);
+    assert.equal((await shown(page)).exit, false, '浏览器全屏退了跟着退');
+    assert.deepEqual(await settle(page, before), before, '退出钮退回');
+
+    // 全屏下打开全局弹窗：第 1 次 Esc 只关弹窗、保持全屏且焦点不滞留 popup-frame，第 2 次 Esc 退出全屏
+    await page.click('#desk-full');
+    await settle(page, { x: 0, y: 0, w: 1280, h: 800, vw: 1280, vh: 800, top: true, exit: true });
+    await page.evaluate(() => window.postMessage({ catbox: 'popup', title: '测试弹窗', url: '/raw/catbox/tabs/trash/index.html' }, '*'));
+    await page.waitForFunction(() => document.getElementById('popup').open);
+    await page.waitForTimeout(200);
+    // 模拟弹窗打开时外壳收到 Esc：不穿透关全屏
+    await page.evaluate(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    assert.equal((await shown(page)).exit, true, '弹窗打开时 Esc 不穿透关全屏');
+    // 模拟弹窗关闭（如弹窗内按 Esc）：焦点归还顶层退出钮，不再滞留 popup-frame
+    await page.evaluate(() => { document.getElementById('popup-frame').focus(); document.getElementById('popup').close(); });
+    await page.waitForFunction(() => !document.getElementById('popup').open);
+    assert.equal((await shown(page)).exit, true, '关弹窗后保持全屏');
+    assert.notEqual(await page.evaluate(() => document.activeElement?.id), 'popup-frame', '关弹窗后焦点不滞留在已关闭的 popup-frame');
+    await page.evaluate(() => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    assert.deepEqual(await settle(page, before), before, '第 2 次 Esc 顺利退出全屏');
+
+    // 系统页签（div.view.settings 内嵌同源 iframe）全屏时，焦点在内嵌子 iframe 内按 Esc 也能退出全屏
+    await page.click('#home');
+    await page.waitForFunction(() => [...document.querySelectorAll('#views .view.settings iframe')].some(f => f.contentDocument?.readyState === 'complete' && f.contentDocument.location.href !== 'about:blank'));   // 框先是空白页，那也算载完
+    await page.click('#desk-full');
+    await page.waitForFunction(() => document.body.classList.contains('full'));
+    await page.evaluate(() => {
+      const f = [...document.querySelectorAll('#views .view.settings iframe')].find(x => !x.hasAttribute('data-off'));
+      f.contentWindow.dispatchEvent(new f.contentWindow.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    await page.waitForFunction(() => !document.body.classList.contains('full'), null, { timeout: 3000 });
+  } finally { await page.close(); await s.close(); }
+});
+
+test('全屏：手机竖着进全屏，横过来照样铺满整个屏幕，返回键先退出全屏', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+  const s = await setup();
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  try {
+    // 装作在安卓壳里：系统栏和转向归壳管，不调网页全屏
+    await page.addInitScript(() => { window.__fs = []; window.CatboxAndroid = { fullscreen: on => window.__fs.push(on) }; });
+    await page.goto(s.base);
+    await page.tap('.mtop-tabs button[data-pane="left"]');
+    await page.waitForTimeout(400);
+    await page.tap('.node[data-id="game"] button.name');
+    await page.waitForTimeout(400);
+    await page.tap('.mtop-tabs button[data-pane="right"]');
+    await waitFrame(page);
+    await page.waitForTimeout(400);
+    assert.equal(await page.isVisible('#mtop-full'), true, '在「页面」这一栏才有全屏钮');
+    await page.tap('#mtop-full');
+    assert.deepEqual(await settle(page, { x: 0, y: 0, w: 390, h: 844, vw: 390, vh: 844, top: true, exit: true }), { x: 0, y: 0, w: 390, h: 844, vw: 390, vh: 844, top: true, exit: true });
+    await page.setViewportSize({ width: 844, height: 390 });
+    await page.waitForTimeout(200);
+    assert.deepEqual(await settle(page, { x: 0, y: 0, w: 844, h: 390, vw: 844, vh: 390, top: true, exit: true }), { x: 0, y: 0, w: 844, h: 390, vw: 844, vh: 390, top: true, exit: true }, '横过来铺满');
+    // 全屏之上盖着全局弹窗时：第一下返回键先关弹窗（不退全屏），第二下才退全屏
+    await page.evaluate(() => window.postMessage({ catbox: 'popup', title: '测试弹窗', url: '/raw/catbox/tabs/settings/index.html' }, location.origin));
+    await page.waitForFunction(() => document.getElementById('popup')?.open === true);
+    assert.equal(await page.evaluate(() => window.catboxBack()), true);
+    assert.deepEqual(await page.evaluate(() => [document.getElementById('popup')?.open, document.body.classList.contains('full')]), [false, true], '第一下返回键先关全局弹窗，保持全屏');
+    assert.equal(await page.evaluate(() => window.catboxBack()), true);
+    assert.equal((await shown(page)).exit, false, '返回键退出全屏');
+    assert.deepEqual(await page.evaluate(() => [window.__fs, !!document.fullscreenElement]), [[false, true, false], false], '安卓壳：进出各告诉壳一次（开头先还原），不调网页全屏');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(200);
+    assert.equal(await page.evaluate(() => document.body.dataset.pane), 'right', '横屏退全屏转回竖屏仍留在「页面」栏');
+    assert.equal(await page.isVisible('#mtop-full'), true, '转回竖屏在「页面」栏仍显示全屏钮');
+    await page.tap('.mtop-tabs button[data-pane="mid"]');
+    await page.waitForTimeout(400);
+    assert.equal(await page.isVisible('#mtop-full'), false, '对话栏不显示全屏钮');
+  } finally { await page.close(); await s.close(); }
+});
+
+test('安卓壳方向：手机平时锁定竖屏、平板不锁，进全屏自由转向、退全屏还原', async () => {
+  const src = await readFile(path.join(plat, 'android', 'src', 'local', 'catbox', 'workbench', 'MainActivity.java'), 'utf8');
+  assert.match(src, /smallestScreenWidthDp\s*>=\s*600[\s\S]*SCREEN_ORIENTATION_UNSPECIFIED[\s\S]*SCREEN_ORIENTATION_PORTRAIT/);
+  assert.match(src, /onCreate\([^)]*\)[\s\S]{0,200}setRequestedOrientation\(defaultOrientation\(\)\)/);
+  assert.match(src, /setFull\(boolean on\)[\s\S]{0,200}SCREEN_ORIENTATION_FULL_SENSOR\s*:\s*defaultOrientation\(\)/);
+});

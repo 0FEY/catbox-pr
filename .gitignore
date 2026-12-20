@@ -1,0 +1,20 @@
+# 个人对话、本机运行态、工具与模型不进仓库
+/chats/*
+!/chats/.gitkeep
+/runtime/*
+!/runtime/.gitkeep
+/tools/*
+!/tools/.gitkeep
+# 另装的模板与技能各自是独立仓库（克隆或软链进来）
+/templates/*
+!/templates/.gitkeep
+/skills/*
+!/skills/.gitkeep
+!/skills/catbox-connections/
+!/skills/catbox-android-deploy/
+!/skills/catbox-export/
+.worktrees/
+node_modules/
+.DS_Store
+*.log
+.local/

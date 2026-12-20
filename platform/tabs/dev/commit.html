@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<script src="/i18n.js"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>提交详情</title>
+<link rel="stylesheet" href="dev.css">
+<link rel="stylesheet" href="/loading.css">
+<link rel="stylesheet" href="/theme.css" id="theme">
+<style>
+  body { padding: 14px 16px 24px; }
+  main { padding: 0; max-width: none; }
+  .cm-head { margin-bottom: 14px; }
+  .cm-subject { margin: 0 0 8px; font-size: 16px; font-weight: 700; line-height: 1.4; overflow-wrap: anywhere; }
+  .cm-body { margin: 0 0 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--wash); font: 13px/1.5 -apple-system, "PingFang SC", sans-serif; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .cm-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12.5px; color: var(--mute); }
+  .cm-hash-wrap { display: inline-flex; align-items: center; gap: 5px; }
+  .cm-hash { padding: 2px 7px; border-radius: 6px; background: var(--wash); border: 1px solid var(--line); color: var(--ink); font: 12px/1.4 ui-monospace, Menlo, monospace; }
+  .cm-copy { height: 22px; padding: 0 7px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); color: var(--mute); font-size: 11.5px; white-space: nowrap; }
+  .cm-copy:hover { border-color: var(--honey); color: var(--ink); }
+  .cm-sec { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 14px 0 6px; }
+  .cm-sec h2 { margin: 0; font-size: 12px; font-weight: 600; color: var(--mute); white-space: nowrap; }
+  .cm-sec-acts { display: inline-flex; align-items: center; gap: 8px; }
+  .cm-files { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .cm-file { width: 100%; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 7px 10px; border: 0; border-top: 1px solid var(--line); background: none; text-align: left; font-size: 12.5px; cursor: pointer; }
+  .cm-file:first-child { border-top: 0; }
+  .cm-file:hover { background: color-mix(in oklab, var(--wash) 55%, var(--paper)); }
+  .cm-st { width: 18px; height: 18px; border-radius: 5px; display: grid; place-items: center; font: 700 11px/1 ui-monospace, Menlo, monospace; flex: none; background: var(--wash); color: var(--mute); }
+  .cm-st.A { background: color-mix(in oklab, var(--ok) 18%, var(--paper)); color: var(--ok); }
+  .cm-st.M { background: color-mix(in oklab, var(--honey) 22%, var(--paper)); color: var(--ink); }
+  .cm-st.D { background: color-mix(in oklab, var(--bad) 18%, var(--paper)); color: var(--bad); }
+  .cm-st.R { background: color-mix(in oklab, var(--honey) 16%, var(--paper)); color: var(--mute); }
+  .cm-path { min-width: 0; font: 12.5px/1.4 ui-monospace, Menlo, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cm-num { display: inline-flex; align-items: center; gap: 6px; font: 12px/1.3 ui-monospace, Menlo, monospace; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .cm-diffs { display: grid; gap: 10px; }
+  .cm-diff { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--paper); min-width: 0; }
+  .cm-diff > summary { list-style: none; display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 8px 10px; background: var(--wash); cursor: pointer; user-select: none; }
+  .cm-diff > summary::-webkit-details-marker { display: none; }
+  .cm-diff > summary::before { content: '▸'; color: var(--mute); font-size: 11px; transition: transform .15s; }
+  .cm-diff[open] > summary::before { transform: rotate(90deg); }
+  .cm-diff .cm-path { white-space: normal; overflow-wrap: anywhere; }
+  .cm-code { margin: 0; padding: 6px 0; overflow-x: auto; max-width: 100%; border-top: 1px solid var(--line); font: 12px/1.48 ui-monospace, Menlo, monospace; }
+  .dl { display: block; padding: 0 10px; white-space: pre; min-width: max-content; }
+  .dl.hunk { background: color-mix(in oklab, var(--wash) 80%, transparent); color: var(--mute); padding-top: 3px; padding-bottom: 3px; margin-top: 2px; }
+  .dl.hunk:first-child { margin-top: 0; }
+  .dl.add { background: color-mix(in oklab, var(--ok) 16%, transparent); color: color-mix(in oklab, var(--ok) 38%, var(--ink)); }
+  .dl.del { background: color-mix(in oklab, var(--bad) 16%, transparent); color: color-mix(in oklab, var(--bad) 38%, var(--ink)); }
+  .cm-note { padding: 10px 12px; border-top: 1px solid var(--line); color: var(--mute); font-size: 12.5px; }
+  .cm-banner { margin-top: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--wash); color: var(--mute); font-size: 12px; }
+</style>
+</head>
+<body>
+<main id="commit"><div class="cb-loading"></div></main>
+<script type="module" src="commit.js"></script>
+</body>
+</html>

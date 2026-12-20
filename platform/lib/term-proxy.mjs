@@ -1,0 +1,57 @@
+// 对话服务（term/term-server.mjs，单独一个进程、只听本机）的转发：客户端只认CatBox主服务这一个入口，/term/ 下面的请求去掉 /term 原样转过去、带上它的口令（口令不出服务端）。
+// 改东西的请求只认同一个来源发的；对话服务“只许本机页面嵌”放宽成同一个来源（页面和对话都在这个入口下面）。
+import http from 'node:http';
+
+// 整页打开对话页（浏览器要 HTML）时对话服务不在：给一张自己重试的等待页，通了换回真页面；接口请求照旧回 JSON（对话页靠 proxy: true 认出是暂时的）
+const WAIT_PAGE = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<style>:root{color-scheme:light dark}body{margin:0;min-height:100vh;display:grid;place-items:center;font:14px/1.6 -apple-system,"PingFang SC",sans-serif;color:#7b7f8c;background:transparent}
+i{display:inline-block;width:6px;height:6px;margin:0 3px;border-radius:50%;background:#f5b92e;animation:b 1s infinite}i:nth-child(2){animation-delay:.15s}i:nth-child(3){animation-delay:.3s}
+@keyframes b{50%{opacity:.25}}p{margin:10px 0 0;white-space:nowrap}</style></head>
+<body><main style="text-align:center"><div><i></i><i></i><i></i></div><p id="t">对话服务正在启动</p></main>
+<script>
+const q=new URLSearchParams(location.search),l=q.get('lang')||(()=>{try{return localStorage.getItem('catbox-lang')}catch{return null}})()||'zh';
+if(l==='en')document.getElementById('t').textContent='Starting the chat service';
+const tick=async()=>{try{const r=await fetch(location.href,{cache:'no-store',headers:{Accept:'application/json'}});if(r.ok){location.reload();return}}catch{}setTimeout(tick,2000)};setTimeout(tick,2000);
+</script></body></html>`;
+const wantsPage = req => req.method === 'GET' && /text\/html/.test(req.headers.accept || '');
+
+export function createTermProxy({ termInfo }) {
+  const proxyErr = (res, status, msg, req) => {
+    if (res.headersSent) return res.end();
+    if (req && wantsPage(req)) {
+      const page = Buffer.from(WAIT_PAGE);
+      res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': page.length, 'Cache-Control': 'no-store' });
+      return res.end(page);
+    }
+    const body = Buffer.from(JSON.stringify({ error: msg, proxy: true }));
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': body.length, 'Cache-Control': 'no-store' });
+    res.end(body);
+  };
+  return async function term(req, res, url) {
+    const origin = req.headers.origin;
+    if (req.method !== 'GET' && origin && origin.replace(/^https?:\/\//, '') !== req.headers.host) { res.writeHead(403); return res.end(); }
+    const sub = url.pathname.slice('/term'.length);
+    // 对话服务的关停接口只允许本机收工脚本直接拿 term.json 口令调，绝不经 /term/ 代理暴露给前端或配对设备
+    if (sub === '/api/quit' || sub.startsWith('/api/quit/')) {
+      const body = Buffer.from(JSON.stringify({ error: '禁止经代理关闭对话服务' }));
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': body.length, 'Cache-Control': 'no-store' });
+      return res.end(body);
+    }
+    const t = await termInfo();
+    if (!t) return proxyErr(res, 503, '对话服务正在重启', req);
+    const headers = { ...req.headers, host: `127.0.0.1:${t.port}`, authorization: `Bearer ${t.token}` };
+    delete headers.cookie; delete headers.origin; delete headers.referer;
+    const up = http.request({ host: '127.0.0.1', port: t.port, path: sub + url.search, method: req.method, headers }, r => {
+      // 口令不认（运行目录记着的端口上已经不是这一套的对话服务）：当成对话服务暂时不在，不把它的报错原样交给页面
+      if (r.statusCode === 403 && r.headers['x-catbox-auth'] === 'bad') { r.resume(); return proxyErr(res, 503, '对话服务正在重启', req); }
+      const out = { ...r.headers };
+      if (out['content-security-policy']) out['content-security-policy'] = String(out['content-security-policy']).replace(/frame-ancestors [^;]*/, "frame-ancestors 'self'");
+      delete out['set-cookie'];
+      res.writeHead(r.statusCode || 502, out);
+      r.pipe(res);
+    });
+    up.on('error', () => proxyErr(res, 502, '对话服务正在重启', req));
+    req.pipe(up);
+    res.on('close', () => up.destroy());
+  };
+}

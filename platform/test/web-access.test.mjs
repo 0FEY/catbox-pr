@@ -1,0 +1,194 @@
+// 网页版访问密码：本机「设置 › 连接 › 网页版」开启/查看/重置/关闭固定密码，浏览器打开外网地址输密码登录（记入设备列表，错多次锁 1 分钟，外网接口拿不到密码）
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import https from 'node:https';
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createDevices } from '../lib/devices.mjs';
+import { createPlatform } from '../lib/server.mjs';
+import { selfTls } from '../lib/tls.mjs';
+import { createCatbox } from '../server.mjs';
+import { openBrowser } from './_browser.mjs';
+
+const platRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const browser = await openBrowser();
+test.after(() => browser?.close());
+
+function reqHttps(port, p, { method = 'GET', headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const r = https.request({ host: '127.0.0.1', port, path: p, method, headers, rejectUnauthorized: false }, res => {
+      let d = ''; res.on('data', c => { d += c; });
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: d }));
+    });
+    r.on('error', reject);
+    if (body) r.write(body);
+    r.end();
+  });
+}
+
+test('网页版密码逻辑：默认关闭、开启生成、大小写与连字符宽松匹配、重置作废旧密码、连错 5 次锁定 1 分钟', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-web-pw-'));
+  let t = 1_000_000;
+  try {
+    const devices = createDevices({ file: path.join(top, 'devices.json'), now: () => t });
+    assert.deepEqual(await devices.webInfo(), { enabled: false, password: '', at: 0 });
+    assert.equal((await devices.pairPassword('anything', 'Mac Chrome')).ok, false);
+
+    const on = await devices.setWeb({ enabled: true });
+    assert.equal(on.enabled, true);
+    assert.match(on.password, /^[2-9a-hjkmnpqrstuvwxyz]{4}-[2-9a-hjkmnpqrstuvwxyz]{4}-[2-9a-hjkmnpqrstuvwxyz]{4}$/);
+
+    // 大小写、去连字符、带空格都认
+    const loose = on.password.toUpperCase().replaceAll('-', ' ');
+    const r1 = await devices.pairPassword(loose, 'Mac Chrome', { fp: 'Mac Chrome|Chrome/130' });
+    assert.equal(r1.ok, true);
+    assert.match(r1.token, /^[0-9a-f]{64}$/);
+    assert.equal((await devices.list()).length, 1);
+
+    // 连错 5 次锁定 60 秒
+    for (let i = 0; i < 4; i++) assert.deepEqual(await devices.pairPassword('wrong-pass-0000', 'x'), { ok: false });
+    const locked = await devices.pairPassword('wrong-pass-0000', 'x');
+    assert.equal(locked.ok, false);
+    assert.equal(locked.locked, true);
+    assert.equal((await devices.pairPassword(on.password, 'x')).locked, true, '锁定期内对的密码也先挡住');
+    t += 61_000;
+    assert.equal((await devices.pairPassword(on.password, 'Mac Chrome', { oldToken: r1.token })).ok, true, '过 1 分钟解锁');
+
+    // 重置密码后旧密码作废
+    const next = await devices.setWeb({ reset: true });
+    assert.notEqual(next.password, on.password);
+    assert.equal((await devices.pairPassword(on.password, 'x')).ok, false);
+    assert.equal((await devices.pairPassword(next.password, 'x')).ok, true);
+
+    // 关闭后新登录被拒，已配对凭据照常有效直到在设备里移除
+    await devices.setWeb({ enabled: false });
+    assert.equal((await devices.pairPassword(next.password, 'x')).ok, false);
+  } finally {
+    await rm(top, { recursive: true, force: true });
+  }
+});
+
+test('网页版端到端：外网拿不到密码、浏览器输密码登录进猫窝，本机设置页可开启/重置/关闭且中英文正常', { skip: browser ? false : '没有无头浏览器' }, async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-web-e2e-'));
+  const home = path.join(top, 'home'), root = path.join(top, 'root');
+  await mkdir(home, { recursive: true });
+  await mkdir(path.join(root, 'web'), { recursive: true });
+  for (const f of ['pair.html', 'pair.js']) await copyFile(path.join(platRoot, 'web', f), path.join(root, 'web', f));
+  await writeFile(path.join(root, 'web/real.html'), '<!doctype html><title>猫窝</title><p id="real">已登录猫窝</p>');
+  const tls = await selfTls(path.join(home, 'tls'));
+  const devices = createDevices({ file: path.join(home, 'devices.json') });
+  const { server, site } = createPlatform({
+    devices, term: () => {}, root, tls, sitePort: 4598, hosts: () => ['demo.ts.net'],
+    pairPage: 'web/pair.html',
+    open: { '/pair.js': 'web/pair.js' },
+    pages: { '/': 'web/real.html' },
+    handlers: [ctx => { if (ctx.url.pathname !== '/api/theme') return false; ctx.send(200, { lang: 'zh' }); return true; }],
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  await new Promise(r => site.listen(0, '127.0.0.1', r));
+  const localPort = server.address().port, sitePort = site.address().port;
+
+  // 另起一个完整 CatBox 测试设置页 UI（含中英文）
+  const nest = path.join(top, 'nest'), uiHome = path.join(top, 'ui-home');
+  await mkdir(path.join(nest, '.catbox'), { recursive: true });
+  await mkdir(uiHome, { recursive: true });
+  const uiTls = await selfTls(path.join(uiHome, 'tls'));
+  const box = createCatbox({ home: uiHome, selfDir: platRoot, catboxDir: nest, tls: uiTls, sitePort: 4502, hosts: () => ['demo.ts.net'], agentOptions: { models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const uiPort = box.server.address().port;
+
+  try {
+    // 1. 默认未开启：auth-mode 返回 password: false，外网拿不到 /api/devices/web
+    const m0 = await reqHttps(sitePort, '/api/devices/auth-mode');
+    assert.equal(m0.status, 200);
+    assert.deepEqual(JSON.parse(m0.body), { password: false });
+    assert.equal((await reqHttps(sitePort, '/api/devices/web')).status, 403);
+
+    // 2. 本机开启网页版并拿密码
+    const on = await fetch(`http://127.0.0.1:${localPort}/api/devices/web`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify({ enabled: true }),
+    }).then(r => r.json());
+    assert.equal(on.enabled, true);
+    assert.equal(on.urls[0], 'https://demo.ts.net:4598/');
+    assert.ok(on.password);
+    assert.deepEqual(JSON.parse((await reqHttps(sitePort, '/api/devices/auth-mode')).body), { password: true });
+
+    // 3. 浏览器打开外网地址：自动切到「密码」模式，错密码提示错误，对密码直进猫窝并记入设备列表
+    const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+    const page = await ctx.newPage();
+    await page.goto(`https://127.0.0.1:${sitePort}/?lang=zh`);
+    await page.waitForSelector('#pw:visible', { timeout: 5000 });
+    await page.fill('#pw', 'bad-pass-0000');
+    await page.click('#go');
+    await page.waitForFunction(() => /密码不对/.test(document.getElementById('err')?.textContent || ''), null, { timeout: 5000 });
+    await page.fill('#pw', on.password);
+    await page.click('#go');
+    await page.waitForSelector('#real', { timeout: 5000 });
+    assert.equal((await devices.list()).length, 1);
+
+    // 已登录的远端浏览器依然不能读 /api/devices/web（密码只给本机看）
+    const leaked = await page.evaluate(() => fetch('/api/devices/web').then(r => r.status));
+    assert.notEqual(leaked, 200, '远端即使已登录也不能读取网页版密码');
+
+    // 切换到「配对码」标签仍能用 6 位配对码登录，同时验证英文登录页标题为 CatBox
+    const ctxPin = await browser.newContext({ ignoreHTTPSErrors: true });
+    const pagePin = await ctxPin.newPage();
+    await pagePin.goto(`https://127.0.0.1:${sitePort}/?lang=en`);
+    await pagePin.waitForSelector('#tab-pin:visible', { timeout: 5000 });
+    assert.equal(await pagePin.title(), 'CatBox', '英文登录页标题为 CatBox');
+    const code = devices.newCode(), pin6 = devices.pinOf(code);
+    await pagePin.goto(`https://127.0.0.1:${sitePort}/?lang=zh`);
+    await pagePin.waitForSelector('#tab-pin:visible', { timeout: 5000 });
+    await pagePin.click('#tab-pin');
+    await pagePin.waitForSelector('#pin:visible', { timeout: 5000 });
+    await pagePin.fill('#pin', pin6);
+    await pagePin.click('#go');
+    await pagePin.waitForSelector('#real', { timeout: 5000 });
+    await ctxPin.close();
+
+    // 英文登录页不留中文
+    const ctxEn = await browser.newContext({ ignoreHTTPSErrors: true });
+    const pageEn = await ctxEn.newPage();
+    await pageEn.goto(`https://127.0.0.1:${sitePort}/?lang=en`);
+    await pageEn.waitForSelector('#pw:visible', { timeout: 5000 });
+    const enBody = await pageEn.textContent('main');
+    assert.match(enBody, /Connect to CatBox/);
+    assert.match(enBody, /Password/);
+    assert.doesNotMatch(enBody, /[\u4e00-\u9fff]/, '英文登录页不留中文');
+    await ctxEn.close();
+    await ctx.close();
+
+    // 4. 本机「设置 › 连接 › 网页版」卡片交互（开启 → 展示地址与密码 → 重置密码 → 英文无残留中文）
+    const sp = await browser.newPage({ viewport: { width: 1000, height: 700 } });
+    await sp.goto(`http://127.0.0.1:${uiPort}/raw/catbox/tabs/settings/index.html#conn`);
+    await sp.waitForSelector('#sec-web:not([hidden])', { timeout: 5000 });
+    await sp.waitForFunction(() => /未开启/.test(document.getElementById('web-access')?.textContent || ''), null, { timeout: 5000 });
+    await sp.click('#web-acts button');
+    await sp.waitForSelector('#web-access .web-pw', { timeout: 5000 });
+    const pw1 = (await sp.textContent('#web-access .web-pw')).trim();
+    assert.match(pw1, /^[2-9a-hjkmnpqrstuvwxyz]{4}-[2-9a-hjkmnpqrstuvwxyz]{4}-[2-9a-hjkmnpqrstuvwxyz]{4}$/);
+    assert.match(await sp.textContent('#web-access'), /https:\/\/demo\.ts\.net:4502\//);
+    await sp.click('#web-access button:has-text("重置密码")');
+    await sp.waitForFunction(old => {
+      const cur = document.querySelector('#web-access .web-pw')?.textContent?.trim();
+      return !!cur && cur !== old;
+    }, pw1, { timeout: 5000 });
+
+    // 英文设置页检查
+    await sp.goto(`http://127.0.0.1:${uiPort}/raw/catbox/tabs/settings/index.html?lang=en#conn`);
+    await sp.waitForSelector('#web-access .web-pw', { timeout: 5000 });
+    const webSecText = await sp.textContent('#sec-web');
+    assert.match(webSecText, /Web access/);
+    assert.match(webSecText, /Copy link & password/);
+    assert.match(webSecText, /Reset password/);
+    assert.doesNotMatch(webSecText, /[\u4e00-\u9fff]/, '英文设置页网页版卡片不留中文');
+    await sp.close();
+  } finally {
+    server.closeAllConnections?.(); server.close();
+    site.closeAllConnections?.(); site.close();
+    box.server.closeAllConnections?.(); box.server.close();
+    await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});

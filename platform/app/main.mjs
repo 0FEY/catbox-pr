@@ -1,0 +1,481 @@
+// CatBox 的桌面外壳（macOS、Windows 共用这一份，系统差别只在 os-shell.mjs）：一个窗口装着主服务的页面（http://127.0.0.1:4500/）。
+// 服务由这个应用带起来、归它管：Agent 操作电脑的权限（辅助功能、屏幕录制）按“谁带起来的”算，算在 CatBox 头上。
+// 关窗口只是收起来（Mac 在程序坞，Windows 在托盘）；退出应用就收工（bin/start.mjs down）：对话、Agent、项目服务、临时进程、试用版全部停掉，手机也连不上了。
+// 打开应用时先收一遍再全新起（bin/start.mjs boot），所以出了问题退出重开就好。
+// 项目可以在这个进程里挂自己的外壳程序（catbox.json 的 app，见下面 makeCtx），开页面做不了的网页（直播间、平台后台）、听麦克风。
+// 试用版：CATBOX_PORT 指到试用版的服务，CATBOX_APP_DATA 换一个应用数据目录（和正式版的应用同时开着互不干扰）。
+// 程序在哪：打包好的应用读 Resources/repo.json（打包时记下的），直接 electron . 跑的就是上一级目录。
+import { app, BaseWindow, desktopCapturer, dialog, ipcMain, Menu, nativeImage, nativeTheme, session, shell, systemPreferences, Tray, WebContentsView, webFrameMain } from 'electron';
+import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
+import { hostname } from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import net from 'node:net';
+import { migrateWebPartition, startWebLogins, WEB_PARTITION } from './web-logins.mjs';
+import { certFingerprint, createHostStore, LOCAL_ID, parsePairInput } from './hosts.mjs';
+import { quitLines } from './quit.mjs';
+import { appToken, IS_MAC, makeTray, menuHead, nodeBin, openExternal as openOut, packed, runStart, userAgent, windowStyle } from './os-shell.mjs';
+import path from 'node:path';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+if (process.env.CATBOX_APP_DATA) app.setPath('userData', process.env.CATBOX_APP_DATA);
+migrateWebPartition(app.getPath('userData'));
+// 网页里报的浏览器身份和正常的 Chrome 一样：Electron 默认带着应用名和 Electron 两段，平台一看不是正常浏览器（扫码登录完又跳回登录页、说访问太频繁）
+app.userAgentFallback = userAgent(process.versions.chrome.split('.')[0]);
+const PORT = Number(process.env.CATBOX_PORT || 4500), HOME = `http://127.0.0.1:${PORT}/`, STAGING = PORT !== 4500, HEADLESS = process.env.CATBOX_HEADLESS === '1';
+if (HEADLESS) app.dock?.hide();
+const hostStore = createHostStore({
+  file: path.join(app.getPath('userData'), 'hosts.json'),
+  localOrigin: HOME.replace(/\/$/, ''),
+  localName: hostname().replace(/\.local$/, '') || '本机',
+});
+// 试用版与无头测试固定连本机，不碰用户的远端主机清单
+const activeHost = () => ((STAGING || HEADLESS) ? hostStore.list().list[0] : hostStore.active());
+const isRemoteMode = () => !activeHost().local;
+const FAIL_URL = pathToFileURL(path.join(here, 'remote-fail.html')).href;
+const isFailPage = url => { const s = String(url || ''); return s === FAIL_URL || s.startsWith(`${FAIL_URL}?`) || s.startsWith(`${FAIL_URL}#`); };
+const isActiveOrigin = url => {
+  if (!isRemoteMode()) return local(url);
+  try { return new URL(url).origin === activeHost().origin; } catch { return false; }
+};
+const windowTitle = () => {
+  const cur = activeHost();
+  if (STAGING) return 'CatBox 试用版';
+  return cur.local ? 'CatBox' : `CatBox · ${cur.name}`;
+};
+let webLoginsStarted = false;
+function ensureWebLogins() {
+  if (webLoginsStarted) return;
+  webLoginsStarted = true;
+  startWebLogins({ home: HOME, headless: HEADLESS, log: (what, err) => logTo(app.getPath('userData'), what, err) });
+}
+let pendingTrustOrigin = '', pendingPin = null;
+const certPrompts = new Map();
+const PACKED = packed(process.resourcesPath);
+function repoDir() {
+  for (const d of PACKED.dir || []) if (existsSync(path.join(d, 'bin', 'start.mjs'))) return d;
+  return path.dirname(here);
+}
+// 起停服务：node bin/start.mjs <命令>，输出记在外壳数据目录的 restart.log
+const services = (...args) => runStart({ repo: repoDir(), node: nodeBin(PACKED.node), args, log: path.join(app.getPath('userData'), 'restart.log') });
+// 图标（托盘、Windows 窗口）：打包时放进 Resources 的 icon.png；直接 electron . 跑的没有
+const ICON = path.join(process.resourcesPath || '', 'icon.png');
+const up = () => new Promise(resolve => { const s = net.connect({ host: '127.0.0.1', port: PORT }); const done = ok => { s.destroy(); resolve(ok); }; s.setTimeout(500, () => done(false)); s.once('connect', () => done(true)); s.once('error', () => done(false)); });
+let startedAt = 0;
+// fresh：打开应用时的那一次，先收掉上回留下的全部再起；之后页面连不上再叫的只补起没在跑的。输出记在外壳数据目录的 restart.log
+// booting：打开时那一次收完、起好之前，窗口停在「正在启动」，不去连上回留下、马上要收掉的旧服务
+let opened = false, booting = null;
+function startServices() {
+  if (Date.now() - startedAt < 10000) return;
+  startedAt = Date.now();
+  const mode = !opened && !STAGING && !HEADLESS ? 'boot' : '';
+  opened = true;
+  try {
+    const child = services(mode);
+    if (mode) booting = new Promise(resolve => { child.once('exit', resolve); child.once('error', resolve); setTimeout(resolve, 60000).unref?.(); });
+  } catch { /* 页面会停在“正在启动” */ }
+}
+// 退出前问主服务还有什么在进行；问不到（服务已经没了）就直接退
+let asking = false;
+async function quitAsk() {
+  if (asking) return false;
+  asking = true;
+  try {
+    const j = await fetch(`${HOME}api/procs/quit`, { signal: AbortSignal.timeout(3000) }).then(r => (r.ok ? r.json() : null)).catch(() => null);
+    const lines = quitLines(j);
+    if (!lines.length) return true;
+    const { response } = await dialog.showMessageBox(win || undefined, { type: 'warning', buttons: ['退出', '取消'], defaultId: 1, cancelId: 1, message: '还有事在进行，退出 CatBox 会全部停掉', detail: lines.join('\n') });
+    return response === 0;
+  } finally { asking = false; }
+}
+// 退出：收工，全部停掉
+function stopServices() {
+  if (STAGING || HEADLESS) return;
+  try { services('down'); } catch { /* 下次打开时 boot 会补收 */ }
+}
+// 让服务换上新代码（start.mjs fresh：代码比在跑的新才重启，等对话都空下来）；all --wait 是不管新旧都重启
+function restartServices(mode = 'fresh') {
+  if (STAGING || HEADLESS) return;
+  try { services(mode, '--wait'); } catch { /* 下次打开再试 */ }
+}
+const local = url => { try { const u = new URL(url); return u.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(u.hostname); } catch { return false; } };
+const openExternal = url => openOut(url, shell);
+const waiting = () => `data:text/html;charset=utf-8,${encodeURIComponent('<!doctype html><meta charset="utf-8"><body style="margin:0;height:100vh;display:grid;place-items:center;font:15px -apple-system;color:#7b7f8c;background:Canvas;color-scheme:light dark;-webkit-app-region:drag">正在启动</body>')}`;
+
+// —— 窗口：最上面是 CatBox 的页面（外壳），项目的外壳程序开的网页（直播间、平台后台）要露出来时盖在页面上，不露时垫在页面底下照常运行 ——
+// 不用 setVisible 藏：藏了的网页当自己没人看，直播间会停读评论、后台截不了图。所以是 BaseWindow 加一个装页面的视图，别的视图可以垫在它下面
+let win = null, page = null, quitting = false, tray = null;
+// 垫在 CatBox 页面底下的子视图（位置在 page 前面）不能抢走键盘焦点；记下用户最后一次自己点过、敲过的可见视图
+const USER_INPUT = new Set(['mouseDown', 'keyDown', 'rawKeyDown', 'gestureTap', 'touchStart']);
+let lastUserWc = null;
+function behindPage(wc) {
+  if (!win || !page || !wc || wc === page.webContents) return false;
+  const kids = win.contentView.children, p = kids.indexOf(page), i = kids.findIndex(v => v.webContents === wc);
+  return i >= 0 && p >= 0 && i < p;
+}
+function focusTarget() {
+  if (lastUserWc && !lastUserWc.isDestroyed() && !behindPage(lastUserWc)) return lastUserWc;
+  return page && !page.webContents.isDestroyed() ? page.webContents : null;
+}
+function reclaimFocus() {
+  if (HEADLESS || !win || !page || page.webContents.isDestroyed()) return;
+  const kids = win.contentView.children, p = kids.indexOf(page);
+  if (p < 0) return;
+  if (kids.slice(0, p).some(v => v.webContents && !v.webContents.isDestroyed() && v.webContents.isFocused())) focusTarget()?.focus();
+}
+const bg = () => (nativeTheme.shouldUseDarkColors ? '#16171c' : '#f6f4ef');
+const hideLocalFrames = () => {
+  if (!frameInfo.size) return;
+  frameInfo.clear();
+  for (const fn of frameFns) { try { fn(frameInfo); } catch { /* 忽略 */ } }
+};
+const failUrlFor = (h, err = '') => `${FAIL_URL}?${new URLSearchParams({ name: h?.name || '', url: h?.origin || '', err: String(err || '') })}`;
+let navSeq = 0;
+async function loadActiveHost({ pairPath = '', digits = '' } = {}) {
+  const seq = ++navSeq;
+  const cur = activeHost();
+  if (win && !win.isDestroyed()) win.setTitle(windowTitle());
+  setMenu();
+  const wc = page?.webContents;
+  if (!wc || wc.isDestroyed()) return;
+  if (cur.local) {
+    pendingTrustOrigin = '';
+    pendingPin = null;
+    ensureWebLogins();
+    if (!(await up())) {
+      await wc.loadURL(waiting()).catch(() => {});
+      if (booting) await booting;
+      for (let i = 0; i < 150 && win && seq === navSeq && !(await up()); i++) {
+        startServices();
+        await new Promise(r => setTimeout(r, 200));
+      }
+    }
+    if (win && !wc.isDestroyed() && seq === navSeq) await wc.loadURL(HOME).catch(() => {});
+    return;
+  }
+  hideLocalFrames();
+  pendingTrustOrigin = cur.origin;
+  pendingPin = digits ? { origin: cur.origin, digits } : null;
+  await wc.loadURL(`${cur.origin}${pairPath || '/'}`).catch(() => {});
+}
+async function open() {
+  if (win) { if (!HEADLESS) { win.show(); win.focus(); } return; }
+  win = new BaseWindow({ width: 1440, height: 920, minWidth: 380, minHeight: 480, show: !HEADLESS, title: windowTitle(), ...windowStyle(ICON), backgroundColor: bg() });
+  // 页面和它里面每一层框都跑预加载（nodeIntegrationInSubFrames）：右栏的项目页面经它跟项目的外壳程序说话
+  page = new WebContentsView({ webPreferences: { contextIsolation: true, sandbox: true, backgroundThrottling: false, nodeIntegrationInSubFrames: true, preload: path.join(here, 'preload.cjs') } });
+  page.setBackgroundColor(bg());
+  win.contentView.addChildView(page);
+  const fit = () => { const { width, height } = win.getContentBounds(); page.setBounds({ x: 0, y: 0, width, height }); };
+  fit();
+  win.on('resize', fit);
+  win.on('focus', reclaimFocus);
+  // 关窗口只是收起来（项目的外壳程序开的网页都还在，直播间照常读评论）；退出应用才真关
+  win.on('close', e => {
+    if (quitting) return;
+    e.preventDefault();
+    if (win.isFullScreen()) { win.once('leave-full-screen', () => win?.hide()); win.setFullScreen(false); } else win.hide();
+    tray?.hidden();
+  });
+  win.on('closed', () => { win = null; page = null; });
+  const wc = page.webContents;
+  // 页面认得自己在应用里（Mac 给红绿灯让位置、顶上能拖窗口；有系统标题栏的不用）
+  wc.setUserAgent(`${wc.getUserAgent()} ${appToken}`);
+  // 外面的网址交给外部 Google Chrome 打开；窗口里只留当前主机（本机或已配对远端）的页面与断线兜底页
+  wc.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) openExternal(url); return { action: 'deny' }; });
+  wc.on('will-navigate', (e, url) => {
+    if (!isActiveOrigin(url) && !isFailPage(url) && url !== waiting()) {
+      e.preventDefault();
+      if (/^https?:/.test(url)) openExternal(url);
+    }
+  });
+  wc.on('will-frame-navigate', e => {
+    const url = e.url || '';
+    const base = `${activeHost().origin}/term/`;
+    if (!isActiveOrigin(url) && !url.startsWith('data:') && !url.startsWith('about:') && /^https?:/.test(url) && (e.frame?.url || '').startsWith(base)) {
+      e.preventDefault();
+      openExternal(url);
+    }
+  });
+  wc.on('did-fail-load', (_, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3 || !isRemoteMode() || isFailPage(validatedURL)) return;
+    void wc.loadURL(failUrlFor(activeHost(), errorDescription || `ERR_${errorCode}`)).catch(() => {});
+  });
+  wc.on('render-process-gone', (_, d) => {
+    logTo(app.getPath('userData'), `渲染进程异常退出（${d?.reason || 'unknown'}，code=${d?.exitCode ?? ''}）`);
+    setTimeout(() => { if (!wc.isDestroyed()) wc.reload(); }, 300);
+  });
+  // 嵌在右栏的本机页面，有的不看 prefers-color-scheme，认的是 <html data-mode="dark"> 和 window.catboxTone（Cupcat那些页面）：载完和换皮肤时照平台的深浅告诉它们
+  const toneJs = () => { const m = nativeTheme.shouldUseDarkColors ? 'dark' : 'light'; return `(m => { try { const r = document.documentElement; if (m === 'dark') r.dataset.mode = 'dark'; else delete r.dataset.mode; window.__catboxTone = m; window.catboxTone?.(m); } catch {} })(${JSON.stringify(m)})`; };
+  const tone = f => { if (f && !f.isDestroyed?.() && f !== wc.mainFrame && !isRemoteMode() && local(f.url) && !f.url.startsWith(HOME)) f.executeJavaScript(toneJs()).catch(() => {}); };
+  wc.on('did-frame-finish-load', (e, isMain, pid, rid) => { if (!isMain) tone(webFrameMain.fromId(pid, rid)); });
+  const retone = () => { if (win) { win.setBackgroundColor(bg()); page.setBackgroundColor(bg()); } if (page && !wc.isDestroyed()) for (const f of wc.mainFrame.framesInSubtree) tone(f); };
+  nativeTheme.on('updated', retone);
+  win.on('closed', () => nativeTheme.off('updated', retone));
+  // 全屏时没有红绿灯，页面顶上不用让位置：进出全屏、页面载完时告诉它
+  const full = () => { if (win && !wc.isDestroyed()) wc.executeJavaScript(`window.catboxFull?.(${win.isFullScreen()})`).catch(() => {}); };
+  win.on('enter-full-screen', full);
+  win.on('leave-full-screen', full);
+  // 页面（重新）载入完：本机时看看有没有新挂上外壳程序的项目；远端配对带了 6 位码时自动提交一次
+  wc.on('did-finish-load', () => {
+    full();
+    const curUrl = wc.getURL();
+    if (!isRemoteMode() && curUrl.startsWith(HOME)) void loadApps();
+    if (pendingPin && curUrl.startsWith(pendingPin.origin)) {
+      const digits = pendingPin.digits;
+      pendingPin = null;
+      void wc.executeJavaScript(`(async d => {
+        if (!document.getElementById('pin')) return;
+        const r = await fetch('/api/devices/pin', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify({ pin: d }) }).catch(() => null);
+        const j = r ? await r.json().catch(() => ({})) : {};
+        if (r?.ok && j.ok) location.replace(j.to || '/');
+        else { const err = document.getElementById('err'); if (err) err.textContent = j.error || '配对码不对或过期了'; }
+      })(${JSON.stringify(digits)})`).catch(() => {});
+    }
+  });
+  await loadActiveHost();
+}
+
+// —— 项目的外壳程序：catbox.json 写了 app 的项目，它那个 .mjs 在这个进程里跑，导出 setup(ctx)，一次运行只装一次 ——
+// ctx 给它：
+//   win、root（窗口的内容视图，它开的视图往这里放：addChildView(v) 盖在最上面，addChildView(v, 0) 垫在页面底下照常运行）、page（装 CatBox 页面的视图）
+//   bridge(名字, match(地址), on(消息, 框))：右栏里地址合 match 的页面多一个 window.webkit.messageHandlers.<名字>.postMessage，发来的交给 on
+//   hostOf(框)：这个框在右栏哪个页签的框里（cb:<项目>|<页签>）；frame(名字)：那个框在窗口里的位置 { x, y, w, h, clip, on }；onFrames(fn)：框挪了、藏了、露了
+//   subframes()：右栏里所有的框（executeJavaScript 用）；go(项目, 页签)：把人带到那个项目的那个页签；tree()：项目树
+//   menu(子菜单)：在菜单栏加一个；dataDir：它自己的数据目录（应用数据目录 chats/<对话编号>）；log(什么, 错)：写进 dataDir/app.log
+//   webPartition：平台共享的网页登录空间（B站、抖音…都登在这里，平台「设置 › 连接」统一管），开平台后台的视图用它
+const frameInfo = new Map(), frameFns = [], bridges = [], menus = [], loaded = new Set();
+const hostOf = f => { let x = f; while (x?.parent && x.parent.parent) x = x.parent; return x?.parent && x.name?.startsWith('cb:') ? x.name : ''; };
+const fromPage = e => page && e.sender === page.webContents;
+function logTo(dir, what, err) {
+  const why = err == null ? '' : (err.stack || err.message || String(err));
+  console.error(`[CatBox] ${what}${why ? `：${why}` : ''}`);
+  try { mkdirSync(dir, { recursive: true }); appendFileSync(path.join(dir, 'app.log'), `${new Date().toISOString()} ${what}${why ? `：${why}` : ''}\n`); } catch { /* 只剩 stderr */ }
+}
+// 主动触发 macOS 辅助功能 / 录屏权限登记（把 CatBox.app 写进系统设置列表），再直接打开对应设置页，用户只需拨开关
+async function openMacPermission(kind) {
+  if (!IS_MAC) return;
+  if (kind === 'accessibility') {
+    try { systemPreferences.isTrustedAccessibilityClient(true); } catch { /* 忽略 */ }
+    void shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility');
+  } else if (kind === 'screen') {
+    try { await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 1, height: 1 } }); } catch { /* 忽略 */ }
+    void shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture');
+  }
+}
+// 菜单里的刷新、缩放、开发者工具对着 CatBox 的页面（窗口是 BaseWindow，自己没有网页，系统自带的那几项找不到对象）
+const onPage = fn => { const w = page?.webContents; if (w && !w.isDestroyed()) fn(w); };
+function setMenu() {
+  const permMenu = IS_MAC ? [{
+    label: '系统权限',
+    submenu: [
+      { label: '辅助功能…', click: () => { void openMacPermission('accessibility'); } },
+      { label: '录屏与系统录音…', click: () => { void openMacPermission('screen'); } },
+    ],
+  }] : [];
+  const { current, list } = hostStore.list();
+  const hostMenu = (STAGING || HEADLESS) ? [] : [{
+    label: '电脑',
+    submenu: [
+      ...list.map(h => ({
+        label: h.local ? `${h.name}（本机）` : h.name,
+        type: 'radio',
+        checked: h.id === current,
+        click: () => { if (h.id !== activeHost().id) { hostStore.use(h.id); void loadActiveHost(); } },
+      })),
+      { type: 'separator' },
+      { label: '管理与连接远端电脑…', click: () => onPage(w => { void w.executeJavaScript('window.catboxOpenConn?.()').catch(() => {}); }) },
+    ],
+  }];
+  Menu.setApplicationMenu(Menu.buildFromTemplate([...menuHead(() => app.quit()), { role: 'editMenu' }, { label: '显示', submenu: [{ label: '刷新', accelerator: 'CmdOrCtrl+R', click: () => onPage(w => w.reload()) }, { role: 'togglefullscreen', label: '全屏' }, { type: 'separator' }, { label: '实际大小', accelerator: 'CmdOrCtrl+0', click: () => onPage(w => w.setZoomLevel(0)) }, { label: '放大', accelerator: 'CmdOrCtrl+Plus', click: () => onPage(w => w.setZoomLevel(w.getZoomLevel() + 0.5)) }, { label: '缩小', accelerator: 'CmdOrCtrl+-', click: () => onPage(w => w.setZoomLevel(w.getZoomLevel() - 0.5)) }, { type: 'separator' }, ...permMenu, ...(!isRemoteMode() ? [{ label: '重启服务（等对话空下来）', click: () => restartServices('all') }] : []), { label: '开发者工具', accelerator: 'Alt+CmdOrCtrl+I', click: () => onPage(w => w.toggleDevTools()) }] }, ...hostMenu, ...menus, { role: 'windowMenu' }]));
+}
+function makeCtx(node) {
+  const dataDir = path.join(app.getPath('userData'), 'chats', node.id);
+  return {
+    id: node.id, dir: node.dir, home: HOME, dataDir, webPartition: WEB_PARTITION,
+    get win() { return win; }, get root() { return win?.contentView; }, get page() { return page; },
+    bridge: (name, match, on) => { bridges.push({ name, match, on }); },
+    hostOf, frame: name => frameInfo.get(name) || null, onFrames: fn => { frameFns.push(fn); },
+    subframes: () => (page && !page.webContents.isDestroyed() ? page.webContents.mainFrame.framesInSubtree.filter(f => f.parent) : []),
+    go: (id, tab) => page?.webContents.executeJavaScript(`window.catboxGo?.(${JSON.stringify(String(id))}, ${JSON.stringify(String(tab || ''))})`).catch(() => false),
+    tree: () => fetch(`${HOME}api/tree`, { signal: AbortSignal.timeout(5000) }).then(r => r.json()).then(j => j.nodes || []).catch(() => []),
+    menu: m => { menus.push(m); setMenu(); },
+    log: (what, err) => logTo(dataDir, what, err),
+  };
+}
+async function loadApps() {
+  const nodes = await fetch(`${HOME}api/tree`, { signal: AbortSignal.timeout(5000) }).then(r => r.json()).then(j => j.nodes || []).catch(() => []);
+  for (const n of nodes) {
+    if (!n.app || loaded.has(n.app) || !existsSync(n.app)) continue;
+    loaded.add(n.app);
+    try { await (await import(pathToFileURL(n.app).href)).setup?.(makeCtx(n)); } catch (e) { logTo(path.join(app.getPath('userData'), 'chats', n.id), `外壳程序 ${n.app} 装不上`, e); }
+  }
+}
+
+if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  process.on('uncaughtException', err => logTo(app.getPath('userData'), '主进程未捕获异常', err));
+  process.on('unhandledRejection', err => logTo(app.getPath('userData'), '主进程未处理 Promise 拒绝', err));
+  app.on('child-process-gone', (_, d) => logTo(app.getPath('userData'), `子进程异常退出（${d?.type || ''} ${d?.name || ''}：${d?.reason || 'unknown'}，code=${d?.exitCode ?? ''}）`));
+  app.on('second-instance', () => void open());
+  app.on('web-contents-created', (_, wc) => {
+    wc.on('input-event', (__, e) => { if (USER_INPUT.has(e.type) && !behindPage(wc)) lastUserWc = wc; });
+    wc.on('focus', () => {
+      if (!behindPage(wc)) return;
+      const target = focusTarget();
+      if (target && target !== wc) target.focus();
+    });
+  });
+  // 局域网远端直连的自签证书（TOFU）：已记指纹直接放行；首次连接弹窗核对 SHA-256 指纹，用户信任后持久化
+  app.on('certificate-error', (e, wc, url, _err, cert, cb) => {
+    let origin = '', host = '';
+    try { const u = new URL(url); origin = u.origin; host = u.host; } catch { return cb(false); }
+    const fp = certFingerprint(cert?.data || '');
+    if (!fp) return cb(false);
+    if (hostStore.trusts(origin, fp)) { e.preventDefault(); cb(true); return; }
+    if (origin !== pendingTrustOrigin && origin !== activeHost().origin) return cb(false);
+    e.preventDefault();
+    const key = `${origin}|${fp}`;
+    let p = certPrompts.get(key);
+    if (!p) {
+      const savedPin = hostStore.byOrigin(origin)?.pin || '';
+      const changed = !!(savedPin && savedPin !== fp);
+      p = dialog.showMessageBox(win || undefined, {
+        type: changed ? 'warning' : 'question',
+        buttons: [changed ? '仍要信任新证书' : '信任并继续', '取消'],
+        defaultId: changed ? 1 : 0,
+        cancelId: 1,
+        message: changed ? `「${host}」的证书指纹变了！` : `信任「${host}」的自签证书？`,
+        detail: changed
+          ? `与之前保存的指纹不一致，可能是网络异常或对方重装了证书，请核实后再继续：\n之前：${savedPin}\n现在：${fp}`
+          : `局域网直连使用自签证书，确认是自己的电脑后再信任：\nSHA-256: ${fp}`,
+      }).then(({ response }) => {
+        if (response === 0) { hostStore.setPin(origin, fp); return true; }
+        return false;
+      }).finally(() => certPrompts.delete(key));
+      certPrompts.set(key, p);
+    }
+    void p.then(ok => cb(ok));
+  });
+  app.whenReady().then(() => {
+    if (HEADLESS) app.dock?.hide();
+    // 试用版：程序坞图标上挂「试用」，和正式版分得开
+    if (STAGING && !HEADLESS) app.dock?.setBadge('试用');
+    const trustedHostPage = e => fromPage(e) && (isActiveOrigin(e.senderFrame?.url || '') || isFailPage(e.senderFrame?.url || ''));
+    // 多主机管理 IPC（仅主窗口受信任的当前主机页或断线兜底页可调）
+    ipcMain.handle('catbox:hosts-list', e => (trustedHostPage(e) ? hostStore.list() : null));
+    ipcMain.handle('catbox:hosts-use', (e, id) => {
+      if (!trustedHostPage(e) || STAGING || HEADLESS) return { ok: false };
+      const next = hostStore.use(String(id || LOCAL_ID));
+      void loadActiveHost();
+      return { ok: true, host: next };
+    });
+    ipcMain.handle('catbox:hosts-add', (e, payload) => {
+      if (!trustedHostPage(e) || STAGING || HEADLESS) return { error: '当前模式不支持添加远端电脑' };
+      const parsed = parsePairInput(payload?.url || '', payload?.pin || '');
+      if (parsed.error) return { error: parsed.error };
+      if (parsed.origin === HOME.replace(/\/$/, '')) return { error: '这是本机地址，无需重复添加' };
+      const rec = hostStore.add({ origin: parsed.origin, name: String(payload?.name || '').trim() });
+      void loadActiveHost({ pairPath: parsed.pairPath, digits: parsed.digits });
+      return { ok: true, host: rec };
+    });
+    ipcMain.handle('catbox:hosts-remove', (e, id) => {
+      if (!trustedHostPage(e) || STAGING || HEADLESS) return { ok: false };
+      const wasActive = activeHost().id === id;
+      const res = hostStore.remove(String(id || ''));
+      setMenu();
+      if (res.removed && wasActive) void loadActiveHost();
+      return { ok: res.removed, ...hostStore.list() };
+    });
+    ipcMain.on('catbox:hosts-name', (e, name) => {
+      if (!trustedHostPage(e)) return;
+      if (hostStore.rename(activeHost().id, String(name || ''))) {
+        if (win && !win.isDestroyed()) win.setTitle(windowTitle());
+        setMenu();
+      }
+    });
+    ipcMain.handle('catbox:hosts-retry', e => {
+      if (!trustedHostPage(e)) return { ok: false };
+      void loadActiveHost();
+      return { ok: true };
+    });
+    // 页面要选目录：系统的选文件夹对话框，能新建文件夹；只答本机模式下的本机页面
+    // 设置里的「重启猫窝」（页面上已经问过了）：本机服务在跑就停掉（绝不碰远端），退出后自己再打开，打开时照常全新起一套
+    ipcMain.handle('catbox:relaunch', async e => {
+      if (!trustedHostPage(e) || STAGING || HEADLESS) return { ok: false };
+      stopLocalOnQuit = await up();
+      quitOk = true;
+      app.relaunch();
+      app.quit();
+      return { ok: true };
+    });
+    ipcMain.handle('catbox:pick-dir', async (e, start) => {
+      if (isRemoteMode() || !local(e.senderFrame?.url || '')) return '';
+      const r = await dialog.showOpenDialog(win, { defaultPath: start || app.getPath('home'), properties: ['openDirectory', 'createDirectory'], buttonLabel: '选这个' });
+      return r.canceled ? '' : r.filePaths[0] || '';
+    });
+    // 页面切皮肤：整个窗口跟着切，嵌在里面的项目界面看到的 prefers-color-scheme 也一样
+    ipcMain.handle('catbox:theme', (e, mode) => {
+      if (!isActiveOrigin(e.senderFrame?.url || '')) return;
+      nativeTheme.themeSource = ['light', 'dark'].includes(mode) ? mode : 'system';
+    });
+    // 麦克风、剪贴板这些给当前受信任的主机（本机或已配对远端）
+    // 项目界面是本机各个服务的页面，有的说了不许被别的页面嵌（frame-ancestors、X-Frame-Options）：只对本机地址拿掉这两样，好嵌进右栏
+    session.defaultSession.webRequest.onHeadersReceived({ urls: ['http://*/*'] }, (d, done) => {
+      if (isRemoteMode() || !local(d.url) || d.resourceType !== 'subFrame') return done({});
+      const h = {};
+      for (const [k, v] of Object.entries(d.responseHeaders || {})) {
+        if (/^x-frame-options$/i.test(k)) continue;
+        h[k] = /^content-security-policy$/i.test(k) ? v.map(x => x.split(';').filter(p => !/^\s*frame-ancestors\b/i.test(p)).join(';')) : v;
+      }
+      done({ responseHeaders: h });
+    });
+    session.defaultSession.setPermissionRequestHandler((wc, permission, done, details) => done(isActiveOrigin(details.requestingUrl || wc.getURL())));
+    // 右栏的框挪了、藏了、露了（外壳页面报的）：交给各个外壳程序（仅本机模式）
+    ipcMain.on('catbox:frames', (e, list) => {
+      if (isRemoteMode() || !fromPage(e) || e.senderFrame?.parent || !Array.isArray(list)) return;
+      frameInfo.clear();
+      for (const f of list) if (typeof f?.name === 'string') frameInfo.set(f.name, f);
+      for (const fn of frameFns) { try { fn(frameInfo); } catch (err) { logTo(app.getPath('userData'), '外壳程序处理框的位置出错', err); } }
+      reclaimFocus();
+    });
+    // 右栏里的页面一开就来问：它能用哪几个通道（外壳程序登记的、地址对得上的）、现在深色还是浅色
+    ipcMain.on('catbox:bridge-names', e => {
+      const f = e.senderFrame, url = f?.url || '';
+      const ok = !isRemoteMode() && fromPage(e) && f?.parent && local(url) && !url.startsWith(HOME) && hostOf(f);
+      e.returnValue = { names: ok ? [...new Set(bridges.filter(b => { try { return b.match(url); } catch { return false; } }).map(b => b.name))] : [], tone: nativeTheme.shouldUseDarkColors ? 'dark' : 'light' };
+    });
+    ipcMain.on('catbox:bridge', (e, name, message) => {
+      const f = e.senderFrame, url = f?.url || '';
+      if (isRemoteMode() || !fromPage(e) || !f?.parent || !local(url) || !message || typeof message !== 'object') return;
+      for (const b of bridges) {
+        if (b.name !== name) continue;
+        try { if (b.match(url)) b.on(message, f); } catch (err) { logTo(app.getPath('userData'), `外壳程序处理 ${name} 出错`, err); }
+      }
+    });
+    setMenu();
+    // 没有程序坞的系统：托盘里能把窗口找回来、能退出
+    if (!HEADLESS) tray = makeTray({ Tray, Menu, nativeImage, icon: ICON, open: () => void open(), quit: () => app.quit() });
+    // 上次停在本机：打开就全新起一套（上回没收干净的一并收掉）；上次停在远端：直接连远端、不起本机服务（切回本机时再起）
+    if (!isRemoteMode()) startServices();
+    void open();
+  });
+  app.on('activate', () => void open());
+  // 退出猫窝：如果本机服务在跑，收工停掉本机（绝不碰远端服务）
+  // 有对话在干活、或在直播导出（对话的 busy 地址说忙）：先拦一下问要不要退；确认了照样全部收掉
+  let quitOk = false, stopLocalOnQuit = false;
+  app.on('before-quit', e => {
+    if (quitting) return;
+    if (!quitOk && !STAGING && !HEADLESS) {
+      e.preventDefault();
+      void (async () => {
+        const localRunning = await up();
+        stopLocalOnQuit = localRunning;
+        if (!localRunning || (await quitAsk())) { quitOk = true; app.quit(); }
+      })();
+      return;
+    }
+    if (stopLocalOnQuit) stopServices();
+    quitting = true;
+  });
+  // 窗口只会收起来、不会真关；万一关了（退出时）也不自己退
+  app.on('window-all-closed', () => {});
+}

@@ -1,0 +1,230 @@
+// 项目背后的服务：catbox.json 里 services 写的每一条（{ name, command, cwd, port }），平台管起停、看在不在、看日志。
+// 有 command 的由平台起：单独一组进程，平台自己重启不带走它；进程号记在数据目录 procs.json，日志在 logs/。
+// ensure 的（要有 command 和 port）由平台按需起停：用时才起，闲了就睡（command 自己把服务放到后台、马上退出的也行）。
+//   起：打开用它的页（wake）、用它的对话在跑、定时任务到点、手机经 /svc/ 反代来请求。
+//   算在用：当前看着的页报上来的心跳（touch）、有别的程序连着它（外壳主进程、平台自己、别的服务之间的连接不算；外面设备直接连进来算）、
+//   用它的对话在跑、项目的 busy 地址说在忙。都没有满 idle 分钟（默认 15，0 = 不睡）就收掉；手动停的直到手动起或打开页面才再起。
+// 只有 port、没有 command 的不归平台起，只看它在不在（别的程序带起来的）。
+// 一个项目的「服务」页列它自己的、一路上级的（它靠着它们）和下面所有子项目的。
+import { closeSync } from 'node:fs';
+import { mkdir, open, stat } from 'node:fs/promises';
+import net from 'node:net';
+import path from 'node:path';
+import { readJson, writeJson } from '../lib/agent/jsonfile.mjs';
+import { alive, killTree, listeners as listenersDefault, portPids, processRows, shellArgv, spawnCommand, startedAt, tcpLinks, withPath, openLog } from '../lib/os.mjs';
+import { sameProc as isSameProc } from './proc-id.mjs';
+
+const listening = port => new Promise(resolve => { const s = net.connect({ host: '127.0.0.1', port }); const done = ok => { s.destroy(); resolve(ok); }; s.setTimeout(800, () => done(false)); s.once('connect', () => done(true)); s.once('error', () => done(false)); });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+const IDLE_MIN = 15;
+const LOOP = /^(127\.|::1$|localhost$)/;
+// 平台外壳的主进程（Mac 外壳挂的扩展会一直连着项目服务问状态，不算有人在用）
+const SHELL_MAIN = /\/Contents\/MacOS\/(?:CatBox|Electron)(?:\s|$)/;
+const portOf = url => Number((/^https?:\/\/(?:127\.0\.0\.1|localhost):(\d+)/.exec(url || '') || /^\/svc\/(\d+)/.exec(url || '') || [])[1]) || 0;
+
+// 对话的 busy 地址说不说在忙：回 live 或 busy 是 true 的算忙；问超时也算忙（导出、直播把服务占满时就是答不上来），连不上、出错不算
+export async function busyAtUrl(url, get = fetch) {
+  if (!/^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(url || '')) return false;
+  const j = await get(url, { signal: AbortSignal.timeout(3000) }).then(r => (r.ok ? r.json() : null)).catch(e => (e?.name === 'TimeoutError' ? { busy: true } : null));
+  return !!(j && (j.live === true || j.busy === true));
+}
+
+export function createProcs({ home, tree, shell = shellArgv(), onChange = null, now = Date.now, busy = async () => new Set(), fetchImpl = fetch,
+  listeners = listenersDefault, links = tcpLinks, rows = processRows, isUp = listening, born = startedAt, canStart = true }) {
+  const book = path.join(home, 'procs.json'), logs = path.join(home, 'logs');
+  const keyOf = (owner, name) => `${owner}/${name}`;
+  const logOf = key => path.join(logs, `${key.replace(/[^\p{L}\p{N}_.-]+/gu, '_')}.log`);
+  // 串行读写 procs.json，防止并发 start/stop 互相覆盖
+  let bookLock = Promise.resolve();
+  const withBook = fn => {
+    const next = bookLock.then(async () => {
+      const pids = await readJson(book, {});
+      const out = await fn(pids);
+      await writeJson(book, pids);
+      return out;
+    });
+    bookLock = next.catch(() => {});
+    return next;
+  };
+  // 核对旧 PID 是否还是当初启动的进程（防止 PID 被操作系统复用到别的程序）
+  const sameProc = entry => isSameProc(entry, { alive, startedAt: born });
+  // 这个项目看得到的服务：自己的、一路上级的、下面各个子项目的
+  async function list(id) {
+    const pids = await readJson(book, {}), out = [];
+    // 这个项目的、上级的（它也靠着它们），再加下面各个子项目的
+    const all = await tree.nodes(), under = [], walk = p => { for (const k of all.filter(n => n.parent === p)) { under.push(k); walk(k.id); } };
+    // 猫窝看全部项目的服务
+    if (id === 'catbox') under.push(...all.filter(n => n.id !== 'catbox')); else walk(id);
+    const seen = new Set();
+    for (const n of [...await tree.trail(id), ...under]) {
+      if (seen.has(n.id)) continue;
+      seen.add(n.id);
+      for (const s of n.services) {
+        const key = keyOf(n.id, s.name), pid = Number(pids[key]?.pid) || 0, running = sameProc(pids[key]);
+        const up = s.port ? await listening(s.port) : running;
+        out.push({ owner: n.id, ownerName: n.name, name: s.name, port: s.port, url: s.port ? `http://127.0.0.1:${s.port}/` : '', managed: !!s.command, running, up, asleep: !up && auto(s) && !held.has(key), pid: running ? pid : 0, startedAt: running ? pids[key].at : 0 });
+      }
+    }
+    return out;
+  }
+  async function spec(owner, name) { const n = await tree.find(owner), s = n?.services.find(x => x.name === name); return s?.command ? s : null; }
+  async function start(owner, name) {
+    // 试用版和测试另起的一套不起模板服务：端口跟正在用的那份是同一个，起了正式版会连上测试数据、写进临时目录
+    if (!canStart) throw new Error('试用版不起模板服务');
+    const s = await spec(owner, name);
+    if (!s) throw new Error('这个服务不归平台起');
+    const key = keyOf(owner, name);
+    held.delete(key);
+    const started = await withBook(async pids => {
+      if (sameProc(pids[key])) return false;
+      await mkdir(logs, { recursive: true });
+      const fd = openLog(logOf(key));
+      let child;
+      try {
+        child = spawnCommand(shell[0], [...shell.slice(1), s.command], { cwd: s.cwd, detached: true, stdio: ['ignore', fd, fd], env: { ...withPath(process.env), ...(s.port ? { PORT: String(s.port) } : {}) } });
+      } finally {
+        try { closeSync(fd); } catch { /* ignore */ }
+      }
+      child.on('error', () => onChange?.({ owner, name }));
+      child.unref();
+      child.once('exit', () => onChange?.({ owner, name }));
+      // 端口也记下：收工时连端口上在听的一起收（脚本自己脱离了也逃不掉）
+      pids[key] = { pid: child.pid, at: Date.now(), command: s.command, ...(s.port ? { port: Number(s.port) } : {}) };
+      return true;
+    });
+    if (started) onChange?.({ owner, name });
+  }
+  // 按需起停的：有 command 和 port，默认自动按需起停（除非显式写 auto: false）
+  const auto = s => !!(s.command && s.port && s.auto !== false);
+  const held = new Set(), seen = new Map(), lastUsed = new Map(), tried = new Map();
+  // 有人在看用这个端口的页、或经反代来了请求：记一下
+  const touch = port => { port = Number(port) || 0; if (port) seen.set(port, now()); };
+  // 全部按需起停的服务（同一个端口只算第一个登记的），带上「谁在用它」：登记它的对话和下面各级、页签里用到这个端口的对话
+  async function managed() {
+    const all = await tree.nodes(), out = new Map();
+    const under = id => all.filter(n => n.id === id || n.id.startsWith(`${id}.`)).map(n => n.id);
+    for (const n of all) for (const s of n.services) if (auto(s) && !out.has(s.port)) out.set(s.port, { owner: n.id, node: n, s, key: keyOf(n.id, s.name), users: new Set(under(n.id)) });
+    for (const n of all) for (const u of n.tabs || n.ui || []) { const p = portOf(u.url); if (out.has(p)) out.get(p).users.add(n.id); }
+    return out;
+  }
+  // 起一个（不等它听上）；auto：平台自己叫醒的，手动停过的不叫
+  async function wakeOne(m, { byHand = false } = {}) {
+    if (!canStart) return false;
+    if (byHand) held.delete(m.key);
+    if (held.has(m.key) || (!byHand && Date.now() - (tried.get(m.key) || 0) < 20000) || await isUp(m.s.port)) return false;
+    tried.set(m.key, Date.now());
+    const pids = await readJson(book, {});
+    if (sameProc(pids[m.key])) return false;
+    lastUsed.set(m.key, now());
+    await start(m.owner, m.s.name);
+    console.log(`叫醒服务「${m.s.name}」（${m.node.name}）`);
+    return true;
+  }
+  // 打开用它的页：按端口找到服务叫醒，最多等 wait 毫秒听上
+  async function wake({ port = 0, url = '', wait = 0, byHand = true } = {}) {
+    port = Number(port) || portOf(url);
+    const m = (await managed()).get(port);
+    if (!m) return { managed: false, up: port ? await isUp(port) : false };
+    touch(port);
+    const woke = await wakeOne(m, { byHand });
+    let up = await isUp(port);
+    if (canStart) for (const end = Date.now() + Math.min(Number(wait) || 0, 30000); !up && Date.now() < end; up = await isUp(port)) await sleep(300);
+    // 叫醒后真听上了再报一次（起的那一刻端口还没开，左栏的醒着 / 睡着靠这一下更新）
+    if (woke && up) onChange?.({});
+    return { managed: true, up, woke };
+  }
+  // 定时任务到点：这个项目和一路上级登记的、它界面里用到的服务都叫醒
+  async function wakeFor(id) {
+    const ms = [...(await managed()).values()].filter(m => m.users.has(id) || id === m.owner || id.startsWith(`${m.owner}.`));
+    for (const m of ms) { touch(m.s.port); await wakeOne(m); }
+  }
+  // 有没有别的程序连着它：连它的端口（这个进程听的全部端口都算）的本机程序，或者外面直接连进来的设备
+  function connected(m, listen, linkList, ignore) {
+    const pids = new Set(listen.get(m.s.port) || []);
+    const ports = new Set([m.s.port]);
+    for (const [p, ps] of listen) if (ps.some(x => pids.has(x))) ports.add(p);
+    return linkList.some(l => (ports.has(l.remote.port) && LOOP.test(l.remote.host) && !ignore.has(l.pid) && !pids.has(l.pid))
+      || (pids.has(l.pid) && ports.has(l.local.port) && !LOOP.test(l.remote.host)));
+  }
+  const busyAt = url => busyAtUrl(url, fetchImpl);
+  // 退出 CatBox 前问一声：哪些对话在干活、哪些对话的 busy 地址说在忙（直播、导出……），外壳据此先拦一下
+  async function quitCheck() {
+    const nodes = await tree.nodes(), busyTalks = await busy();
+    const chats = nodes.filter(n => busyTalks.has(n.id)).map(n => ({ id: n.id, name: n.name }));
+    const work = [];
+    for (const n of nodes) if (n.busy && await busyAt(n.busy)) work.push({ id: n.id, name: n.name });
+    return { chats, work };
+  }
+  // 每半分钟一次：用它的对话在跑就叫醒；醒着的看有没有人在用，闲够了就收
+  let lastUp = '';
+  async function tick() {
+    const ms = await managed();
+    if (!ms.size) return;
+    const busyTalks = await busy(), listen = await listeners(), linkList = await links(), table = await rows();
+    // 不算「在用」的连接方：平台自己、外壳主进程、别的项目服务（服务之间互相连着不算）
+    const ignore = new Set([process.pid, ...table.filter(r => SHELL_MAIN.test(r.cmd)).map(r => r.pid)]);
+    for (const m of ms.values()) for (const p of listen.get(m.s.port) || []) ignore.add(p);
+    // 哪些在听和上一轮不一样（自己起来了、自己退了）也报一次，左栏的醒着 / 睡着跟着变
+    const upNow = [...ms.values()].filter(m => listen.has(m.s.port)).map(m => m.key).sort().join('|');
+    let dirty = upNow !== lastUp;
+    lastUp = upNow;
+    for (const m of ms.values()) {
+      const talkBusy = [...m.users].some(id => busyTalks.has(id));
+      if (!listen.has(m.s.port)) { lastUsed.delete(m.key); if (talkBusy && await wakeOne(m)) dirty = true; continue; }
+      if (!lastUsed.has(m.key)) lastUsed.set(m.key, now());
+      const idle = Number(m.s.idle ?? IDLE_MIN);
+      if (!(idle > 0)) continue;
+      const inUse = talkBusy || now() - (seen.get(m.s.port) || 0) < 90e3 || connected(m, listen, linkList, ignore) || await busyAt(m.node.busy);
+      if (inUse) { lastUsed.set(m.key, now()); continue; }
+      if (now() - lastUsed.get(m.key) < idle * 60e3) continue;
+      console.log(`服务「${m.s.name}」（${m.node.name}）闲了 ${idle} 分钟，先睡了`);
+      await stop(m.owner, m.s.name, { hold: false });
+      lastUsed.delete(m.key);
+      dirty = true;
+    }
+    if (dirty) onChange?.({});
+  }
+  // 停：整组进程一起收（命令是经 shell 起的，底下可能还有子进程）；命令早退了、服务自己在后台跑的，收在端口上听的那个
+  // hold：手动停的记着，平台不再自己叫醒它（直到手动起或打开它的页）；闲了睡的不记
+  async function stop(owner, name, { hold = true } = {}) {
+    // 试用版和测试另起的一套不停模板服务：端口跟正式版是同一个，停了会误杀正式版正在跑的模板服务
+    if (!canStart) throw new Error('试用版不停模板服务');
+    const key = keyOf(owner, name);
+    if (hold) held.add(key);
+    const kill = async p => {
+      killTree(p, 'SIGTERM');
+      for (let i = 0; i < 20 && alive(p); i++) await sleep(150);
+      if (alive(p)) killTree(p, 'SIGKILL');
+    };
+    await withBook(async pids => {
+      const entry = pids[key], pid = Number(entry?.pid) || 0;
+      if (sameProc(entry)) await kill(pid);
+      else { const s = await spec(owner, name); if (s?.port) for (const p of await portPids(s.port)) await kill(p); }
+      delete pids[key];
+    });
+    onChange?.({ owner, name });
+  }
+  // 日志最后一段
+  async function tail(owner, name, max = 20000) {
+    const file = logOf(keyOf(owner, name)), info = await stat(file).catch(() => null);
+    if (!info) return '';
+    const fh = await open(file, 'r');
+    try { const size = Math.min(max, info.size), buf = Buffer.alloc(size); await fh.read(buf, 0, size, info.size - size); return buf.toString('utf8'); } finally { await fh.close(); }
+  }
+  async function handle({ req, url, send, body, remote = false }) {
+    if (url.pathname === '/api/procs' && req.method === 'GET') { send(200, { services: await list(url.searchParams.get('id') || '') }); return true; }
+    if (url.pathname === '/api/procs/quit' && req.method === 'GET') { if (remote) { send(403, { error: '只能在本机操作' }); return true; } send(200, await quitCheck()); return true; }
+    if (url.pathname === '/api/procs/log' && req.method === 'GET') { send(200, { text: await tail(url.searchParams.get('owner') || '', url.searchParams.get('name') || '') }); return true; }
+    // 打开页时叫醒它要的服务（等它听上再回）；当前看着的页每分钟报一次端口，算在用
+    if (req.method === 'POST' && url.pathname === '/api/procs/wake') { const j = await body(); send(200, await wake({ port: j.port, url: String(j.url || ''), wait: j.wait })); return true; }
+    if (req.method === 'POST' && url.pathname === '/api/procs/seen') { const j = await body(); for (const p of Array.isArray(j.ports) ? j.ports.slice(0, 20) : []) touch(p); send(200, {}); return true; }
+    if (req.method === 'POST' && (url.pathname === '/api/procs/start' || url.pathname === '/api/procs/stop')) {
+      const j = await body();
+      try { await (url.pathname.endsWith('start') ? start : stop)(String(j.owner || ''), String(j.name || '')); send(200, {}); } catch (e) { send(400, { error: String(e.message || e).slice(0, 200) }); }
+      return true;
+    }
+    return false;
+  }
+  return { list, start, stop, wake, wakeFor, touch, tick, tail, quitCheck, handle };
+}

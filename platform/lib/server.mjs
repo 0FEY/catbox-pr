@@ -1,0 +1,184 @@
+// 平台的入口：本机一个口（http，只听 127.0.0.1，不要钥匙），外面一个口（https，Tailscale 或局域网）。
+// 认人：本机来的；配过对的设备（devices.mjs，和本机一样）。
+// 认完：对话服务在 /term/ 下面（term-proxy.mjs）；设备配对在本机管；改东西的请求要带本机请求标记 X-Catbox: 1；
+// 再按顺序交给各路由（handlers：ctx => 接了回真），都不接的 GET 问 files，最后是静态页（pages）。
+import http from 'node:http';
+import https from 'node:https';
+import { createHash, X509Certificate } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { deviceName, reachHosts } from './devices.mjs';
+import { computerName } from './os.mjs';
+
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/manifest+json', '.webmanifest': 'application/manifest+json', '.png': 'image/png' };
+const LOCAL = /^(127\.0\.0\.1|localhost)(:\d+)?$/;
+
+// devices：createDevices 造的；term：对话服务的转发；
+// landing(ua)：设备配对完跳到哪一页；pages：地址 → 静态文件（相对 root）；pageHeaders(地址)：静态页另加的响应头（内容安全策略这些）；
+// tls：外面那个口的证书（没有就不开外面的口）；sitePort：外面那个口的端口（配对地址里用）；hosts()：配对地址优先用的名字（如 Tailscale 的 *.ts.net，有正规证书）
+// pairPage / open：没配对的设备打开页面时给配对页（输 6 位码），open 里的文件（图标、manifest、配对页脚本）不配对也能拿
+// 打开了不存在的地址：说一句、给个回首页的链接，跟着界面语言和皮肤
+const LOST = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><script src="/i18n.js"></script><title>CatBox</title>
+<style>:root{color-scheme:light dark;--ink:#14151a;--mute:#7b7f8c}@media (prefers-color-scheme:dark){:root{--ink:#eceef3;--mute:#9a9cab}}
+body{margin:0;min-height:100vh;display:grid;place-items:center;font:15px/1.6 -apple-system,"PingFang SC",sans-serif;color:var(--ink)}
+main{padding:24px;text-align:center}h1{font-size:18px;margin:0 0 10px;white-space:nowrap}a{color:var(--mute);white-space:nowrap}</style><link rel="stylesheet" href="/theme.css"></head>
+<body><main><h1>页面不存在</h1><a href="/">回到首页</a></main></body></html>`;
+export function createPlatform({ devices, term, svc = null, handlers = [], files = [], pages = {}, root, pageHeaders = () => ({}), landing = () => '/', tls = null, sitePort = 4322, hosts = () => [], pairPage = '', open = {}, onError = () => {} }) {
+  const handler = remote => async (req, res) => {
+    // HEAD 照 GET 走：响应是在改之前按 HEAD 建的，Node 自己不发正文
+    if (req.method === 'HEAD') req.method = 'GET';
+    let url;
+    try { url = new URL(req.url || '/', 'http://127.0.0.1'); }
+    catch { res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify({ error: '请求格式不正确' })); return; }
+    const serve = async (file, at) => {
+      const data = await readFile(path.join(root, file));   // 先读：读不到时还没回头，下面能回 500 而不是一个空的 200
+      res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream', 'Cache-Control': /\.png$/.test(file) ? 'max-age=86400' : 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', ...pageHeaders(at) });
+      res.end(data);
+    };
+    const send = (status, value) => {
+      if (status >= 400 && status !== 403 && status !== 404) {
+        try { onError(new Error(String(value?.error || `HTTP ${status}`)), { method: req.method, path: url.pathname, status, remote }); } catch { /* logging must not break the response */ }
+      }
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify(value));
+    };
+    // 请求体一律是对象：null、数组、数字这类当空对象，各接口不用自己防「读 null 的属性」；读不懂、太大的带上 400 / 413
+    const bad = (msg, status) => Object.assign(new Error(msg), { status });
+    const body = () => new Promise((resolve, reject) => {
+      const chunks = []; let size = 0, failed = false;
+      req.on('data', c => {
+        if (failed) return;
+        size += c.length;
+        if (size > 12000000) { failed = true; reject(bad('请求太大', 413)); req.resume(); return; }
+        chunks.push(c);
+      });
+      req.on('end', () => {
+        if (failed) return;
+        const data = Buffer.concat(chunks).toString('utf8');
+        let j; try { j = data ? JSON.parse(data) : {}; } catch { reject(bad('请求格式不正确', 400)); return; }
+        resolve(j && typeof j === 'object' && !Array.isArray(j) ? j : {});
+      });
+      req.on('error', e => { if (!failed) { failed = true; reject(e); } });
+    });
+    try {
+      // 设备配对：配对地址换凭据（Cookie catbox_dev，一年）
+      const pairing = remote && req.method === 'GET' ? /^\/p\/([0-9a-f]{18})$/.exec(url.pathname) : null;
+      if (pairing) {
+        const ua = req.headers['user-agent'] || '';
+        const oldToken = /(?:^|;\s*)catbox_dev=([0-9a-f]+)/.exec(req.headers.cookie || '')?.[1] || '';
+        const fp = ua ? `${deviceName(ua)}|${ua.slice(0, 300)}` : '';
+        const token = await devices.pair(pairing[1], deviceName(ua), { fp, oldToken });
+        // 码用过了或过期了：已经配对过的（App 重开又拿同一个地址进来）照常进去；没配对的去配对页，不露 JSON 报错
+        if (!token) { res.writeHead(302, { Location: (await devices.check(oldToken)) ? landing(ua) : '/', 'Cache-Control': 'no-store' }); return res.end(); }
+        res.writeHead(302, { Location: landing(ua), 'Set-Cookie': `catbox_dev=${token}; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Strict`, 'Cache-Control': 'no-store' });
+        return res.end();
+      }
+      // 浏览器登录页查询当前是否开启了网页版密码登录（不暴露密码本身）
+      if (remote && req.method === 'GET' && url.pathname === '/api/devices/auth-mode') {
+        const info = devices.webInfo ? await devices.webInfo() : { enabled: false };
+        return send(200, { password: !!info.enabled });
+      }
+      // 网页版固定密码登录：校验通过后与配对一致，发设备 Cookie 并记入设备列表
+      if (remote && req.method === 'POST' && url.pathname === '/api/devices/login') {
+        if (req.headers['x-catbox'] !== '1') return send(403, { error: '缺少本机请求标记' });
+        if (!devices.pairPassword) return send(403, { error: '网页版密码登录未开启' });
+        const ua = req.headers['user-agent'] || '';
+        const oldToken = /(?:^|;\s*)catbox_dev=([0-9a-f]+)/.exec(req.headers.cookie || '')?.[1] || '';
+        const r = await devices.pairPassword(String((await body()).password || ''), deviceName(ua), { fp: ua ? `${deviceName(ua)}|${ua.slice(0, 300)}` : '', oldToken });
+        if (r.locked) return send(429, { error: '密码错太多次，请稍后再试', retryAfter: r.retryAfter || 60 });
+        if (!r.ok || !r.token) return send(403, { error: '密码不对' });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Set-Cookie': `catbox_dev=${r.token}; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Strict`, 'Cache-Control': 'no-store' });
+        return res.end(JSON.stringify({ ok: true, to: landing(ua) }));
+      }
+      // 输 6 位数字配对（iPhone 主屏幕 App）：对上了和配对地址一样发凭据
+      if (remote && req.method === 'POST' && url.pathname === '/api/devices/pin') {
+        if (req.headers['x-catbox'] !== '1') return send(403, { error: '缺少本机请求标记' });
+        const ua = req.headers['user-agent'] || '';
+        const oldToken = /(?:^|;\s*)catbox_dev=([0-9a-f]+)/.exec(req.headers.cookie || '')?.[1] || '';
+        const token = await devices.pairPin(String((await body()).pin || ''), deviceName(ua), { fp: ua ? `${deviceName(ua)}|${ua.slice(0, 300)}` : '', oldToken });
+        if (!token) return send(403, { error: '配对码不对或过期了' });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Set-Cookie': `catbox_dev=${token}; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Strict`, 'Cache-Control': 'no-store' });
+        return res.end(JSON.stringify({ ok: true, to: landing(ua) }));
+      }
+      const device = remote ? await devices.check(/(?:^|;\s*)catbox_dev=([0-9a-f]+)/.exec(req.headers.cookie || '')?.[1]) : null;
+      const outside = remote && !device;
+      if (outside) {
+        // 没配对：图标、manifest 这些照给（添加到主屏幕要用）；打开页面给配对页，不露 JSON 报错
+        if (req.method === 'GET' && open[url.pathname]) return await serve(open[url.pathname], url.pathname);
+        if (req.method === 'GET' && pairPage && /text\/html/.test(req.headers.accept || '')) return await serve(pairPage, '/pair');
+        return send(403, { error: '这台设备还没配对' });
+      }
+      // 本机那个口只认本机地址，挡住别的网站借域名解析绕进来
+      else if (!remote && !LOCAL.test(req.headers.host || '')) return send(403, { error: '只接受本机访问' });
+      // 对话服务（单独一个进程）在 /term/ 下面：客户端只认这一个入口；POST 同样要求 X-Catbox: 1 防跨站伪造
+      if (!outside && url.pathname.startsWith('/term/')) {
+        if (req.method === 'POST' && req.headers['x-catbox'] !== '1') return send(403, { error: '缺少本机请求标记' });
+        return await term(req, res, url);
+      }
+      // 本机项目服务反向代理（/svc/<端口>/… 及来自它的同源子资源）：让手机和外网配对设备直接打开各项目界面
+      if (!outside && svc?.match(req, url)) return await svc(req, res, url);
+      // 设备配对与网页版访问密码只在本机管：拿一次性地址、查看/开关/重置网页密码、看配过的、移除
+      const webUrls = () => (tls ? [...new Set([...hosts(), ...reachHosts()])].map(h => `https://${h}:${sitePort}/`) : []);
+      if (!remote && url.pathname === '/api/devices/web' && req.method === 'GET') {
+        const info = devices.webInfo ? await devices.webInfo() : { enabled: false, password: '', at: 0 };
+        return send(200, { ...info, urls: webUrls(), name: computerName() });
+      }
+      if (!remote && url.pathname === '/api/devices/web' && req.method === 'POST' && req.headers['x-catbox'] === '1') {
+        if (!devices.setWeb) return send(400, { error: '不支持网页版密码' });
+        const j = await body();
+        const info = await devices.setWeb({ ...(typeof j.enabled === 'boolean' ? { enabled: j.enabled } : {}), reset: !!j.reset, ...(typeof j.password === 'string' ? { password: j.password } : {}) });
+        return send(200, { ...info, urls: webUrls(), name: computerName() });
+      }
+      if (!remote && url.pathname === '/api/devices' && req.method === 'GET') return send(200, { devices: await devices.list() });
+      if (!remote && url.pathname === '/api/devices/pair' && req.method === 'POST' && req.headers['x-catbox'] === '1') {
+        const code = devices.newCode();
+        const pin = tls?.cert ? createHash('sha256').update(new X509Certificate(tls.cert).raw).digest('hex') : '';
+        return send(200, { links: tls ? [...new Set([...hosts(), ...reachHosts()])].map(h => `https://${h}:${sitePort}/p/${code}`) : [], pin, digits: devices.pinOf(code), name: computerName() });
+      }
+      if (!remote && url.pathname === '/api/devices/remove' && req.method === 'POST' && req.headers['x-catbox'] === '1') return send(200, { removed: await devices.remove(String((await body()).id || '')) });
+      if (req.method !== 'GET' && req.headers.origin) {
+        let ok = false;
+        try {
+          const o = new URL(req.headers.origin);
+          const wantProto = remote ? 'https:' : 'http:';
+          ok = o.protocol === wantProto && (o.host.toLowerCase() === String(req.headers.host || '').toLowerCase() || (!remote && LOCAL.test(o.host)));
+        } catch { ok = false; }
+        if (!ok) return send(403, { error: '来源不对' });
+      }
+      if (req.method === 'POST' && req.headers['x-catbox'] !== '1') return send(403, { error: '缺少本机请求标记' });
+      // remote：从外网口（4502）来的，到这里已经是配对过的设备；只能在本机做的事（起命令）按它挡
+      const ctx = { req, res, url, send, body, remote };
+      for (const h of handlers) if (await h(ctx)) return;
+      if (req.method !== 'GET') return send(405, { error: '不支持的方法' });
+      for (const f of files) if (await f(ctx)) return;
+      const file = pages[url.pathname] || open[url.pathname];
+      if (!file) {
+        // 浏览器直接打开的地址（打错了、旧书签）：给一张能点回首页的说明页，不露一行 JSON；接口和资源照旧回 JSON 404
+        if (/text\/html/.test(req.headers.accept || '') && !url.pathname.startsWith('/api/')) {
+          res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+          return res.end(LOST);
+        }
+        return send(404, { error: '页面不存在' });
+      }
+      return await serve(file, url.pathname);   // 要 await：直接 return 一个 Promise，读文件出错时下面的 catch 接不住
+    } catch (error) {
+      // 客户端主动断连：不算服务出错，不刷日志也不写 500
+      if (req.destroyed || res.destroyed || error.code === 'ECONNRESET' || error.code === 'EPIPE') return;
+      // 系统层的报错（找不到文件、没权限……）带着本机路径：不原样回给客户端，记日志、回一句通用的
+      const sys = !error.status && typeof error.code === 'string' && /^E[A-Z]+$/.test(error.code);
+      if (sys) console.error('[服务出错]', url?.pathname || '', error);
+      if (!res.headersSent) {
+        const status = sys ? 500 : (error.status || 400);
+        if (status === 413) {
+          // 不带 Connection: close 也不立刻掐断 socket，让 req.resume() 排空剩余请求体，避免客户端还在写时触发 TCP RST 冲掉 413 响应；2 秒后仍未结束再强关防慢速占连接
+          send(413, { error: error.message });
+          const killer = setTimeout(() => req.destroy(), 2000);
+          killer.unref();
+          req.once('end', () => clearTimeout(killer));
+        } else send(status, { error: sys ? '服务出错了' : error.message });
+      } else res.end();
+    }
+  };
+  const server = http.createServer(handler(false));
+  const site = tls ? https.createServer(tls, handler(true)) : null;
+  return { server, site };
+}

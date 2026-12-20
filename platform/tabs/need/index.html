@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<script src="/i18n.js"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>还差几样工具</title>
+<style>
+:root { color-scheme: light dark; --ink: #14151a; --mute: #7b7f8c; --line: #e7e8ec; --wash: #f3f4f6; --honey: #f5b92e; --bad: #c2410c; }
+@media (prefers-color-scheme: dark) { :root { --ink: #eceef3; --mute: #9a9cab; --line: #2a2c35; --wash: #1f2027; --bad: #fb923c; } }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; font: 14px/1.6 -apple-system, "PingFang SC", sans-serif; color: var(--ink); background: transparent; }
+main { width: min(460px, 100% - 32px); min-width: 0; padding: 24px 0; }
+h1 { font-size: 17px; margin: 0 0 14px; text-align: center; white-space: nowrap; }
+ul { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+li { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; }
+.top { display: flex; align-items: center; gap: 10px; }
+.name { font-weight: 600; }
+.size { color: var(--mute); font-size: 12.5px; white-space: nowrap; }
+.use { color: var(--mute); font-size: 13px; }
+.top button { margin-left: auto; }
+button { height: 30px; padding: 0 13px; border: 1px solid var(--line); border-radius: 8px; background: none; color: inherit; font: inherit; cursor: pointer; white-space: nowrap; }
+button:hover:not(:disabled) { border-color: var(--honey); }
+button:disabled { opacity: .55; cursor: default; }
+.cmd { display: flex; gap: 8px; align-items: center; min-width: 0; }
+.cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; padding: 5px 9px; border-radius: 7px; background: var(--wash); font: 12.5px/1.5 Menlo, monospace; }
+.cmd a { color: inherit; }
+.err { color: var(--bad); font-size: 12.5px; }
+li.cb-loading, li.fail { border: 0; }
+li.fail { color: var(--mute); text-align: center; }
+</style>
+<!-- 皮肤颜色放在自己的样式后面，选了深浅色时盖过这里跟系统走的那套 -->
+<link rel="stylesheet" href="/loading.css">
+<link rel="stylesheet" href="/theme.css" id="theme">
+</head>
+<body>
+<main>
+  <h1>还差几样工具</h1>
+  <ul id="list"><li class="cb-loading"></li></ul>
+</main>
+<script type="module" src="need.js"></script>
+</body>
+</html>

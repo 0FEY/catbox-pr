@@ -1,0 +1,1497 @@
+// 「开发」页面：代码、后台（在跑的 Agent、服务和临时进程）、数据库、日志、依赖（工具 + 技能）；view=todo 时是「系统 › 任务」：进行中、待办、待议，下面接定时（sched.js）。
+import { mountSched } from './sched.js';
+import { createDeps } from './deps.js';
+import { parseTriage } from './triage.js';
+const $ = id => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const post = (u, data = {}) => fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify(data) }).catch(e => { throw e instanceof TypeError ? new Error('没连上，稍后再试') : e; }).then(async r => { const j = await r.json().catch(() => null); return r.ok ? j : { ...(j && typeof j === 'object' ? j : {}), ok: false, error: j?.error || '没连上，稍后再试' }; });
+// 待办的勾选、删除、清掉已完成：没成（连不上、服务在重启）要说一声，不是点了没反应
+const todoPost = body => post('/api/dev/todos', body).then(j => { if (j?.error) throw new Error(j.error); return j; }).catch(e => { const m = e instanceof SyntaxError || !e?.message ? '没连上，稍后再试' : e.message; alert(window.catboxT ? window.catboxT(m) : m); return null; });
+new BroadcastChannel('catbox-theme').onmessage = () => { $('theme').href = `/theme.css?t=${Date.now()}`; };
+
+const msText = ms => (ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)} s`);
+const pctText = v => (Number.isFinite(v) ? `${v.toFixed(1)}%` : '—');
+const ago = t => {
+  if (!t) return '';
+  const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+  if (s < 60) return `${s} 秒前`;
+  if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
+  if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
+  return `${Math.floor(s / 86400)} 天前`;
+};
+
+const params = new URLSearchParams(location.search);
+const scopeId = params.get('id') || 'catbox';
+const reportDevError = (source, error, detail = '') => {
+  void fetch('/api/dev/logs/report', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify({ id: scopeId, source, message: String(error?.message || error || '开发页面发生错误').slice(0, 1200), detail: String(error?.stack || detail || '').slice(0, 3000) }) }).catch(() => {});
+};
+window.addEventListener('error', e => reportDevError('开发页面脚本', e.error || e.message, `${e.filename || ''}:${e.lineno || 0}:${e.colno || 0}`));
+window.addEventListener('unhandledrejection', e => reportDevError('开发页面异步脚本', e.reason));
+const isPlatform = scopeId === 'catbox';
+// 「系统 › 任务」（view=todo）单独一页；「开发」里放代码、后台（在跑的 Agent、服务、临时进程）、数据库、日志、依赖。
+// 旧地址 view=procs 打开「开发」停在「后台」
+const view = params.get('view') === 'todo' ? 'todo' : '';
+const single = !!view;
+const allowedTabs = view ? [view] : ['tests', 'procs', 'dbs', 'logs', 'deps'];
+const tabKey = isPlatform ? 'catbox-dev-tab' : `catbox-proj-dev-tab:${scopeId}`;
+
+const hashTab = params.get('view') === 'procs' ? 'procs' : location.hash.slice(1);
+let activeTab = view || (allowedTabs.includes(hashTab) ? hashTab : (() => { try { return localStorage.getItem(tabKey) || 'tests'; } catch { return 'tests'; } })());
+if (!allowedTabs.includes(activeTab)) activeTab = allowedTabs[0];
+// 切走了就不往 body 里画（读得慢时别盖掉别的子页）
+const deps = createDeps({ scopeId, container: () => (activeTab === 'deps' ? $('body') : null) });
+// body 里现在画的是哪个子页：切到要从接口读数据的子页时，先换成转圈，不留着上一个子页的内容；同一子页重画时不闪
+let bodyTab = '';
+function waitBody(tab) {
+  if (bodyTab === tab) return;
+  bodyTab = tab;
+  $('body').replaceChildren(el('div', 'cb-loading'));
+}
+// 读不到（连不上、服务在重启）：说没连上、能重试，不画成「没有」
+function offline(retry) {
+  const box = el('div', 'empty offline');
+  const again = el('button', 'btn sm', '重试'); again.type = 'button';
+  again.onclick = () => { box.replaceWith(el('div', 'cb-loading')); retry(); };
+  box.append(el('span', '', '没连上，稍后再试'), ' ', again);
+  return box;
+}
+// 页签显示哪几个、选中哪个：一开始就定下来，不等数据
+function syncTabs() {
+  $("subtabs").hidden = single;
+  for (const b of $('subtabs').querySelectorAll('button[data-tab]')) {
+    b.hidden = !allowedTabs.includes(b.dataset.tab);
+    b.setAttribute('aria-selected', String(b.dataset.tab === activeTab));
+  }
+}
+let lastData = null;
+const selectedIds = new Set();
+// 这一页里刚删的待办：列表上面留一窄行「已删除 xxx · 撤销」（服务端留一天）
+const goneTodos = new Map();
+// 待议行内小讨论的未发送草稿、正在思考集合、乐观展示消息、行内报错（SSE 局部重画时保留）
+const triageDrafts = new Map();
+const triageBusy = new Set();
+const triagePending = new Map();
+const triageErr = new Map();
+const openLogs = new Set();
+let logLevel = 'all';
+let runErr = '';
+let runningDispatch = '';
+let pushing = false;
+let pushErr = '';
+
+// 看大图：弹窗一律交给外壳，盖在整个 App 上
+function showLightbox(src) {
+  const u = new URL(src, location.href), url = u.pathname + u.search;
+  if (window.parent && window.parent !== window) window.parent.postMessage({ catbox: 'popup', title: T0('图片'), url }, '*');
+  else window.open(url, '_blank');
+}
+
+function card(title, value, sub, tone = '') {
+  const c = el('div', `card ${tone}`);
+  c.append(el('div', 'k', title), el('div', 'v', value), el('div', 'sub', sub));
+  return c;
+}
+
+// 耗时写成 45s、3m 20s、1h 5m（不带中文单位，英文界面不用翻）
+const durText = ms => {
+  const s = Math.round((ms || 0) / 1000);
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  return `${Math.floor(s / 3600)}h ${Math.round((s % 3600) / 60)}m`;
+};
+const pad2 = n => String(n).padStart(2, '0');
+const whenText = t => { const d = new Date(t); return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
+
+const T0 = s => (window.catboxT ? window.catboxT(s) : s);
+// 测试四类一框四排（模板两排）：每排左边是档名、命令和测的是不是现在这份代码，右边一根柱子一次（最右边是最近一次，高矮是耗时）；
+// 点柱子在外壳弹窗里看这一次的详情（没过的、找到的问题、各步）
+const openRun = (t, r) => {
+  const url = `/raw/catbox/tabs/dev/run.html?tier=${encodeURIComponent(t.id)}&at=${encodeURIComponent(r.at)}${isPlatform ? '' : `&id=${encodeURIComponent(scopeId)}`}`;
+  const title = `${window.catboxT ? window.catboxT(t.name) : t.name} · ${whenText(r.at)}`;
+  if (window.parent && window.parent !== window) window.parent.postMessage({ catbox: 'popup', title, url }, '*');
+  else window.open(url, '_blank');
+};
+// 点档名在外壳弹窗里看这一档测些什么（包含哪些测试和检查）
+const openTier = t => {
+  const url = `/raw/catbox/tabs/dev/tier.html?tier=${encodeURIComponent(t.id)}${isPlatform ? '' : `&id=${encodeURIComponent(scopeId)}`}`;
+  const T = s => (window.catboxT ? window.catboxT(s) : s);
+  const title = `${T(t.name)} · ${T('测些什么')}`;
+  if (window.parent && window.parent !== window) window.parent.postMessage({ catbox: 'popup', title, url }, '*');
+  else window.open(url, '_blank');
+};
+// 点提交历史里的某一条，在外壳弹窗里看完整提交说明、改动文件与代码差异
+const openCommit = c => {
+  if (!c?.hash) return;
+  const url = `/raw/catbox/tabs/dev/commit.html?hash=${encodeURIComponent(c.hash)}`;
+  const T = s => (window.catboxT ? window.catboxT(s) : s);
+  const title = `${T('提交详情')} · ${c.hash}`;
+  if (window.parent && window.parent !== window) window.parent.postMessage({ catbox: 'popup', title, url }, '*');
+  else window.open(url, '_blank');
+};
+const makeCommitRow = c => {
+  const row = el('button', 'row commit-row');
+  row.type = 'button';
+  row.dataset.hash = c.hash || '';
+  const name = el('div', 'name', c.message); name.translate = false; name.title = c.message;
+  const stat = el('div', 'stat');
+  if (c.unpushed) stat.append(el('span', 'tag', '未推送'));
+  const hash = el('span', 'mono mute', c.hash); hash.translate = false;
+  stat.append(hash, el('span', 'mute', ago(c.at)), el('span', 'commit-more', '›'));
+  row.append(name, stat);
+  row.onclick = () => openCommit(c);
+  return row;
+};
+function drawTiers(tiers) {
+  const g = el('section', 'group tiers');
+  g.append(el('div', 'gname', '测试'));
+  for (const t of tiers) {
+    const row = el('div', 'tier');
+    row.dataset.tier = t.id;
+    const head = el('div', 'tier-head');
+    const name = el('button', 'tier-title');
+    name.type = 'button';
+    name.append(el('span', 'tier-name', t.name), el('code', 'tier-cmd', t.command), el('span', 'tier-more', '›'));
+    name.onclick = () => openTier(t);
+    head.append(name);
+    const runs = t.runs || (t.last ? [t.last] : []);
+    const openLive = t.live ? () => openRun(t, { at: t.live.at, running: true }) : null;
+    if (t.live) {
+      const badge = el('button', 'tag run live-btn', '正在跑');
+      badge.type = 'button';
+      badge.onclick = openLive;
+      head.append(badge);
+    } else if (t.last) head.append(el('span', `tag ${t.last.running ? 'run' : t.current ? 'ok' : 'warn'}`, t.last.running ? '正在跑' : t.current ? '测的就是它' : '改过了，要重测'));
+    // 正在测什么：永远单行省略（悬停看全、点开弹窗看详细进度），不把测试卡片撑高
+    if (t.live) {
+      const now = el('div', 'tier-now clickable');
+      now.setAttribute('role', 'button');
+      now.tabIndex = 0;
+      now.onclick = openLive;
+      now.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openLive(); } };
+      now.append(el('span', 'mute mono tier-at', `${whenText(t.live.at).slice(6)} ·`));
+      // 用户定的停止条件（原话）：写在开始时间后面
+      if (t.live.stopWhen) { now.append(el('span', 'mute tier-at', `${T0('停止条件')}：`)); const w = el('span', 'mute tier-at', `${t.live.stopWhen} ·`); w.translate = false; now.append(w); }
+      const T = s => (window.catboxT ? window.catboxT(s) : s);
+      const summary = (t.live.doing || []).map(d => T(d)).filter(Boolean).join(' · ');
+      if (summary) {
+        const n = el('span', 'tier-doing', summary);
+        n.translate = false;
+        now.title = summary;
+        now.append(n);
+      }
+      head.append(now);
+    }
+    const last = runs[0];
+    if (last && !last.running) {
+      const sum = el('div', 'tier-last mute');
+      sum.append(el('span', 'mono', `${whenText(last.at)} · ${durText(last.durationMs)}`), el('span', `tag ${last.ok ? 'ok' : 'bad'}`, last.ok ? `${last.pass} 通过` : `${last.fail} 失败`));
+      head.append(sum);
+    }
+    row.append(head);
+    if (!runs.length && !t.live) { row.append(el('div', 'empty tier-empty', '未跑过')); g.append(row); continue; }
+    const shown = [...runs].reverse(), maxMs = Math.max(1, ...shown.map(r => r.durationMs || 0));
+    const bars = el('div', 'bars');
+    bars.style.setProperty('--n', String(Math.max(30, shown.length)));
+    for (const r of shown) {
+      const b = el('button', `bar${r.running ? ' running' : r.ok ? '' : ' bad'}`);
+      b.type = 'button';
+      b.style.height = `${Math.max(10, Math.round(((r.durationMs || 0) / maxMs) * 100))}%`;
+      if (!r.running) paintBar(b, r, FREE_TIERS.has(t.id));
+      b.title = r.running
+        ? `${whenText(r.at)} · ${window.catboxT ? window.catboxT('正在跑') : '正在跑'}`
+        : `${whenText(r.at)} · ${durText(r.durationMs)} · ${r.ok ? `${r.pass} ✓` : `${r.fail} ✗`}${r.bugs ? ` · ${r.bugs} 个问题` : ''}`;
+      b.onclick = () => openRun(t, r);
+      bars.append(b);
+    }
+    // 提交、推送正在跑的这次还没记进历次：最右边放一根闪着的按钮柱子，点开弹窗实时看正在测什么与已完成的各步
+    if (t.live && !runs[0]?.running) {
+      const b = el('button', 'bar running');
+      b.type = 'button';
+      b.style.height = '30%';
+      const doing = (t.live.doing || []).join(' · ');
+      b.title = `${whenText(t.live.at)} · ${window.catboxT ? window.catboxT('正在跑') : '正在跑'}${doing ? ` · ${doing}` : ''}`;
+      b.onclick = openLive;
+      bars.append(b);
+    }
+    row.append(bars);
+    g.append(row);
+  }
+  return g;
+}
+
+// 柱子颜色（和额度条同一套色相）：自动测试（提交、推送）全过是绿，没过一个就黄，按没过的比例往红走（没过一成全红），
+// 没跑完就出错的也红；优化、模拟同样按通过率，只是容忍多些
+const HUE = { GREEN: 145, YELLOW: 90, RED: 25 };
+const mixHue = (a, b, t) => Math.round(a + (b - a) * Math.max(0, Math.min(1, t)));
+export function barHue(r, free = false) {
+  // 都按通过率：全过是绿，没过一项就黄、按没过的比例往红走；提交、推送没过一成全红，优化、模拟（人工的，容忍多些）没过一半才全红
+  const fail = Number(r.fail) || 0, all = fail + (Number(r.pass) || 0);
+  if (!fail) return r.ok === false && !free ? HUE.RED : HUE.GREEN;
+  return mixHue(HUE.YELLOW, HUE.RED, (fail / Math.max(1, all)) / (free ? 0.5 : 0.1));
+}
+const FREE_TIERS = new Set(['review', 'tester']);
+const paintBar = (b, r, free) => b.style.setProperty('--c', `oklch(0.72 0.17 ${barHue(r, free)})`);
+
+function drawTests(j) {
+  const runs = j.tests?.runs || [], last = runs[0];
+  const avgMs = runs.length ? Math.round(runs.slice(0, 10).reduce((s, r) => s + (r.durationMs || 0), 0) / Math.min(10, runs.length)) : 0;
+
+  const cards = $('cards'); cards.textContent = '';
+  const body = $('body'); body.textContent = '';
+  if (!isPlatform && !j.tests?.configured && !j.tests?.tiers?.length) {
+    cards.hidden = true;
+    const g = el('section', 'group');
+    g.append(el('div', 'empty', '暂未配置测试'));
+    body.append(g);
+    return;
+  }
+
+  if (isPlatform || j.tests?.tiers) {
+    // 猫窝看四排（提交、推送、优化、模拟），配了测试的模板看自己的提交、推送两排，chat.json 点了名的再加那几档（如导出）：一框几排，点柱子看那一次的详情
+    cards.hidden = true;
+    body.append(drawTiers(j.tests?.tiers || []));
+    appendCommitsSection(body, j);
+    return;
+  }
+  cards.append(
+      card('无头单测', last ? `${last.pass}/${last.pass + last.fail}` : '未跑过', last ? ago(last.at) : (j.tests?.command || ''), last ? (last.ok ? 'ok' : 'bad') : ''),
+      card('测试耗时', last ? msText(last.durationMs) : '—', runs.length ? `近 ${Math.min(10, runs.length)} 次均值 ${msText(avgMs)}` : '', last ? (last.durationMs <= 15000 ? 'ok' : 'warn') : ''),
+  );
+
+  // 耗时趋势
+  const tg = el('section', 'group');
+  const tHead = el('div', 'gname', '耗时趋势');
+  if (last) tHead.append(el('small', '', `最近 ${runs.length} 次 · 本次 ${msText(last.durationMs)}`));
+  tg.append(tHead);
+  if (!runs.length) {
+    tg.append(el('div', 'empty', '还没有测试记录'));
+  } else {
+    // 标题写最近几次就画几根，一根一根排满整行
+    const shown = [...runs].reverse();
+    const maxMs = Math.max(1, ...shown.map(r => r.durationMs || 0));
+    const bars = el('div', 'bars');
+    // 至少按 20 格排：次数少时一根不会撑满一整行
+    bars.style.setProperty('--n', String(Math.max(20, shown.length)));
+    for (const r of shown) {
+      const b = el('div', `bar${r.ok ? '' : ' bad'}`);
+      b.style.height = `${Math.max(10, Math.round((r.durationMs / maxMs) * 100))}%`;
+      paintBar(b, r, false);
+      const covNote = r.coverage ? ` · 覆盖 ${pctText(r.coverage.line)}` : '';
+      b.title = `${new Date(r.at).toLocaleString('zh-CN')} · ${msText(r.durationMs)} · ${r.pass} 通过 / ${r.fail} 失败${covNote}`;
+      bars.append(b);
+    }
+    tg.append(bars);
+  }
+  body.append(tg);
+  appendCommitsSection(body, j);
+}
+
+function todoStatus(it) {
+  return ['todo', 'doing', 'done'].includes(it?.status) ? it.status : (it?.done ? 'done' : 'todo');
+}
+
+const todoKey = it => `${it.owner || scopeId}:${it.id}`;
+
+function renderThumbs(images, owner = scopeId) {
+  if (!images?.length) return null;
+  const wrap = el('div', 'todo-imgs');
+  for (const p of images) {
+    const img = el('img', 'todo-img');
+    img.src = `/api/dev/todo-img?id=${encodeURIComponent(owner)}&p=${encodeURIComponent(p)}`;
+    img.loading = 'lazy';
+    img.onclick = e => { e.stopPropagation(); showLightbox(img.src); };
+    wrap.append(img);
+  }
+  return wrap;
+}
+
+// 这一层所有待办放一个框里（本级自己的和各级子项目的一起，方便一起执行）；子项目的在前面标层级。各条的增删改、执行都按它自己所在的项目走
+const whereOf = it => {
+  const p = Array.isArray(it.ownerPath) ? it.ownerPath : [];
+  if (!p.length) return null;
+  const w = el('span', 'todo-where', p.join(' › ')); w.translate = false;
+  return w;
+};
+const targetOf = it => it.target || ownerOf(it);
+const chatChoicesOf = () => (Array.isArray(lastData?.chats) ? lastData.chats : []);
+const chatLabelOf = (cid, it) => {
+  const hit = chatChoicesOf().find(c => c.id === cid);
+  if (hit) return hit.label || hit.name || hit.id;
+  const p = Array.isArray(it?.ownerPath) && it.ownerPath.length ? it.ownerPath.join(' › ') : '';
+  return p || it?.ownerName || (cid === 'catbox' ? '猫窝' : cid);
+};
+// 每条待办可选在哪个对话里执行/思考：点开下拉列表切换，不触发行的勾选
+const targetPicker = (it, disabled = false) => {
+  const cur = targetOf(it);
+  const isEn = document.documentElement.lang === 'en';
+  const sel = el('select', 'todo-target');
+  sel.setAttribute('aria-label', isEn ? 'Target chat' : '执行对话');
+  sel.translate = false;
+  sel.disabled = disabled;
+  const choices = chatChoicesOf();
+  const list = choices.some(c => c.id === cur) ? choices : [{ id: cur, label: chatLabelOf(cur, it) }, ...choices];
+  for (const c of list) {
+    const rawLbl = c.label || c.name || c.id;
+    const lbl = isEn && c.id === 'catbox' && rawLbl === '猫窝' ? 'CatBox' : rawLbl;
+    const opt = el('option', '', lbl);
+    opt.value = c.id;
+    if (c.id === cur) opt.selected = true;
+    sel.append(opt);
+  }
+  const stop = e => e.stopPropagation();
+  sel.addEventListener('click', stop);
+  sel.addEventListener('mousedown', stop);
+  sel.addEventListener('pointerdown', stop);
+  sel.onchange = async e => {
+    e.stopPropagation();
+    sel.disabled = true;
+    await todoPost({ id: ownerOf(it), action: 'target', itemId: it.id, target: sel.value });
+    await refreshDevPartial('todos');
+  };
+  return sel;
+};
+
+const renderThread = (thread, { pendingText = '', thinking = null } = {}) => {
+  const list = Array.isArray(thread) ? [...thread] : [];
+  if (pendingText && !(list.length && list[list.length - 1].role === 'user' && list[list.length - 1].text === pendingText)) {
+    list.push({ role: 'user', text: pendingText });
+  }
+  if (!list.length && !thinking) return null;
+  const wrap = el('div', 'triage-thread');
+  for (const m of list) {
+    const row = el('div', `triage-msg ${m.role === 'ai' ? 'ai' : 'user'}`);
+    row.append(el('span', 'triage-role', m.role === 'ai' ? '回应' : '我'));
+    const tx = el('span', 'triage-mtxt', m.text); tx.translate = false;
+    row.append(tx);
+    wrap.append(row);
+  }
+  if (thinking) {
+    const wait = el('div', 'triage-msg ai thinking');
+    const box = el('span', 'triage-wait');
+    box.append(el('span', 'pulse-dot'), el('span', '', '思考中…'));
+    const who = typeof thinking === 'object' ? (thinking.sessionLabel || '') : '';
+    if (who) {
+      const w = el('span', 'triage-wait-who', who); w.translate = false;
+      box.append(w);
+    }
+    wait.append(el('span', 'triage-role', '回应'), box);
+    wrap.append(wait);
+  }
+  return wrap;
+};
+
+const todoMain = (it, bodyText = null, { showWhere = true, picker = null } = {}) => {
+  const main = el('div', 'todo-main');
+  const txt = el('div', 'todo-text', bodyText ?? it.text); txt.translate = false;
+  if (picker) txt.prepend(picker);
+  else if (showWhere) {
+    const w = whereOf(it);
+    if (w) txt.prepend(w);
+  }
+  main.append(txt);
+  const thumbs = renderThumbs(it.images, it.owner || scopeId);
+  if (thumbs) main.append(thumbs);
+  return main;
+};
+const ownerOf = it => it.owner || scopeId;
+
+async function submitTriageReply(it, payload) {
+  const key = todoKey(it);
+  if (triageBusy.has(key)) return;
+  triageBusy.add(key);
+  triageErr.delete(key);
+  // 选了选项：立刻乐观转入「待办」，只有接口失败时才退回「待议」并显示报错
+  const live = payload.pick ? (lastData?.todos || []).find(x => todoKey(x) === key) : null;
+  const snap = live ? { kind: live.kind, text: live.text, options: live.options, thread: live.thread } : null;
+  if (live) {
+    const parsed = parseTriage(live);
+    const isEn = document.documentElement.lang === 'en';
+    const decLine = `${payload.pick} ${payload.pickLabel || ''}`.trim();
+    delete live.kind;
+    delete live.options;
+    live.text = parsed.body ? `${parsed.body}\n${isEn ? 'Decided: ' : '已定：'}${decLine}` : `${isEn ? 'Decided: ' : '已定：'}${decLine}`;
+    live.thread = [...(live.thread || []), { role: 'user', text: isEn ? `Pick ${payload.pick}: ${payload.pickLabel || ''}` : `选 ${payload.pick}：${payload.pickLabel || ''}`, at: Date.now() }];
+  } else if (payload.text) {
+    triageDrafts.delete(key);
+    triagePending.set(key, payload.text);
+  }
+  drawTodo(lastData);
+  let failed = false, pending = false;
+  try {
+    const r = await post('/api/dev/todos/reply', { id: ownerOf(it), itemId: it.id, target: targetOf(it), lang: document.documentElement.lang || 'zh', ...payload });
+    if (r?.error) { failed = true; triageErr.set(key, r.error); }
+    else if (r?.pending) pending = true;
+  } catch (e) {
+    failed = true;
+    triageErr.set(key, e instanceof SyntaxError || e instanceof TypeError ? '没连上，稍后再试' : (e?.message || '没连上，稍后再试'));
+  } finally {
+    if (failed && live && snap) Object.assign(live, snap);
+    // 非异步等待（选项拍板、同步完成或出错）立刻清掉本地 busy，避免 SSE 先刷新时把「思考中…」和已完成回应画在一起
+    if (!pending) {
+      triageBusy.delete(key);
+      triagePending.delete(key);
+    }
+    await refreshDevPartial('todos');
+    if (pending) {
+      triageBusy.delete(key);
+      triagePending.delete(key);
+    }
+    if (lastData && activeTab === 'todo') drawTodo(lastData);
+  }
+}
+
+// 「执行」的下拉菜单：现在只有 swarm it!
+function toggleExecMenu(btn, picks) {
+  const had = document.querySelector('.exec-menu');
+  if (had) { had.remove(); return; }
+  const m = el('div', 'exec-menu');
+  m.setAttribute('role', 'menu');
+  const sw = el('button', 'exec-item', 'swarm it!');
+  sw.type = 'button';
+  sw.dataset.act = 'swarm';
+  sw.setAttribute('role', 'menuitem');
+  sw.translate = false;
+  sw.onclick = () => { m.remove(); openSwarm(picks.slice()); };
+  m.append(sw);
+  const r = btn.getBoundingClientRect();
+  m.style.top = `${r.bottom + 4}px`;
+  m.style.right = `${Math.max(4, document.documentElement.clientWidth - r.right)}px`;
+  document.body.append(m);
+  const off = e => { if (!m.contains(e.target)) { m.remove(); document.removeEventListener('pointerdown', off, true); } };
+  document.addEventListener('pointerdown', off, true);
+}
+
+// swarm it! 弹窗：拉杆选开几段子对话（1 到这台机器扛得住的段数，也不超过选中的条数），开始后照常画成执行中
+async function openSwarm(picks) {
+  if (!picks.length || runningDispatch) return;
+  document.querySelector('dialog.swarm')?.remove();
+  const d = el('dialog', 'swarm');
+  const title = el('h3', '', 'swarm it!'); title.translate = false;
+  const hint = el('p', 'swarm-hint', '在待办关联的对话下面新开几段子对话（用它的模型），把选中的待办平均分给它们同时做。');
+  const row = el('div', 'swarm-row');
+  const slider = document.createElement('input');
+  slider.type = 'range'; slider.min = '1'; slider.step = '1'; slider.disabled = true;
+  slider.setAttribute('aria-label', '子对话段数');
+  const count = el('b', 'swarm-n');
+  count.append(el('span', 'cb-loading inline'));
+  row.append(slider, count);
+  const per = el('p', 'swarm-per', '');
+  const err = el('p', 'swarm-err', '');
+  const acts = el('div', 'swarm-acts');
+  const cancel = el('button', 'btn sm', '取消'); cancel.type = 'button';
+  const go = el('button', 'btn main sm', '开始'); go.type = 'button'; go.dataset.act = 'swarm-go'; go.disabled = true;
+  acts.append(cancel, go);
+  d.append(title, hint, row, per, err, acts);
+  document.body.append(d);
+  const close = () => { d.close(); d.remove(); };
+  cancel.onclick = close;
+  d.addEventListener('cancel', e => { e.preventDefault(); close(); });
+  d.addEventListener('click', e => { if (e.target === d) close(); });
+  d.showModal();
+  const show = () => {
+    const n = Number(slider.value), total = picks.length, lo = Math.floor(total / n), hi = Math.ceil(total / n);
+    count.textContent = `${n} 段`;
+    per.textContent = lo === hi ? `每段 ${lo} 条` : `每段 ${lo}–${hi} 条`;
+  };
+  const info = await fetch('/api/dev/swarm').then(r => r.json()).catch(() => null);
+  const max = Math.max(1, Math.min(Number(info?.max) || 1, picks.length));
+  slider.max = String(max);
+  slider.value = String(Math.min(max, Math.max(1, Math.ceil(picks.length / 2))));
+  slider.disabled = max <= 1;
+  go.disabled = false;
+  slider.oninput = show;
+  show();
+  go.onclick = async () => {
+    go.disabled = true; slider.disabled = true;
+    const n = Number(slider.value);
+    close();
+    runningDispatch = 'run';
+    runErr = '';
+    const ts = Date.now();
+    for (const x of picks) { x.status = 'doing'; x.startedAt = ts; }
+    drawTodo(lastData);
+    const r = await post('/api/dev/todos/swarm', { id: scopeId, items: picks.map(x => ({ owner: ownerOf(x), id: x.id })), n }).catch(e => ({ error: e.message }));
+    if (!r?.error) for (const x of picks) selectedIds.delete(todoKey(x));
+    runningDispatch = '';
+    runErr = r?.error || '';
+    await refreshDevPartial('todos');
+  };
+}
+
+// —— 进行中：哪段对话在跑、在做哪件事、到第几步、跑了多久、后台的测试还要多久 ——
+// 在跑的对话（/api/cluster 的 busy）加上挂着执行中待办的对话，各取一份运行概况（/api/chat/waiting/detail?brief=1），页面看得见时每 2 秒一次
+const liveBox = el('div', 'live-runs');
+let liveDoing = [], liveTalks = new Map(), liveDetail = new Map(), liveTimer = 0, liveBusy = false;
+const clockOf = ms => { const s = Math.max(0, Math.floor((ms || 0) / 1000)); return s >= 3600 ? `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+const minsOf = ms => { const m = Math.max(1, Math.round(ms / 60000)); return m >= 60 ? `${Math.floor(m / 60)} 小时 ${m % 60} 分钟` : `${m} 分钟`; };
+const BG_KIND = { test: '测试', job: '后台命令', agent: '子 Agent', relay: '等对话回话', wake: '定时回来', monitor: '后台命令' };
+const runChatOf = it => it.runBy || targetOf(it);
+async function tickLive() {
+  if (activeTab !== 'todo') { clearInterval(liveTimer); liveTimer = 0; return; }
+  if (document.hidden || liveBusy) return;
+  liveBusy = true;
+  try {
+    const j = await fetch(`/api/cluster?id=${encodeURIComponent(scopeId)}&talks=1`, { cache: 'no-store' }).then(r => r.json()).catch(() => null);
+    if (!j) return;
+    liveTalks = new Map((j.nodes || []).filter(n => n.kind === 'talk').map(n => [n.id, n]));
+    const ids = new Set([...[...liveTalks.values()].filter(n => n.busy).map(n => n.id), ...liveDoing.map(runChatOf)]);
+    const got = await Promise.all([...ids].map(id => fetch(`/api/chat/waiting/detail?id=${encodeURIComponent(id)}&brief=1`, { cache: 'no-store' }).then(r => (r.ok ? r.json() : null)).catch(() => null).then(d => [id, d?.items || []])));
+    liveDetail = new Map(got);
+    drawLive();
+  } finally { liveBusy = false; }
+}
+function startLive() { if (!liveTimer) { liveTimer = setInterval(() => void tickLive(), 2000); void tickLive(); } }
+document.addEventListener('visibilitychange', () => { if (!document.hidden && activeTab === 'todo') void tickLive(); });
+function drawLive() {
+  const busyIds = [...liveTalks.values()].filter(n => n.busy).map(n => n.id);
+  const ids = [...new Set([...busyIds, ...liveDoing.map(runChatOf)])];
+  liveBox.replaceChildren();
+  if (ids.length) {
+    const sh = el('div', 'todo-subhead doing');
+    sh.append(el('span', 'pulse-dot'), el('span', '', `进行中 (${ids.length})`));
+    liveBox.append(sh);
+  }
+  for (const id of ids) liveBox.append(runCard(id));
+  const empty = liveBox.parentElement?.querySelector('.todo-empty');
+  if (empty) empty.hidden = ids.length > 0;
+}
+function runCard(id) {
+  const node = liveTalks.get(id), items = liveDetail.get(id) || [], todos = liveDoing.filter(it => runChatOf(it) === id);
+  const fg = items.find(x => x.kind === 'fg'), bg = items.filter(x => x.kind !== 'fg');
+  const known = liveDetail.has(id), running = !!node?.busy || !!fg || bg.length > 0;
+  const card = el('div', `run-card${running || !known ? '' : ' stale'}`);
+  card.dataset.chat = id;
+  // 头一行：哪段对话 · 哪家 Agent · 跑了多久（停了的写「对话已停」）
+  const head = el('div', 'run-head');
+  head.append(el('span', running || !known ? 'pulse-dot' : 'stale-dot'));
+  const name = el('button', 'run-chat', node?.name || chatLabelOf(id, todos[0] || {}));
+  name.type = 'button'; name.translate = false; name.title = '去这段对话';
+  name.onclick = () => pickTalk(id);
+  head.append(name);
+  if (fg?.name) { const ag = el('span', 'run-agent', fg.name); ag.translate = false; head.append(ag); }
+  const since = fg?.elapsedMs || (todos.length ? Date.now() - Math.min(...todos.map(t => t.startedAt || t.at || Date.now())) : 0);
+  if (!known) head.append(el('span', 'run-time mute', '准备中'));
+  else if (fg) head.append(el('span', 'run-time', `跑了 ${clockOf(since)}`));
+  else if (running) head.append(el('span', 'run-time', '后台在跑'));
+  else head.append(el('span', 'run-time warn', '对话已停'));
+  card.append(head);
+  // 在做哪件事：派过去的待办（能退回、停了的能勾完成）；没有就写开这一轮的那句话
+  for (const it of todos) {
+    const row = el('div', 'todo-row doing');
+    const rstat = el('div', 'stat');
+    if (!running && known) {
+      const ok = el('button', 'gact', '完成'); ok.type = 'button';
+      ok.onclick = async () => { ok.disabled = true; await todoPost({ id: ownerOf(it), action: 'status', itemId: it.id, status: 'done' }); await refreshDevPartial('todos'); };
+      rstat.append(ok);
+    }
+    const reset = el('button', 'gact', '退回'); reset.type = 'button';
+    reset.onclick = async () => { if (reset.disabled) return; reset.disabled = true; await todoPost({ id: ownerOf(it), action: 'status', itemId: it.id, status: 'todo' }); await refreshDevPartial('todos'); };
+    rstat.append(reset);
+    row.append(el('span', 'todo-mark run-mark', '▸'), todoMain(it), rstat);
+    card.append(row);
+  }
+  if (!todos.length && fg?.ask && !/^【执行待办/.test(fg.ask)) { const ask = el('div', 'run-ask', fg.ask); ask.translate = false; card.append(ask); }
+  if (!running && known && todos.length) card.append(el('div', 'run-hint', '这段对话已经停了，待办还挂着：做完了就勾完成，没做完就退回'));
+  // 现在到哪了：第几步 · 在干什么
+  if (fg) {
+    const now = el('div', 'run-now');
+    const step = fg.totalSteps ? `第 ${fg.totalSteps} 步` : '';
+    if (step) now.append(el('span', 'run-step', step));
+    const what = el('span', 'run-what', fg.task || ''); what.translate = !fg.totalSteps; now.append(what);
+    card.append(now);
+  }
+  // 后台在跑的：测试带进度条和还要多久，别的写跑了多久
+  for (const b of bg) {
+    const line = el('div', `run-bg kind-${b.kind}`);
+    const kindName = BG_KIND[b.kind] || '后台';
+    line.append(el('span', 'run-bgkind', kindName));
+    // 名字跟前面的类别一样（「后台命令」）就不再写一遍
+    const label = el('span', 'run-bgtask', [b.name, b.task].filter(x => x && x !== kindName && x !== '后台命令').filter((x, i, a) => a.indexOf(x) === i).join(' · ')); label.translate = false;
+    line.append(label);
+    if (b.kind === 'wake' && b.remainingMs) line.append(el('span', 'run-bgtime', `${minsOf(b.remainingMs)}后`));
+    else if (b.elapsedMs) line.append(el('span', 'run-bgtime', clockOf(b.elapsedMs)));
+    if (b.kind === 'test' && b.expectMs) {
+      const pct = Math.min(1, b.elapsedMs / b.expectMs), bar = el('span', 'run-bar'), fill = el('i');
+      fill.style.width = `${Math.round(pct * 100)}%`; bar.append(fill);
+      line.append(bar, el('span', 'run-eta', b.elapsedMs < b.expectMs ? `还要约 ${minsOf(b.expectMs - b.elapsedMs)}` : `比平时多了 ${minsOf(b.elapsedMs - b.expectMs)}`));
+    }
+    card.append(line);
+  }
+  return card;
+}
+
+function drawTodoPanel(body, items) {
+  const doing = items.filter(x => todoStatus(x) === 'doing');
+  // 没开始的分两个列表：待办在前，待议的（要用户拍板，支持选项点击和行内小讨论）在后
+  const openAll = items.filter(x => todoStatus(x) === 'todo');
+  const triage = openAll.filter(x => x.kind === 'triage');
+  const open = openAll.filter(x => x.kind !== 'triage');
+  const done = items.filter(x => todoStatus(x) === 'done');
+  const runSelected = open.filter(x => selectedIds.has(todoKey(x)));
+
+  const grp = el('section', 'group');
+  const head = el('div', 'gname');
+  const left = el('span', 'gname-left');
+  left.append(el('span', '', '任务'));
+  if (doing.length) {
+    const db = el('span', 'doing-badge');
+    db.append(el('span', 'pulse-dot'), el('span', '', `进行中 ${doing.length}`));
+    left.append(db);
+  }
+  if (open.length) left.append(el('small', '', `待办 ${open.length}`));
+  if (triage.length) left.append(el('small', '', `待议 ${triage.length}`));
+  if (!doing.length && !openAll.length && done.length) left.append(el('small', '', `已完成 ${done.length}`));
+
+  const right = el('span', 'gname-right');
+  if (done.length) {
+    const clr = el('button', 'gact', '清除已完成');
+    clr.type = 'button';
+    clr.onclick = async () => {
+      clr.disabled = true;
+      for (const o of new Set(done.map(ownerOf))) await todoPost({ id: o, action: 'clearDone' });
+      await refreshDevPartial('todos');
+    };
+    right.append(clr);
+  }
+  if (open.length > 1) {
+    const all = runSelected.length === open.length;
+    const pickAll = el('button', 'gact', all ? '取消全选' : '全选');
+    pickAll.type = 'button';
+    pickAll.onclick = () => {
+      for (const x of open) { if (all) selectedIds.delete(todoKey(x)); else selectedIds.add(todoKey(x)); }
+      drawTodo(lastData);
+    };
+    right.append(pickAll);
+  }
+  if (open.length) {
+    const execBtn = el('button', 'btn main sm', runningDispatch === 'run' ? '执行中' : (runSelected.length ? `执行 (${runSelected.length})` : '执行'));
+    execBtn.type = 'button';
+    execBtn.dataset.act = 'run';
+    execBtn.disabled = !!runningDispatch || runSelected.length === 0;
+    execBtn.onclick = async () => {
+      if (!runSelected.length || runningDispatch) return;
+      runningDispatch = 'run';
+      runErr = '';
+      // 点下去就画成执行中：服务端要先把对话打开再发，对话在忙时要等一阵；没发进去的由服务端退回待办，刷新时照实画
+      const ts = Date.now();
+      for (const x of runSelected) { x.status = 'doing'; x.startedAt = ts; }
+      drawTodo(lastData);
+      // 按所在项目分批，各发给那个项目自己的对话
+      const byOwner = new Map();
+      for (const x of runSelected) { const o = ownerOf(x); if (!byOwner.has(o)) byOwner.set(o, []); byOwner.get(o).push(x.id); }
+      const errs = [];
+      for (const [o, ids] of byOwner) {
+        const r = await post('/api/dev/todos/run', { id: o, itemIds: ids }).catch(e => ({ error: e.message }));
+        if (r?.error) errs.push(r.error);
+        else for (const id of ids) selectedIds.delete(`${o}:${id}`);
+      }
+      runningDispatch = '';
+      runErr = errs.join('；');
+      await refreshDevPartial('todos');
+    };
+    // 执行旁边的小三角：下拉里的「swarm it!」开几段子对话，把选中的待办平均分给它们
+    const more = el('button', 'btn main sm exec-more', '▾');
+    more.type = 'button';
+    more.dataset.act = 'run-more';
+    more.title = '更多执行方式';
+    more.setAttribute('aria-label', '更多执行方式');
+    more.disabled = execBtn.disabled;
+    more.onclick = e => { e.stopPropagation(); toggleExecMenu(more, runSelected); };
+    const split = el('span', 'exec-split');
+    split.append(execBtn, more);
+    right.append(split);
+  }
+  head.append(left, right);
+  grp.append(head);
+
+  // 刚删的：一窄行「已删除 xxx」和「撤销」；已经又有了的（别处放回来了）不再画
+  for (const [key, it] of goneTodos) {
+    if (items.some(x => todoKey(x) === key)) { goneTodos.delete(key); continue; }
+    const r = el('div', 'todo-row gone');
+    const nm = el('b', '', it.text); nm.translate = false;
+    const back = el('button', 'gact', '撤销'); back.type = 'button';
+    back.onclick = async () => {
+      back.disabled = true;
+      if (await todoPost({ id: ownerOf(it), action: 'restore', itemId: it.id })) goneTodos.delete(key);
+      await refreshDevPartial('todos');
+    };
+    r.append(el('span', '', '已删除'), nm, back);
+    grp.append(r);
+  }
+
+  // 进行中：按对话一张卡，实时画（见 drawLive），待办重画时原样挂回去
+  liveDoing = doing;
+  grp.append(liveBox);
+  drawLive();
+  startLive();
+  if (!items.length) {
+    const empty = el('div', 'empty todo-empty', '还没有任务');
+    empty.hidden = liveBox.childElementCount > 0;
+    grp.append(empty);
+    body.append(grp);
+    return;
+  }
+  const sections = (open.length ? 1 : 0) + (triage.length ? 1 : 0) + (done.length ? 1 : 0) + (liveBox.childElementCount ? 1 : 0);
+
+  // 待办的一行：能勾选执行，右边是多久前、转待议、删除；带过小讨论记录的折成一行可展开
+  const openRow = it => {
+    const key = todoKey(it);
+    const picked = selectedIds.has(key);
+    const row = el('div', `todo-row selectable${picked ? ' selected' : ''}`);
+    const cb = el('input', 'todo-check');
+    cb.type = 'checkbox';
+    cb.checked = picked;
+    const togglePick = () => {
+      if (selectedIds.has(key)) selectedIds.delete(key);
+      else selectedIds.add(key);
+      drawTodo(lastData);
+    };
+    cb.onclick = e => { e.stopPropagation(); togglePick(); };
+    row.onclick = togglePick;
+    const main = todoMain(it, null, { picker: targetPicker(it) });
+    if (it.thread?.length) {
+      const det = el('details', 'triage-hist');
+      det.onclick = e => e.stopPropagation();
+      det.append(el('summary', '', `讨论记录 (${it.thread.length})`), renderThread(it.thread));
+      main.append(det);
+    }
+    const rstat = el('div', 'stat');
+    if (it.at) rstat.append(el('span', 'mute', ago(it.at)));
+    const del = el('button', 'todo-del', '×');
+    del.type = 'button';
+    del.title = '删除';
+    del.onclick = async e => {
+      e.stopPropagation();
+      if (del.disabled) return;
+      del.disabled = true;
+      selectedIds.delete(key);
+      if (await todoPost({ id: ownerOf(it), action: 'remove', itemId: it.id })) goneTodos.set(key, it);
+      await refreshDevPartial('todos');
+    };
+    const mv = el('button', 'gact todo-move', '转待议');
+    mv.type = 'button';
+    mv.onclick = async e => {
+      e.stopPropagation();
+      mv.disabled = true;
+      selectedIds.delete(key);
+      await todoPost({ id: ownerOf(it), action: 'kind', itemId: it.id, kind: 'triage' });
+      await refreshDevPartial('todos');
+    };
+    rstat.append(mv, del);
+    row.append(cb, main, rstat);
+    return row;
+  };
+
+  // 待议卡片：正文 + 讨论记录 + 可点击选项 + 行内输入框（输入决定直接转待办，追问/不确定则继续留在待议讨论）
+  const triageRow = it => {
+    const key = todoKey(it);
+    const busy = triageBusy.has(key) || !!it.thinking;
+    const parsed = parseTriage(it);
+    const row = el('div', `todo-row triage-card${busy ? ' busy' : ''}`);
+    row.dataset.todoId = it.id;
+
+    const meta = el('div', 'triage-meta');
+    const picker = targetPicker(it, busy);
+    meta.append(picker);
+    const rstat = el('div', 'stat');
+    if (it.at) rstat.append(el('span', 'mute', ago(it.at)));
+    const mv = el('button', 'gact todo-move', '转待办');
+    mv.type = 'button';
+    mv.disabled = busy;
+    mv.onclick = async () => {
+      mv.disabled = true;
+      await todoPost({ id: ownerOf(it), action: 'kind', itemId: it.id, kind: 'do' });
+      await refreshDevPartial('todos');
+    };
+    const del = el('button', 'todo-del', '×');
+    del.type = 'button';
+    del.title = '删除';
+    del.onclick = async () => {
+      if (del.disabled) return;
+      del.disabled = true;
+      if (await todoPost({ id: ownerOf(it), action: 'remove', itemId: it.id })) goneTodos.set(key, it);
+      await refreshDevPartial('todos');
+    };
+    rstat.append(mv, del);
+    meta.append(rstat);
+    row.append(meta, todoMain(it, parsed.body, { showWhere: false }));
+
+    const thinkInfo = it.thinking || (triageBusy.has(key) ? { sessionId: targetOf(it), sessionLabel: chatLabelOf(targetOf(it), it) } : null);
+    const threadEl = renderThread(it.thread, { pendingText: triagePending.get(key) || '', thinking: thinkInfo });
+    if (threadEl) row.append(threadEl);
+
+    if (parsed.options.length) {
+      const optsWrap = el('div', 'triage-opts');
+      for (const opt of parsed.options) {
+        const cardBtn = el('div', `triage-opt${opt.rec ? ' rec' : ''}`);
+        cardBtn.setAttribute('role', 'button');
+        cardBtn.tabIndex = busy ? -1 : 0;
+        cardBtn.dataset.pick = opt.key;
+        if (busy) cardBtn.setAttribute('aria-disabled', 'true');
+        const k = el('span', 'triage-key', opt.key); k.translate = false;
+        const bodyWrap = el('div', 'triage-opt-body');
+        const headLine = el('div', 'triage-opt-head');
+        const lbl = el('span', 'triage-opt-label', opt.label); lbl.translate = false;
+        headLine.append(lbl);
+        if (opt.rec) headLine.append(el('span', 'triage-rec', '推荐'));
+        bodyWrap.append(headLine);
+        if (opt.reason) {
+          const rs = el('div', 'triage-opt-reason', opt.reason); rs.translate = false;
+          bodyWrap.append(rs);
+        }
+        cardBtn.append(k, bodyWrap);
+        const choose = () => {
+          if (busy) return;
+          void submitTriageReply(it, { pick: opt.key, pickLabel: opt.label, target: picker.value || targetOf(it) });
+        };
+        cardBtn.onclick = choose;
+        cardBtn.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); choose(); } };
+        optsWrap.append(cardBtn);
+      }
+      row.append(optsWrap);
+    }
+
+    const ask = el('div', 'triage-ask');
+    const inp = el('input', 'triage-input');
+    inp.type = 'text';
+    inp.enterKeyHint = 'send';
+    inp.dataset.triageInput = key;
+    inp.placeholder = '输入决定直接转待办，或追问继续讨论…';
+    inp.value = triageDrafts.get(key) || '';
+    inp.disabled = busy;
+    let composing = false;
+    const syncDraft = () => { triageDrafts.set(key, inp.value); };
+    inp.addEventListener('compositionstart', () => { composing = true; });
+    inp.addEventListener('compositionend', () => { composing = false; syncDraft(); });
+    inp.addEventListener('input', syncDraft);
+    inp.addEventListener('change', syncDraft);
+    const sendBtn = el('button', 'btn sm triage-send', busy ? '思考中…' : '发送');
+    sendBtn.type = 'button';
+    sendBtn.disabled = busy;
+    const doSend = () => {
+      if (busy) return;
+      const val = inp.value.trim();
+      if (!val) { inp.focus(); return; }
+      inp.blur();
+      void submitTriageReply(it, { text: val, target: picker.value || targetOf(it) });
+    };
+    // 手机上点发送：按下那一刻别让输入框失焦（失焦会先收键盘、整页跳位导致手指抬起时 click 落空）
+    const keepFocus = e => { if (document.activeElement === inp) e.preventDefault(); };
+    sendBtn.addEventListener('pointerdown', keepFocus);
+    sendBtn.addEventListener('mousedown', keepFocus);
+    sendBtn.onclick = doSend;
+    inp.addEventListener('keydown', e => {
+      if (e.key !== 'Enter' || composing || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      doSend();
+    });
+    ask.append(inp, sendBtn);
+    row.append(ask);
+
+    const errMsg = triageErr.get(key) || it.thinkError || '';
+    if (errMsg) {
+      const er = el('div', 'triage-err', errMsg);
+      row.append(er);
+    }
+    return row;
+  };
+
+  if (open.length && sections > 1) grp.append(el('div', 'todo-subhead', `待办 (${open.length})`));
+  for (const it of open) grp.append(openRow(it));
+  if (triage.length) grp.append(el('div', 'todo-subhead triage', `待议 (${triage.length})`));
+  for (const it of triage) grp.append(triageRow(it));
+
+  if (done.length && sections > 1) grp.append(el('div', 'todo-subhead', `已完成 (${done.length})`));
+  for (const it of done) {
+    const row = el('div', 'todo-row done');
+    const mark = el('span', 'todo-mark', '✓');
+    const rstat = el('div', 'stat');
+    if (it.doneAt || it.at) rstat.append(el('span', 'mute', ago(it.doneAt || it.at)));
+    const del = el('button', 'todo-del', '×');
+    del.type = 'button';
+    del.title = '删除';
+    del.onclick = async () => {
+      if (del.disabled) return;
+      del.disabled = true;
+      if (await todoPost({ id: ownerOf(it), action: 'remove', itemId: it.id })) goneTodos.set(todoKey(it), it);
+      await refreshDevPartial('todos');
+    };
+    rstat.append(del);
+    row.append(mark, todoMain(it), rstat);
+    grp.append(row);
+  }
+
+  body.append(grp);
+}
+
+function appendCommitsSection(body, j) {
+  if (!isPlatform || !j?.unpushed) return;
+  const p = j.unpushed;
+  const u = j.uncommitted || { files: 0 };
+  const cg = el('section', 'group');
+  const ch = el('div', 'gname');
+  const left = el('span', 'gname-left');
+  const metaParts = [p.commits ? `${p.commits} 个未推送` : '全部已推送'];
+  if (u.files) metaParts.push(`${u.files} 个未提交`);
+  left.append(el('span', '', '提交历史'), el('small', '', metaParts.join(' · ')));
+
+  const right = el('span', 'gname-right');
+  if (p.commits > 0) {
+    const pushBtn = el('button', 'btn main sm', pushing ? '推送中…' : '推送远端');
+    if (!pushing) pushBtn.append(` (${p.commits})`);   // 个数单独一段，「推送远端」整句才翻得到
+    pushBtn.type = 'button';
+    pushBtn.disabled = pushing;
+    pushBtn.onclick = async () => {
+      if (pushing) return;
+      pushing = true;
+      pushErr = '';
+      drawTests(lastData);
+      const r = await post('/api/dev/push', {}).catch(e => ({ ok: false, error: e.message }));
+      pushing = false;
+      if (!r?.ok) pushErr = r?.error || '推送失败';
+      await refreshDevPartial('commits');
+    };
+    right.append(pushBtn);
+  }
+  ch.append(left, right);
+  cg.append(ch);
+  if (pushErr) cg.append(el('div', 'todo-err', pushErr));
+  const list = j.recent || [];
+  if (!list.length) {
+    cg.append(el('div', 'empty', '暂无提交记录'));
+  } else {
+    for (const c of list) cg.append(makeCommitRow(c));
+  }
+  body.append(cg);
+}
+
+function drawTodo(j) {
+  const actEl = document.activeElement;
+  const focusKey = actEl?.dataset?.triageInput || '';
+  const selStart = focusKey ? actEl.selectionStart : null;
+  const selEnd = focusKey ? actEl.selectionEnd : null;
+
+  const cards = $('cards'); cards.textContent = ''; cards.hidden = true;
+  const body = $('body'); body.textContent = '';
+  const items = Array.isArray(j.todos) ? j.todos : [];
+
+  // 清理已不在待办队列中的勾选
+  const openKeySet = new Set(items.filter(x => todoStatus(x) === 'todo' && x.kind !== 'triage').map(todoKey));
+  for (const sid of [...selectedIds]) if (!openKeySet.has(sid)) selectedIds.delete(sid);
+
+  if (runErr) body.append(el('div', 'todo-err', runErr));
+  drawTodoPanel(body, items);
+  // 定时任务接在待办清单下面；只建一次，待办重画时原样挂回去
+  if (!schedHost) { schedHost = el('section', 'group sched-sec'); redrawSched = mountSched(schedHost, scopeId); }
+  body.append(schedHost);
+
+  if (focusKey) {
+    const next = [...body.querySelectorAll('input[data-triage-input]')].find(x => x.dataset.triageInput === focusKey);
+    if (next && !next.disabled) {
+      next.focus();
+      if (selStart != null && selEnd != null) try { next.setSelectionRange(selStart, selEnd); } catch {}
+    }
+  }
+}
+let schedHost = null, redrawSched = null;
+
+const fmtBytes = n => {
+  n = Number(n || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+  return `${(n / 1024 ** 3).toFixed(2)} GB`;
+};
+
+let dbList = null;
+let dbPickedPath = '';
+let dbPickedTable = '';
+let dbSql = '';
+let dbRes = null;
+let dbBusy = false;
+
+const quoteId = n => `"${String(n || '').replace(/"/g, '""')}"`;
+const TIME_COLS = ['occurred_at', 'published_at', 'updated_at', 'created_at', 'day', 'at'];
+function dbOrder(t) {
+  const cols = t?.columns || [];
+  const have = TIME_COLS.filter(c => cols.some(x => x.name === c)).map(quoteId);
+  if (have.length) return `${have.length > 1 ? `coalesce(${have.join(', ')})` : have[0]} DESC`;
+  return t?.type === 'view' ? '1' : 'rowid DESC';
+}
+
+async function runDbSql(sql) {
+  const curDb = (dbList || []).find(x => x.path === dbPickedPath) || dbList?.[0];
+  if (!curDb) return;
+  dbSql = sql;
+  dbBusy = true;
+  renderDbs();
+  dbRes = await post('/api/dev/db/query', { id: scopeId, db: curDb.path, sql }).catch(e => ({ error: e.message }));
+  dbBusy = false;
+  if (activeTab === 'dbs') renderDbs();
+}
+
+function renderDbs() {
+  const cards = $('cards'); cards.textContent = ''; cards.hidden = true;
+  const body = $('body'); body.textContent = '';
+  const list = dbList || [];
+  if (!list.length) {
+    const g = el('section', 'group');
+    g.append(el('div', 'empty', '暂无数据库'));
+    body.append(g);
+    return;
+  }
+
+  let curDb = list.find(x => x.path === dbPickedPath);
+  if (!curDb) {
+    curDb = list[0];
+    dbPickedPath = curDb.path;
+    dbPickedTable = '';
+    dbRes = null;
+  }
+
+  const toolbar = el('div', 'db-toolbar');
+  if (list.length > 1) {
+    const dbSel = el('select', 'db-sel');
+    dbSel.setAttribute('aria-label', '数据库文件');
+    dbSel.translate = false;
+    for (const d of list) {
+      const opt = el('option', '', `${d.name} (${fmtBytes(d.size)})`);
+      opt.value = d.path;
+      if (d.path === curDb.path) opt.selected = true;
+      dbSel.append(opt);
+    }
+    dbSel.onchange = () => {
+      const next = list.find(x => x.path === dbSel.value);
+      if (!next || dbPickedPath === next.path) return;
+      dbPickedPath = next.path;
+      dbPickedTable = '';
+      dbRes = null;
+      dbSql = '';
+      renderDbs();
+      const first = next.tables?.[0];
+      if (first) {
+        dbPickedTable = first.name;
+        void runDbSql(`SELECT * FROM ${quoteId(first.name)} ORDER BY ${dbOrder(first)} LIMIT 200`);
+      }
+    };
+    toolbar.append(dbSel);
+  }
+
+  const tables = curDb.tables || [];
+  if (tables.length) {
+    const tblSel = el('select', 'db-sel');
+    tblSel.setAttribute('aria-label', '数据表');
+    tblSel.translate = false;
+    const rowUnit = window.catboxLang === 'en' ? 'rows' : '行';
+    for (const t of tables) {
+      const opt = el('option', '', `${t.name} (${Number(t.rows || 0).toLocaleString()} ${rowUnit})`);
+      opt.value = t.name;
+      if (t.name === dbPickedTable) opt.selected = true;
+      tblSel.append(opt);
+    }
+    tblSel.onchange = () => {
+      const t = tables.find(x => x.name === tblSel.value);
+      if (!t) return;
+      dbPickedTable = t.name;
+      void runDbSql(`SELECT * FROM ${quoteId(t.name)} ORDER BY ${dbOrder(t)} LIMIT 200`);
+    };
+    toolbar.append(tblSel);
+  }
+
+  const meta = el('span', 'dbstat', `${curDb.name} · ${fmtBytes(curDb.size)}`);
+  meta.translate = false;
+  meta.style.marginLeft = 'auto';
+  toolbar.append(meta);
+  body.append(toolbar);
+
+  const activeTbl = tables.find(x => x.name === dbPickedTable);
+  if (activeTbl?.columns?.length) {
+    const strip = el('div', 'db-colstrip');
+    for (const c of activeTbl.columns) {
+      const chip = el('span', 'db-colchip'); chip.translate = false;
+      chip.append(document.createTextNode(c.name), el('span', '', `${c.type || ''}${c.pk ? ' PK' : ''}`.trim()));
+      strip.append(chip);
+    }
+    body.append(strip);
+  }
+
+  const main = el('div', 'dbmain');
+  const box = el('textarea', 'dbsql');
+  box.value = dbSql;
+  box.spellcheck = false;
+  box.setAttribute('aria-label', 'SQL');
+  box.oninput = () => { dbSql = box.value; };
+  box.onkeydown = e => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      void runDbSql(box.value);
+    }
+  };
+
+  const bar = el('div', 'dbbar');
+  const go = el('button', 'btn main sm', '运行');
+  go.type = 'button';
+  go.disabled = dbBusy;
+  go.onclick = () => void runDbSql(box.value);
+  bar.append(go);
+  if (dbRes && !dbRes.error) {
+    const n = `${(dbRes.rows?.length || 0).toLocaleString()}${dbRes.truncated ? '+' : ''}`;
+    const st = el('span', 'dbstat', window.catboxLang === 'en' ? `${n} rows · ${dbRes.ms ?? 0} ms` : `${n} 行 · ${dbRes.ms ?? 0} ms`);
+    st.translate = false;
+    bar.append(st);
+  }
+  main.append(box, bar);
+
+  if (dbBusy) {
+    main.append(el('div', 'cb-loading'));
+  } else if (dbRes?.error) {
+    // SQLite 自己的报错（no such table…）原样给；平台自己写的（超时、没结果）跟着界面语言换
+    const err = el('p', 'dberr', window.catboxT ? window.catboxT(dbRes.error) : dbRes.error); err.translate = false;
+    main.append(err);
+  } else if (dbRes) {
+    const grid = el('div', 'dbgrid');
+    const tbl = el('table');
+    const thead = el('thead'), hr = el('tr');
+    hr.append(el('th', 'dbrow', '#'));
+    for (const c of dbRes.columns || []) { const th = el('th', '', c); th.translate = false; hr.append(th); }
+    thead.append(hr);
+    const tbody = el('tbody');
+    (dbRes.rows || []).forEach((r, i) => {
+      const tr = el('tr');
+      const idx = el('td', 'dbrow', String(i + 1)); idx.translate = false;
+      tr.append(idx);
+      for (const v of r) {
+        const td = el('td', v === null ? 'dbnull' : typeof v === 'number' ? 'dbnum' : '', v === null ? 'NULL' : String(v));
+        td.translate = false;
+        td.title = v === null ? '' : String(v);
+        tr.append(td);
+      }
+      tbody.append(tr);
+    });
+    tbl.append(thead, tbody);
+    grid.append(tbl);
+    main.append(grid);
+  }
+
+  body.append(main);
+}
+
+async function drawDbs(force = false) {
+  const cards = $('cards'); cards.textContent = ''; cards.hidden = true;
+  waitBody('dbs');
+  if (!dbList || force) {
+    const j = await fetch(`/api/dev/dbs?id=${encodeURIComponent(scopeId)}`).then(r => (r.ok ? r.json() : null)).catch(() => null);
+    if (activeTab !== 'dbs') return;
+    if (!j) { if (!dbList) $('body').replaceChildren(offline(() => void drawDbs(true))); return; }
+    dbList = j.dbs || [];
+  }
+  renderDbs();
+  const curDb = dbList.find(x => x.path === dbPickedPath) || dbList[0];
+  if (curDb && !dbPickedTable && curDb.tables?.length) {
+    const first = curDb.tables[0];
+    dbPickedTable = first.name;
+    void runDbSql(`SELECT * FROM ${quoteId(first.name)} ORDER BY ${dbOrder(first)} LIMIT 200`);
+  }
+}
+
+// Agent：本项目和各下级正在跑的对话，加上幕后在跑的（对话派出的子 Agent、对话在后台起的别家命令行、对话挂着的后台命令 / Monitor / 定时），按树排在派它的对话下面；在「服务」页最上面，看得见时每 2 秒取一次
+let clusterTimer = 0;
+const clusterBox = el('section', 'group cluster');
+const clusterHead = el('div', 'gname'), clusterJobs = el('div', 'crewjobs'); clusterJobs.translate = false;
+clusterHead.append(el('span', 'gname-left'));
+clusterBox.append(clusterHead, clusterJobs);
+clusterJobs.append(el('div', 'cb-loading'));
+const pickTalk = id => { try { window.parent.postMessage({ catbox: 'go', id }, '*'); } catch { /* 单独打开时不跳 */ } };
+async function tickCluster() {
+  if (activeTab !== 'procs') { clearInterval(clusterTimer); clusterTimer = 0; return; }
+  if (document.hidden) return;
+  const j = await fetch(`/api/cluster?id=${encodeURIComponent(scopeId)}&talks=1`).then(r => r.json()).catch(() => null);
+  if (!j || activeTab !== 'procs') return;
+  const n = (j.nodes || []).filter(x => x.kind !== 'talk' || x.busy).length;
+  const left = clusterHead.firstChild; left.replaceChildren(el('span', '', 'Agent'));
+  if (n) left.append(el('small', '', `在跑 ${n}`));
+  clusterBox.classList.toggle('empty-cluster', !n);
+  clusterJobs.translate = !n;
+  if (!n) { clusterJobs.replaceChildren(el('div', 'empty', '没有在跑的 Agent')); return; }
+  window.catboxCrew?.draw(null, clusterJobs, j, pickTalk);
+}
+
+// 临时进程：对话在后台起的（经 catbox-run 起或认领），对话闲了、没了自动收；没人认领的：甩到后台没登记的，只在猫窝列，点了才停
+const shortPath = p => String(p || '').replace(/^\/Users\/[^/]+/, '~');
+// ps 的已跑时长（[[dd-]hh:]mm:ss）→「跑了 3 天」
+const ranFor = t => { const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):\d+$/.exec(t || ''); if (!m) return ''; const d = +m[1] || 0, h = +m[2] || 0, mi = +m[3]; return d ? `跑了 ${d} 天` : h ? `跑了 ${h} 小时` : `跑了 ${Math.max(1, mi)} 分钟`; };
+function runRow({ title, parts, up, acts, log }) {
+  const row = el('div', 'svc');
+  if (up) row.dataset.up = '1';
+  const what = el('div', 'what'), b = el('b', '', title); b.translate = false;
+  const small = el('small');
+  parts.filter(Boolean).forEach(([text, raw], i) => { if (i) small.append(' · '); const s = el('span', '', text); if (raw) s.translate = false; small.append(s); });
+  what.append(b, small);
+  const box = el('div', 'acts');
+  for (const [text, job, cls = ''] of acts) {
+    const btn = el('button', `btn sm ${cls}`, text); btn.type = 'button';
+    btn.onclick = async () => { btn.disabled = true; try { await job(); } catch (e) { alert(e.message); } await drawProcs(); };
+    box.append(btn);
+  }
+  row.append(el('span', 'lamp'), what, box);
+  if (log) {
+    const pre = el('pre', 'svclog'); pre.translate = false; pre.append(el('span', 'cb-loading inline')); row.append(pre);
+    fetch(log).then(x => x.json()).then(x => { pre.textContent = x.text || ''; pre.scrollTop = pre.scrollHeight; }, () => { pre.textContent = '没连上，稍后再试'; pre.translate = true; });
+  }
+  return row;
+}
+function drawRuns(box, j) {
+  box.replaceChildren();
+  const ask = async (u, data) => { const x = await post(u, data); if (x?.error) throw new Error(x.error); };
+  if (j?.runs?.length) {
+    const g = el('section', 'group'), h = el('div', 'gname'); h.append(el('span', '', '临时进程')); g.append(h);
+    for (const r of j.runs) {
+      const key = `run/${r.id}`;
+      g.append(runRow({
+        title: r.name, up: r.up,
+        parts: [[r.fromName, r.from !== 'catbox' || r.fromName !== '猫窝'], r.port ? [`端口 ${r.port}`] : null, [r.up ? '在跑' : '已退']],
+        acts: [['停', () => ask('/api/runs/stop', { id: r.id })], [openLogs.has(key) ? '收起日志' : '日志', async () => { if (openLogs.has(key)) openLogs.delete(key); else openLogs.add(key); }]],
+        log: openLogs.has(key) ? `/api/runs/log?id=${encodeURIComponent(r.id)}` : '',
+      }));
+    }
+    box.append(g);
+  }
+  if (j?.orphans?.length) {
+    const g = el('section', 'group'), h = el('div', 'gname'); h.append(el('span', '', '没人认领')); g.append(h);
+    for (const o of j.orphans) {
+      // 程序路径可能带空格（Windows 的 Program Files）：以 .exe 这类结尾的整段算程序，别的按第一个空格分
+      const win = o.cmd.match(/^"?(.+?\.(?:exe|cmd|bat|com))"?(?:\s+(.*))?$/i);
+      const [bin, rest] = win ? [win[1], win[2] || ''] : [o.cmd.split(/\s+/)[0], o.cmd.split(/\s+/).slice(1).join(' ')];
+      g.append(runRow({
+        title: [bin.split(/[\\/]/).pop(), rest].filter(Boolean).join(' ').slice(0, 140), up: true,
+        parts: [o.cwd ? [shortPath(o.cwd), true] : null, [`${o.mb} MB`, true], [ranFor(o.since)]],
+        acts: [['停', () => ask('/api/runs/kill', { pid: o.pid })]],
+      }));
+    }
+    box.append(g);
+  }
+}
+
+let drawingProcs = null, procsAgain = false;
+function drawProcs() {
+  if (drawingProcs) { procsAgain = true; return drawingProcs; }
+  drawingProcs = (async () => { do { procsAgain = false; await drawProcsOnce(); } while (procsAgain && activeTab === 'procs'); })().finally(() => { drawingProcs = null; });
+  return drawingProcs;
+}
+
+async function drawProcsOnce() {
+  const cards = $('cards'); cards.textContent = ''; cards.hidden = true;
+  if (!clusterTimer) clusterTimer = setInterval(tickCluster, 2000);
+  waitBody('procs');
+  const [j, r] = await Promise.all([
+    fetch(`/api/procs?id=${encodeURIComponent(scopeId)}`).then(x => x.json()).catch(() => null),
+    fetch(`/api/runs?id=${encodeURIComponent(scopeId)}`).then(x => x.json()).catch(() => null),
+  ]);
+  if (activeTab !== 'procs') return;
+  const body = $('body');
+  if (!j && !r) { if (!body.querySelector('.svc, .cluster')) body.replaceChildren(offline(() => void drawProcs())); return; }
+  body.textContent = '';
+  body.append(clusterBox);
+  void tickCluster();
+  const runsBox = el('div');
+  body.append(runsBox);
+  drawRuns(runsBox, r);
+  // 按项目分组：上级看得到下级所有的服务，每个项目一组，组名是项目名
+  const groups = new Map();
+  for (const s of j?.services || []) { if (!groups.has(s.owner)) groups.set(s.owner, []); groups.get(s.owner).push(s); }
+  if (!groups.size) { const g = el('section', 'group'); g.append(el('div', 'empty', '这段对话没有服务')); body.append(g); return; }
+  for (const [owner, list] of groups) {
+    const grp = el('section', 'group');
+    if (groups.size > 1) { const h = el('div', 'gname'), t = el('span', '', list[0].ownerName); if (owner !== 'catbox' || list[0].ownerName !== '猫窝') t.translate = false; h.append(t); grp.append(h); }
+    for (const s of list) {
+      const key = `${s.owner}/${s.name}`;
+      const row = el('div', 'svc');
+      if (s.up) row.dataset.up = '1';
+      const what = el('div', 'what');
+      const title = el('b', '', s.name);
+      if (s.name !== '主服务' && s.name !== '对话服务') title.translate = false;
+      what.append(title, el('small', '', [s.port ? `端口 ${s.port}` : '', s.up ? '在跑' : s.asleep ? '睡着' : '没在跑'].filter(Boolean).join(' · ')));
+      const acts = el('div', 'acts');
+      const act = (text, job, cls = '') => {
+        const b = el('button', `btn sm ${cls}`, text);
+        b.type = 'button';
+        b.onclick = async () => {
+          b.disabled = true;
+          try { await job(); } catch (e) { alert(e.message); }
+          await drawProcs();
+        };
+        acts.append(b);
+      };
+      if (s.managed) {
+        if (s.running) act('停', () => post('/api/procs/stop', { owner: s.owner, name: s.name }));
+        else if (!s.up) act('启动', async () => { await post('/api/procs/start', { owner: s.owner, name: s.name }); await new Promise(r => setTimeout(r, 1200)); }, 'main');
+        act(openLogs.has(key) ? '收起日志' : '日志', async () => { if (openLogs.has(key)) openLogs.delete(key); else openLogs.add(key); });
+      }
+      row.append(el('span', 'lamp'), what, acts);
+      if (openLogs.has(key)) {
+        const pre = el('pre', 'svclog'); pre.translate = false; pre.append(el('span', 'cb-loading inline'));
+        row.append(pre);
+        fetch(`/api/procs/log?owner=${encodeURIComponent(s.owner)}&name=${encodeURIComponent(s.name)}`)
+          .then(r => r.json())
+          .then(r => { pre.textContent = r.text || ''; pre.scrollTop = pre.scrollHeight; }, () => { pre.textContent = '没连上，稍后再试'; pre.translate = true; });
+      }
+      grp.append(row);
+    }
+    body.append(grp);
+  }
+}
+
+let drawingLogs = null, logsAgain = false;
+function drawLogs() {
+  if (drawingLogs) { logsAgain = true; return drawingLogs; }
+  drawingLogs = (async () => { do { logsAgain = false; await drawLogsOnce(); } while (logsAgain && activeTab === 'logs'); })().finally(() => { drawingLogs = null; });
+  return drawingLogs;
+}
+
+async function drawLogsOnce() {
+  const cards = $('cards'); cards.textContent = ''; cards.hidden = true;
+  waitBody('logs');
+  const j = await fetch(`/api/dev/logs?id=${encodeURIComponent(scopeId)}&level=${encodeURIComponent(logLevel)}`).then(r => (r.ok ? r.json() : null)).catch(() => null);
+  if (activeTab !== 'logs') return;
+  const body = $('body');
+  if (!j) { if (!body.querySelector('.log-bar')) body.replaceChildren(offline(() => void drawLogs())); return; }
+  body.textContent = '';
+  const counts = j?.counts || { crash: 0, error: 0, settings: 0, warn: 0, total: 0 };
+  const bar = el('div', 'log-bar');
+  const pills = el('div', 'log-pills');
+  const opts = [
+    ['all', '全部', counts.total],
+    ['crash', '崩溃', counts.crash],
+    ['error', '错误', counts.error],
+    ['settings', '设置', counts.settings],
+    ['warn', '警告', counts.warn],
+  ];
+  for (const [k, label, n] of opts) {
+    const b = el('button', `log-pill${k !== 'all' ? ` ${k}` : ''}`, '');
+    b.type = 'button';
+    b.setAttribute('aria-pressed', String(logLevel === k));
+    b.append(el('span', '', label), el('small', '', String(n || 0)));
+    b.onclick = () => { if (logLevel === k) return; logLevel = k; void drawLogs(); };
+    pills.append(b);
+  }
+  bar.append(pills);
+  body.append(bar);
+
+  const grp = el('section', 'group');
+  const items = j?.items || [];
+  if (!items.length) {
+    grp.append(el('div', 'empty', '暂无异常日志'));
+    body.append(grp);
+    return;
+  }
+  const lvlText = { crash: 'CRASH', error: 'ERROR', settings: window.catboxLang === 'en' ? 'SETTINGS' : '设置', warn: 'WARN' };
+  const logSrcText = s => {
+    const raw = String(s || '');
+    if (window.catboxLang !== 'en') return raw;
+    const map = { 'CatBox 外壳': 'CatBox App', 'CatBox 外壳 · 起停服务': 'CatBox App · Service', 'macOS 内存压力': 'macOS Memory Pressure', 'macOS 崩溃报告': 'macOS Crash Report', 'macOS 诊断报告': 'macOS Diagnostic Report', '界面': 'UI' };
+    if (map[raw]) return map[raw];
+    if (raw.startsWith('外壳 · ')) return `App · ${raw.slice(5)}`;
+    return raw;
+  };
+  for (const it of items) {
+    const row = el('div', `log-row ${it.level || 'warn'}`);
+    const head = el('div', 'log-head');
+    const badge = el('span', `log-badge ${it.level || 'warn'}`, lvlText[it.level] || 'WARN'); badge.translate = false;
+    const src = el('span', 'log-src', logSrcText(it.source || it.file || '')); src.translate = false;
+    const tm = el('span', 'log-time', it.at ? new Date(it.at).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '');
+    tm.translate = false;
+    head.append(badge, src, tm);
+    const msg = el('div', 'log-msg', it.message || ''); msg.translate = false;
+    row.append(head, msg);
+    if (it.detail) {
+      row.classList.add('has-detail');
+      const pre = el('pre', 'log-detail', it.detail); pre.translate = false; pre.hidden = true;
+      row.onclick = () => { pre.hidden = !pre.hidden; row.classList.toggle('open', !pre.hidden); };
+      row.append(pre);
+    }
+    grp.append(row);
+  }
+  body.append(grp);
+}
+
+// 统一数据事件推送（SSE）：操作或外部变更影响数据时原地局部热更新，零轮询、不刷新整页
+async function refreshDevPartial(kind) {
+  // 待办变了只取待办（几 KB），不把整页数据再取一遍：手机走远程时取得慢，超时就拿到离线存的旧数据，刚拍板的又画回待议
+  if (kind === 'todos' && lastData) {
+    const t = await fetch(`/api/dev/todos?id=${encodeURIComponent(scopeId)}&scope=1`).then(r => (r.ok ? r.json() : null)).catch(() => null);
+    if (t && Array.isArray(t.todos)) {
+      lastData = { ...lastData, todos: t.todos };
+      if (activeTab === 'todo') drawTodo(lastData);
+      return;
+    }
+  }
+  const j = await fetch(`/api/dev?id=${encodeURIComponent(scopeId)}`).then(r => (r.ok ? r.json() : null)).catch(() => null);
+  const data = j || lastData;
+  if (!data) return;
+  if (j) lastData = j;
+  if (kind === 'todos' && activeTab === 'todo') drawTodo(data);
+  else if ((kind === 'tests' || kind === 'commits') && activeTab === 'tests') drawTests(data);
+}
+
+const onDevEvent = (topic, d) => {
+  if (topic === 'commits' && isPlatform) void refreshDevPartial('commits');
+  else if (topic === 'todos' && (isPlatform || !d.id || d.id === scopeId || d.id.startsWith(`${scopeId}.`))) void refreshDevPartial('todos');
+  else if (topic === 'logs' && (isPlatform || !d.id || d.id === scopeId || d.id.startsWith(`${scopeId}.`)) && activeTab === 'logs') void drawLogs();
+  else if (topic === 'tests' && (!d.id || d.id === scopeId)) void refreshDevPartial('tests');
+  else if (topic === 'procs' && activeTab === 'procs') void drawProcs();
+  else if (topic === 'schedules' && activeTab === 'todo') redrawSched?.();
+  else if ((topic === 'tools' || topic === 'skills') && activeTab === 'deps') void deps.render();
+};
+if (window.parent !== window && 'BroadcastChannel' in window) {
+  new BroadcastChannel('catbox-events').onmessage = e => {
+    const m = e.data;
+    if (m?.topic) onDevEvent(m.topic, m.data || {});
+  };
+} else if (typeof EventSource !== 'undefined') {
+  const es = new EventSource('/api/events');
+  const parse = e => { try { return JSON.parse(e.data || '{}'); } catch { return {}; } };
+  for (const topic of ['commits', 'todos', 'tests', 'procs', 'logs', 'schedules', 'tools', 'skills']) {
+    es.addEventListener(topic, e => onDevEvent(topic, parse(e)));
+  }
+}
+
+function draw(j) {
+  lastData = j;
+
+  syncTabs();
+
+  $('cards').hidden = activeTab !== 'tests';
+  if (activeTab === 'todo') { drawTodo(j); bodyTab = 'todo'; }
+  else if (activeTab === 'procs') void drawProcs();
+  else if (activeTab === 'dbs') void drawDbs();
+  else if (activeTab === 'logs') void drawLogs();
+  else if (activeTab === 'deps') { waitBody('deps'); void deps.render(); }
+  else { drawTests(j); bodyTab = 'tests'; }
+}
+
+async function load() {
+  const url = `/api/dev?id=${encodeURIComponent(scopeId)}`;
+  const j = await fetch(url).then(r => r.json()).catch(() => null);
+  // 读不到：画过的留着；还什么都没画就说没连上、能重试，不留白
+  if (!j) { if (!lastData) $('body').replaceChildren(offline(() => void load())); return; }
+  draw(j);
+}
+
+$('subtabs').addEventListener('click', e => {
+  const b = e.target.closest('button[data-tab]');
+  if (!b || b.hidden || b.dataset.tab === activeTab) return;
+  activeTab = b.dataset.tab;
+  try { localStorage.setItem(tabKey, activeTab); } catch { /* 忽略 */ }
+  if (lastData) draw(lastData);
+});
+$('refresh').onclick = () => {
+  if (activeTab === 'procs') { void drawProcs(); return; }
+  if (activeTab === 'dbs') { void drawDbs(true); return; }
+  if (activeTab === 'logs') { void drawLogs(); return; }
+  if (activeTab === 'deps') { void deps.render({ refreshTools: true }); return; }
+  if (activeTab === 'todo') redrawSched?.();
+  void load();
+};
+syncTabs();
+// 「后台」不用等开发数据（测试、提交那些），直接画
+if (activeTab === 'procs') void drawProcs(); else load();

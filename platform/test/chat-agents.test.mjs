@@ -1,0 +1,120 @@
+// 对话的 AGENTS.md 放哪（core/chat-agents.mjs）和把旧的 .catbox/context.md 挪过去（bin/chat-agents-migrate.mjs）
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { chatAgentsFile, ensureChatAgents } from '../core/chat-agents.mjs';
+
+const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const run = promisify(execFile);
+
+test('放法：对话总目录下的放根上并软链 CLAUDE.md、GEMINI.md；在外面的或自己是 Git 仓库的放 .catbox/', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'chat-agents-'));
+  try {
+    const chats = path.join(top, 'chats'), a = path.join(chats, '甲'), repo = path.join(chats, '仓库'), far = path.join(top, 'outside');
+    await mkdir(path.join(repo, '.git'), { recursive: true });
+    assert.equal(chatAgentsFile(chats, chats), path.join(chats, 'AGENTS.md'));
+    assert.equal(chatAgentsFile(a, chats), path.join(a, 'AGENTS.md'));
+    assert.equal(chatAgentsFile(repo, chats), path.join(repo, '.catbox', 'AGENTS.md'));
+    assert.equal(chatAgentsFile(far, chats), path.join(far, '.catbox', 'AGENTS.md'));
+    assert.equal(chatAgentsFile(a, ''), path.join(a, '.catbox', 'AGENTS.md'), '没有对话总目录时一律放 .catbox/');
+    await ensureChatAgents(a, chats, '甲');
+    assert.equal(await readFile(path.join(a, 'AGENTS.md'), 'utf8'), '# 甲\n');
+    for (const n of ['CLAUDE.md', 'GEMINI.md']) assert.equal(await readlink(path.join(a, n)), 'AGENTS.md');
+    await writeFile(path.join(a, 'AGENTS.md'), '# 甲\n\n## 现状\n- 写过了\n');
+    await ensureChatAgents(a, chats, '甲');
+    assert.match(await readFile(path.join(a, 'AGENTS.md'), 'utf8'), /写过了/, '已有的不覆盖');
+    await ensureChatAgents(repo, chats, '仓库');
+    assert.ok(existsSync(path.join(repo, '.catbox', 'AGENTS.md')));
+    assert.equal(existsSync(path.join(repo, 'AGENTS.md')) || existsSync(path.join(repo, 'CLAUDE.md')), false, '仓库根上不动');
+  } finally { await rm(top, { recursive: true, force: true }); }
+});
+
+test('迁移：默认空跑不动文件；--write 挪到该放的地方、改 docs/ 路径、换软链、合并已有的、备份原样', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'chat-agents-mig-'));
+  try {
+    const chats = path.join(top, 'chats'), plain = path.join(chats, '普通'), linked = path.join(chats, '软链'), merged = path.join(chats, '合并'), repo = path.join(chats, '仓库'), far = path.join(top, 'outside'), bak = path.join(top, 'bak');
+    for (const d of [chats, plain, linked, merged, repo, far]) await mkdir(path.join(d, '.catbox'), { recursive: true });
+    await mkdir(path.join(repo, '.git'));
+    await writeFile(path.join(chats, 'AGENTS.md'), '# 机制说明\n');
+    await writeFile(path.join(chats, '.catbox', 'context.md'), '# 共享\n\n## 规范\n- 一律中文\n');
+    await writeFile(path.join(chats, '.catbox', 'roots.json'), JSON.stringify([{ id: 'far', dir: far }]));
+    await writeFile(path.join(plain, '.catbox', 'context.md'), '# 普通\n\n## 资料\n- 档案 — docs/档案.md — 写稿时\n- 另一份 — `.catbox/docs/b.md`\n');
+    await writeFile(path.join(top, 'platform-guide.md'), '# 平台\n');
+    await symlink(path.join(top, 'platform-guide.md'), path.join(linked, 'AGENTS.md'));
+    await writeFile(path.join(linked, '.catbox', 'context.md'), '# 软链\n');
+    await writeFile(path.join(merged, 'AGENTS.md'), '# 合并\n\n已有的规矩\n');
+    await writeFile(path.join(merged, '.catbox', 'context.md'), '# 合并\n\n## 现状\n- 新的\n');
+    await writeFile(path.join(repo, 'AGENTS.md'), '# 代码规矩\n');
+    await writeFile(path.join(repo, '.catbox', 'context.md'), '# 仓库\n\n见 docs/a.md\n');
+    await writeFile(path.join(far, '.catbox', 'context.md'), '# 外面\n');
+    const cli = (...a) => run(process.execPath, [path.join(plat, 'bin', 'chat-agents-migrate.mjs'), '--chats', chats, '--backup', bak, ...a]);
+
+    const dry = (await cli()).stdout;
+    assert.match(dry, /空跑：要改 6 段/);
+    assert.ok(existsSync(path.join(plain, '.catbox', 'context.md')) && !existsSync(path.join(plain, 'AGENTS.md')), '空跑不动文件');
+
+    const out = (await cli('--write')).stdout;
+    assert.match(out, /改了 6 段/);
+    assert.equal(await readFile(path.join(chats, 'AGENTS.md'), 'utf8'), '# 共享\n\n## 规范\n- 一律中文\n', '对话总目录那份换掉');
+    assert.equal(await readFile(path.join(plain, 'AGENTS.md'), 'utf8'), '# 普通\n\n## 资料\n- 档案 — .catbox/docs/档案.md — 写稿时\n- 另一份 — `.catbox/docs/b.md`\n', '根上的 docs/ 改成 .catbox/docs/，已经写对的不重复');
+    for (const n of ['CLAUDE.md', 'GEMINI.md']) assert.equal(await readlink(path.join(plain, n)), 'AGENTS.md');
+    assert.equal((await lstat(path.join(linked, 'AGENTS.md'))).isSymbolicLink(), false, '软链换成真文件');
+    assert.equal(await readFile(path.join(top, 'platform-guide.md'), 'utf8'), '# 平台\n', '软链指向的那份不动');
+    assert.equal(await readFile(path.join(merged, 'AGENTS.md'), 'utf8'), '# 合并\n\n已有的规矩\n\n## 现状\n- 新的\n');
+    assert.equal(await readFile(path.join(repo, 'AGENTS.md'), 'utf8'), '# 代码规矩\n', '仓库根上的不动');
+    assert.equal(await readFile(path.join(repo, '.catbox', 'AGENTS.md'), 'utf8'), '# 仓库\n\n见 docs/a.md\n', '.catbox/ 里的 docs/ 路径照旧');
+    assert.ok(existsSync(path.join(far, '.catbox', 'AGENTS.md')), 'roots.json 里登记在外面的也挪');
+    for (const d of [chats, plain, linked, merged, repo, far]) assert.equal(existsSync(path.join(d, '.catbox', 'context.md')), false);
+    assert.equal(await readFile(path.join(bak, path.relative('/', path.join(merged, 'AGENTS.md'))), 'utf8'), '# 合并\n\n已有的规矩\n', '合并前原样备份');
+    assert.match((await cli()).stdout, /空跑：要改 0 段/, '再跑没有要改的');
+  } finally { await rm(top, { recursive: true, force: true }); }
+});
+
+test('迁移：对话总目录可由 CATBOX_CHATS 环境变量给，不传 --chats 也扫对目录', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'chat-agents-env-'));
+  try {
+    const chats = path.join(top, 'chats'), one = path.join(chats, '甲'), bak = path.join(top, 'bak');
+    await mkdir(path.join(one, '.catbox'), { recursive: true });
+    await mkdir(path.join(chats, '.catbox'), { recursive: true });
+    await writeFile(path.join(chats, '.catbox', 'roots.json'), '[]');
+    await writeFile(path.join(one, '.catbox', 'context.md'), '# 甲\n');
+    const cli = (...a) => run(process.execPath, [path.join(plat, 'bin', 'chat-agents-migrate.mjs'), '--backup', bak, ...a], { env: { ...process.env, CATBOX_CHATS: chats } });
+    assert.match((await cli()).stdout, /空跑：要改 1 段/, '认 CATBOX_CHATS 指向的目录');
+    assert.match((await cli('--write')).stdout, /改了 1 段/);
+    assert.equal(await readFile(path.join(one, 'AGENTS.md'), 'utf8'), '# 甲\n');
+  } finally { await rm(top, { recursive: true, force: true }); }
+});
+
+test('同一段对话经软链写成两种路径（roots.json 里登记的是软链那条）：放哪认成一样；迁移只迁一次、不崩', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-agents-link-'));
+  try {
+    const realTop = path.join(top, 'real'), link = path.join(top, 'link');
+    const chats = path.join(realTop, 'chats'), bak = path.join(top, 'bak');
+    await mkdir(path.join(chats, 'media', '.catbox'), { recursive: true });
+    await symlink(realTop, link);
+    await writeFile(path.join(chats, 'media', '.catbox', 'context.md'), '# 自媒体\n\n- 一条规矩\n');
+    await mkdir(path.join(chats, '.catbox'), { recursive: true });
+    await writeFile(path.join(chats, '.catbox', 'roots.json'), JSON.stringify([{ id: 'media', dir: path.join(link, 'chats', 'media') }]));
+    // 平台拿软链那条路径问放哪：跟真实路径一样放根上
+    assert.equal(chatAgentsFile(path.join(link, 'chats', 'media'), chats), path.join(link, 'chats', 'media', 'AGENTS.md'));
+    const r = await run(process.execPath, [path.join(plat, 'bin', 'chat-agents-migrate.mjs'), '--chats', chats, '--backup', bak, '--write']);
+    assert.equal((r.stdout.match(/context\.md/g) || []).length >= 1, true, r.stdout);
+    assert.match(await readFile(path.join(chats, 'media', 'AGENTS.md'), 'utf8'), /一条规矩/);
+    assert.equal(existsSync(path.join(chats, 'media', '.catbox', 'context.md')), false);
+  } finally { await rm(top, { recursive: true, force: true }); }
+});
+
+test('给人看的路径：只把开头的家目录换成 ~，中间碰巧含着家目录的（/private/tmp/…）不换', async () => {
+  const { tildify } = await import('../lib/home.mjs');
+  assert.equal(tildify('/tmp/u/CatBox', '/tmp/u'), '~/CatBox');
+  assert.equal(tildify('/tmp/u', '/tmp/u'), '~');
+  assert.equal(tildify('/private/tmp/u/CatBox', '/tmp/u'), '/private/tmp/u/CatBox');
+  assert.equal(tildify('/tmp/u2/x', '/tmp/u'), '/tmp/u2/x', '名字前缀一样的别的目录不换');
+  assert.equal(tildify('C:\\Users\\a\\CatBox', 'C:\\Users\\a'), '~\\CatBox');
+});

@@ -1,0 +1,272 @@
+// 临时进程：对话为了干活在后台起的东西（开发服务、试用版和它的外壳、模拟器、验收用的整套）。
+// 一律经这里起（POST /api/runs，命令行 bin/catbox-run.mjs）或认领已经起好的（/api/runs/adopt），记着是哪段对话起的；不许 nohup / & 甩到后台。
+// 什么时候收：起它的对话闲了 idle 分钟（默认 15，0 = 不按闲收）、那段对话或项目没了、工作目录没了；进程自己退了就划掉。
+// 兜底清扫（主服务每分钟一次）：没登记、父进程已是 1（被甩到后台的）、工作目录或脚本落在 CatBox 根目录或临时目录下的，算「没人认领」：
+//   脚本已经不在了、或工作目录在工作树 / 临时目录下且已经不在了 → 直接收；无头模拟器（-no-window，不管父进程）没人认领、又没有对话在忙满 3 分钟 → 收；
+//   其余列在猫窝「开发 › 后台」，用户点了才停。平台自己管的服务（procs.json 里的、项目声明的端口上在听的）、主服务、对话服务，
+//   以及大家共用的常驻工具（adb 服务、ollama）不算。
+import { closeSync, existsSync } from 'node:fs';
+import { mkdir, open, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { readJson, writeJson } from '../lib/agent/jsonfile.mjs';
+import { alive as aliveDefault, cwdMap, etimeMs as etimeOs, listeners as listenersDefault, processRows, shellArgv, spawnCommand, startedAt, systemProgram, withPath, openLog } from '../lib/os.mjs';
+import { sameProc } from './proc-id.mjs';
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+export const EMULATOR = /(?:^|\/)(?:qemu-system-\S+|emulator)\s.*-no-window\b/;
+const SCRIPT = /\.(?:mjs|cjs|js|ts|py|sh)$/;
+// 共用的常驻工具：谁起的都不算没人认领（收了会断掉手机连接、本地模型）
+const SHARED = /(?:^|\/)adb\b.*\bfork-server\b|(?:^|\/)ollama\s+serve\b/;
+const IDLE_MIN = 15, EMU_GRACE_MS = 3 * 60e3;
+
+// 已跑时长（ps 的 [[dd-]hh:]mm:ss）→ 毫秒
+export const etimeMs = s => Math.max(0, etimeOs(s));
+
+// 没人认领的：rows 是全部进程，claimed 是登记过的或平台自己的进程号，cwd 是 Map<进程号, 工作目录>；roots 是算「我们的」的目录
+// 给 [{ pid, cmd, cwd, mb, since, kind: 'gone' | 'emulator' | 'stray', family: [进程号…] }]
+// soft 是「目录没了就能直接收」的那几处（工作树、临时目录），默认就是 roots
+// servers：别的 CatBox（正式版、试用版、测试另起的一套）的主服务和对话服务算不算。退出收工（bin/down.mjs）要全收，算；
+// 「后台」页和每分钟的清扫不算：列出来一点就把那一套停了
+export function findOrphans({ rows, claimed, cwd, roots, soft = roots, exists = existsSync, uid = process.getuid?.() ?? -1, servers = true }) {
+  const byPid = new Map(rows.map(r => [r.pid, r])), kids = new Map();
+  for (const r of rows) { if (!kids.has(r.ppid)) kids.set(r.ppid, []); kids.get(r.ppid).push(r); }
+  const family = pid => { const out = [], walk = p => { for (const k of kids.get(p) || []) { out.push(k.pid); walk(k.pid); } }; walk(pid); return out; };
+  // 认领过的：它自己、它的上级链、它下面的，以及和它同一进程组的都算认领
+  const owned = new Set(), groups = new Set();
+  for (const pid of claimed) {
+    const r = byPid.get(pid);
+    if (!r) { groups.add(pid); continue; }
+    groups.add(r.pgid); groups.add(pid);
+    owned.add(pid); for (const k of family(pid)) owned.add(k);
+    for (let p = byPid.get(r.ppid); p && p.pid > 1; p = byPid.get(p.ppid)) owned.add(p.pid);
+  }
+  const isOwned = r => owned.has(r.pid) || groups.has(r.pgid);
+  // 路径两种斜杠都认（Windows 是 C:\…），比较前统一成 /，Windows 上不分大小写
+  const norm = p => { const v = String(p || '').replace(/\\/g, '/'); return /^[A-Za-z]:\//.test(v) ? v.toLowerCase() : v; };
+  const inside = (p, list) => { const v = norm(p); return !!v && list.map(norm).some(root => v === root || v.startsWith(root.endsWith('/') ? root : `${root}/`)); };
+  const under = p => inside(p, roots);
+  const absolute = t => /^(?:\/|[A-Za-z]:[\\/])/.test(t);
+  // 跑的是哪个脚本：前三段里先找脚本文件（node 本身常是绝对路径，不能当成脚本），没有再看第一段是不是绝对路径的程序
+  const script = r => { const t = r.cmd.split(/\s+/).slice(0, 3).map(x => x.replace(/^"|"$/g, '')).filter(absolute); return t.find(x => SCRIPT.test(x)) || (t[0] === r.cmd.split(/\s+/)[0].replace(/^"|"$/g, '') ? t[0] : '') || ''; };
+  const out = [], inFamily = new Set();
+  for (const r of rows) {
+    if (r.pid <= 1 || (uid >= 0 && r.uid !== undefined && r.uid !== uid) || isOwned(r) || inFamily.has(r.pid) || SHARED.test(r.cmd) || systemProgram(r.cmd.split(/\s+/)[0])) continue;
+    const emu = EMULATOR.test(r.cmd);
+    // 孤儿：Mac / Linux 上父进程号变成 1；Windows 不改父进程号，看父进程还在不在
+    if (!emu && r.ppid !== 1 && byPid.has(r.ppid)) continue;
+    const dir = cwd.get(r.pid) || '', bin = script(r);
+    const ours = emu || under(dir) || under(bin);
+    if (!ours) continue;
+    if (!servers && /[\\/](server|chat-server)\.mjs$/.test(bin) && exists(bin.replace(/[^\\/]+$/, `core${bin.includes('\\') ? '\\' : '/'}runs.mjs`))) continue;
+    const gone = (under(bin) && !exists(bin)) || (inside(dir, soft) && !exists(dir));
+    const fam = family(r.pid);
+    for (const k of fam) inFamily.add(k);
+    const mb = [r.pid, ...fam].reduce((s, p) => s + (byPid.get(p)?.mb || 0), 0);
+    out.push({ pid: r.pid, cmd: r.cmd, cwd: dir, mb, since: r.etime, kind: gone ? 'gone' : emu ? 'emulator' : 'stray', family: fam });
+  }
+  return out;
+}
+
+async function killDefault(pids, alive) {
+  for (const p of pids) { try { process.kill(p, 'SIGTERM'); } catch { /* 已经没了 */ } }
+  for (let i = 0; i < 30 && pids.some(alive); i++) await sleep(150);
+  for (const p of pids.filter(alive)) { try { process.kill(p, 'SIGKILL'); } catch { /* 已经没了 */ } }
+}
+
+export function createRuns({
+  home, tree, rootDir, busy = async () => new Set(), ownPorts = [], shell = shellArgv(), now = Date.now, onChange = null,
+  rows = processRows, cwds = cwdMap, listeners = listenersDefault, alive = aliveDefault, kill = pids => killDefault(pids, alive), exists = existsSync, born = startedAt,
+  alerts = null,
+}) {
+  const book = path.join(home, 'runs.json'), logs = path.join(home, 'logs');
+  const temps = [tmpdir(), '/tmp', '/private/tmp', '/private/var/folders'].map(p => path.resolve(p));
+  const roots = [...new Set([rootDir, ...temps].filter(Boolean).map(p => path.resolve(p)))];
+  const soft = [...new Set([rootDir && path.join(path.resolve(rootDir), '.worktrees'), ...temps].filter(Boolean))];
+  const idleSince = new Map(), emuSeen = new Map(), stopping = new Set();
+  const changed = () => onChange?.();
+  const logOf = id => path.join(logs, `run-${id}.log`);
+  // 登记的进程号还是不是当初那个（进程号会被系统复用）：不是的不收、只划掉；登记时间用真钟（reg），以前的登记看 at
+  const same = r => sameProc({ pid: r.pid, at: r.reg || r.at }, { alive, startedAt: born });
+  // 读改写 runs.json 排队：起、认领、停、清扫一次只走一个，免得互相覆盖
+  let lock = Promise.resolve();
+  const serial = fn => (...a) => { const next = lock.then(() => fn(...a)); lock = next.catch(() => {}); return next; };
+
+  async function owners() { const all = await tree.nodes(); return new Map(all.map(n => [n.id, n])); }
+  async function list(scope = '') {
+    const runs = Object.values(await readJson(book, {})), nodes = await owners();
+    const inScope = r => !scope || scope === 'catbox' || r.from === scope || r.from.startsWith(`${scope}.`);
+    return runs.filter(inScope).map(r => ({ ...r, fromName: nodes.get(r.from)?.name || r.from || '', up: same(r), logFile: logOf(r.id) }));
+  }
+
+  async function start({ from = '', name = '', command, cwd = '', port = 0, idle = IDLE_MIN, env = {} }) {
+    command = String(command || '').trim();
+    if (!command) throw new Error('缺命令');
+    if (from && tree?.find && !(await tree.find(String(from)))) throw new Error(`没有这段对话：${from}`);
+    cwd = cwd ? path.resolve(String(cwd)) : '';
+    if (cwd && !exists(cwd)) throw new Error(`目录不存在：${cwd}`);
+    port = Number(port) || 0;
+    if (port && (await listeners()).has(port)) throw new Error(`端口 ${port} 已经有进程在听`);
+    const id = `r${now().toString(36)}${randomBytes(2).toString('hex')}`;
+    await mkdir(logs, { recursive: true });
+    const fd = openLog(logOf(id));
+    let child;
+    try {
+      child = spawnCommand(shell[0], [...shell.slice(1), command], { cwd: cwd || undefined, detached: true, stdio: ['ignore', fd, fd], env: { ...withPath(process.env), ...(port ? { PORT: String(port) } : {}), ...env } });
+    } finally {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+    child.on('error', () => changed());
+    child.unref();
+    // 自己出错退出的（不是我们收的、不是被信号杀的）：报给起它的对话；一秒内就退的 catbox-run 当场已经说了，不再报
+    const bornAt = Date.now();
+    child.once('exit', code => {
+      changed();
+      if (stopping.delete(child.pid) || !(code > 0) || !alerts || Date.now() - bornAt < 1000) return;
+      const r = { name: String(name || command.slice(0, 40)), from: String(from) };
+      alerts.report({ to: r.from || 'catbox', title: `后台进程「${r.name}」出错退出`, text: [
+        `⚠️【后台进程「${r.name}」自己出错退出了（退出码 ${code}）】`, `日志：${logOf(id)}`, `命令（在 ${cwd || process.cwd()} 里跑）：${command}`, '',
+        '平台发来的：这是这段对话用 catbox-run 起的后台进程。看日志查清为什么退出；还需要它就修好再起，不需要了就回一句说明，第一行以 ⚠️ 开头。'].join('\n') }).catch(() => {});
+    });
+    const runs = await readJson(book, {});
+    runs[id] = { id, from: String(from), name: String(name || command.slice(0, 40)), command, cwd: cwd || process.cwd(), port, pid: child.pid, idle: Math.max(0, Number(idle ?? IDLE_MIN)), at: now(), reg: Date.now() };
+    await writeJson(book, runs);
+    changed();
+    return { ...runs[id], log: logOf(id) };
+  }
+
+  // 认领已经在跑的（比如试用版脚本自己起的）：以后跟起它的对话一起收
+  async function adopt({ from = '', name = '', pid, idle = IDLE_MIN }) {
+    pid = Number(pid);
+    if (!(pid > 1) || !alive(pid)) throw new Error(`进程 ${pid} 不在`);
+    if (from && tree?.find && !(await tree.find(String(from)))) throw new Error(`没有这段对话：${from}`);
+    const runs = await readJson(book, {});
+    const had = Object.values(runs).find(r => r.pid === pid);
+    if (had) return had;
+    const row = (await rows()).find(r => r.pid === pid);
+    const id = `r${now().toString(36)}${randomBytes(2).toString('hex')}`;
+    runs[id] = { id, from: String(from), name: String(name || row?.cmd.slice(0, 40) || pid), command: row?.cmd || '', cwd: (await cwds([pid])).get(pid) || '', port: 0, pid, idle: Math.max(0, Number(idle ?? IDLE_MIN)), at: now(), reg: Date.now(), adopted: true };
+    await writeJson(book, runs);
+    changed();
+    return runs[id];
+  }
+
+  // 收：连同它下面的子进程；按编号，或按「哪段对话 + 名字」
+  async function stopNow({ id = '', from = '', name = '' }, why = '') {
+    const runs = await readJson(book, {});
+    const hit = Object.values(runs).filter(r => (id && r.id === id) || (!id && name && r.name === name && (!from || r.from === from)));
+    if (!hit.length) return [];
+    const all = await rows();
+    for (const r of hit) {
+      // 进程号已经给了别的程序：只按端口收，不碰那个号
+      const fam = same(r) ? [r.pid] : [], walk = p => { for (const k of all.filter(x => x.ppid === p)) { fam.push(k.pid); walk(k.pid); } };
+      if (fam.length) {
+        walk(r.pid);
+        // 自己是进程组头的，同组的也一起收（命令经 shell 起，底下的可能已经挂到别处）
+        for (const x of all) if (x.pgid === r.pid && !fam.includes(x.pid)) fam.push(x.pid);
+      }
+      if (r.port) for (const p of (await listeners()).get(r.port) || []) if (!fam.includes(p)) fam.push(p);
+      if (same(r) && !r.adopted) stopping.add(r.pid);
+      await kill(fam.filter(p => p > 1 && p !== process.pid));
+      delete runs[r.id];
+      idleSince.delete(r.id);
+      if (why) console.log(`收了临时进程「${r.name}」（${r.from || '没有对话'}）：${why}`);
+    }
+    await writeJson(book, runs);
+    changed();
+    return hit.map(r => r.id);
+  }
+
+  // 平台自己的进程号：procs.json 里登记的、项目声明的端口和主服务/对话服务端口上在听的
+  async function platformPids() {
+    const pids = new Set([process.pid]);
+    for (const v of Object.values(await readJson(path.join(home, 'procs.json'), {}))) if (v?.pid) pids.add(Number(v.pid));
+    const ports = new Set((typeof ownPorts === 'function' ? await ownPorts() : ownPorts).map(Number).filter(Boolean));
+    for (const n of await tree.nodes()) for (const s of n.services || []) if (s.port) ports.add(Number(s.port));
+    const listen = await listeners();
+    for (const p of ports) for (const pid of listen.get(p) || []) pids.add(pid);
+    return pids;
+  }
+
+  async function orphans() {
+    const all = await rows(), runs = await readJson(book, {});
+    const claimed = new Set([...await platformPids(), ...Object.values(runs).map(r => r.pid)]);
+    const cand = all.filter(r => r.ppid === 1 || EMULATOR.test(r.cmd)).map(r => r.pid);
+    const cwd = await cwds(cand);
+    return findOrphans({ rows: all, claimed, cwd, roots, soft, exists, servers: false });
+  }
+
+  // 收一个没人认领的（只认上一轮扫出来、现在还对得上的，免得进程号被别人复用）
+  async function killOrphan(pid) {
+    pid = Number(pid);
+    const o = (await orphans()).find(x => x.pid === pid);
+    if (!o) throw new Error('这个进程已经不在没人认领的列表里了');
+    await kill([o.pid, ...o.family]);
+    changed();
+  }
+
+  async function sweep() {
+    const runs = await readJson(book, {}), nodes = await owners(), busyNow = await busy();
+    let dirty = false;
+    for (const r of Object.values(runs)) {
+      if (!same(r) && !(r.port && (await listeners()).has(r.port))) { delete runs[r.id]; idleSince.delete(r.id); dirty = true; continue; }
+      let why = '';
+      if (r.from && !nodes.has(r.from)) why = '起它的对话没了';
+      else if (r.cwd && !exists(r.cwd)) why = '工作目录没了';
+      else if (r.idle > 0) {
+        if (r.from && busyNow.has(r.from)) idleSince.delete(r.id);
+        else {
+          if (!idleSince.has(r.id)) idleSince.set(r.id, now());
+          if (now() - idleSince.get(r.id) >= r.idle * 60e3) why = r.from ? `对话闲了 ${r.idle} 分钟` : `没有对话认领，过了 ${r.idle} 分钟`;
+        }
+      }
+      if (why) { await writeJson(book, runs); await stopNow({ id: r.id }, why); delete runs[r.id]; }
+    }
+    if (dirty) { await writeJson(book, runs); changed(); }
+    const found = await orphans(), seenNow = new Set();
+    for (const o of found) {
+      if (o.kind === 'gone') { console.log(`收了没人认领的进程 ${o.pid}（目录或脚本已经没了）：${o.cmd.slice(0, 120)}`); await kill([o.pid, ...o.family]); dirty = true; continue; }
+      if (o.kind !== 'emulator') continue;
+      seenNow.add(o.pid);
+      if (busyNow.size) { emuSeen.set(o.pid, now()); continue; }
+      if (!emuSeen.has(o.pid)) emuSeen.set(o.pid, now());
+      if (now() - emuSeen.get(o.pid) >= EMU_GRACE_MS) { console.log(`收了没人认领的模拟器 ${o.pid}：${o.cmd.slice(0, 120)}`); await kill([o.pid, ...o.family]); emuSeen.delete(o.pid); dirty = true; }
+    }
+    for (const p of emuSeen.keys()) if (!seenNow.has(p)) emuSeen.delete(p);
+    if (dirty) changed();
+  }
+
+  // 日志最后一段
+  async function tail(id, max = 20000) {
+    if (!/^r[0-9a-z]+$/.test(id)) return '';
+    const file = logOf(id), info = await stat(file).catch(() => null);
+    if (!info) return '';
+    const fh = await open(file, 'r');
+    try { const size = Math.min(max, info.size), buf = Buffer.alloc(size); await fh.read(buf, 0, size, info.size - size); return buf.toString('utf8'); } finally { await fh.close(); }
+  }
+
+  async function handle({ req, url, send, body, remote }) {
+    const p = url.pathname;
+    if (!p.startsWith('/api/runs')) return false;
+    const answer = async job => { try { send(200, (await job()) || {}); } catch (e) { send(400, { error: String(e.message || e).slice(0, 300) }); } return true; };
+    if (req.method === 'GET' && p === '/api/runs') {
+      const scope = url.searchParams.get('id') || '';
+      return answer(async () => ({ runs: await list(scope), orphans: !scope || scope === 'catbox' ? (await orphans()).map(({ family: _f, ...o }) => o) : [] }));
+    }
+    if (req.method === 'GET' && p === '/api/runs/log') return answer(async () => ({ text: await tail(url.searchParams.get('id') || '') }));
+    if (req.method !== 'POST') return false;
+    // 起命令、认领、杀本机残留进程只给本机（配对的手机能停登记的临时进程，不能起或杀宿主残留）
+    if (remote && (p === '/api/runs' || p === '/api/runs/adopt' || p === '/api/runs/kill')) { send(403, { error: '只能在本机操作' }); return true; }
+    if (p === '/api/runs/kill' && process.env.CATBOX_STAGING) { send(403, { error: '试用版不停本机残留进程' }); return true; }
+    const j = await body();
+    if (p === '/api/runs') return answer(() => startQ(j));
+    if (p === '/api/runs/adopt') return answer(() => adoptQ(j));
+    if (p === '/api/runs/stop') return answer(async () => ({ stopped: await stop(j, '手动停') }));
+    if (p === '/api/runs/kill') return answer(() => killOrphan(j.pid));
+    return false;
+  }
+
+  const startQ = serial(start), adoptQ = serial(adopt), stop = serial(stopNow), sweepQ = serial(sweep);
+  return { list, start: startQ, adopt: adoptQ, stop, orphans, killOrphan, sweep: sweepQ, tail, handle };
+}

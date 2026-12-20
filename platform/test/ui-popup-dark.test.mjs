@@ -1,0 +1,71 @@
+// 深色下打开弹窗（提交详情这类）不先闪一下白：弹窗里的页面还没载完时，框里显示的是弹窗自己的深色底和加载转圈，不是 about:blank 的白底。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createCatbox } from '../server.mjs';
+import { openBrowser } from './_browser.mjs';
+
+const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const browser = await openBrowser();
+test.after(() => browser?.close());
+
+// 截图里某一点有多亮（0 黑 ~ 255 白）：把截图画进画布读像素
+async function brightness(page, png, x, y) {
+  const p = await browser.newPage();
+  try {
+    return await p.evaluate(async ([b64, x, y]) => {
+      const img = new Image(); img.src = `data:image/png;base64,${b64}`; await img.decode();
+      const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
+      const g = c.getContext('2d'); g.drawImage(img, 0, 0);
+      const [r, gg, b] = g.getImageData(x, y, 1, 1).data; return (r + gg + b) / 3;
+    }, [png.toString('base64'), x, y]);
+  } finally { await p.close(); }
+}
+
+test('深色：弹窗页面还没载完时不露白底', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-popdark-'));
+  const home = path.join(top, 'home');
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(home, 'roots.json'), '[]');
+  await writeFile(path.join(home, 'theme.json'), JSON.stringify({ mode: 'dark', lang: 'zh' }));
+  const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), agentOptions: { models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${box.server.address().port}`;
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, colorScheme: 'light' });
+  let release;
+  const gate = new Promise(r => { release = r; });
+  await page.route('**/slow-page.html*', async r => { await gate; await r.fulfill({ contentType: 'text/html', body: '<!doctype html><link rel="stylesheet" href="/theme.css"><body style="background:var(--paper)">ok' }); });
+  try {
+    const css = await fetch(`${base}/loading.css`);
+    assert.equal(css.status, 200, '共用的加载动画样式各页都取得到');
+    assert.match(css.headers.get('content-type'), /text\/css/);
+    await page.goto(base);
+    await page.waitForSelector('#home');
+    await page.evaluate(() => window.postMessage({ catbox: 'popup', title: '提交详情', url: '/slow-page.html' }, '*'));
+    await page.waitForSelector('#popup[open]');
+    await page.waitForTimeout(300);
+    const box1 = await page.$eval('#popup-frame', f => { const r = f.getBoundingClientRect(); return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)]; });
+    const shot = await page.screenshot();
+    const lum = await brightness(page, shot, ...box1);
+    assert.ok(lum < 80, `页面没载完时框里该是深色底，现在亮度 ${lum}`);
+    assert.equal(await page.getAttribute('#popup', 'data-loading'), '1', '页面没载完：弹窗垫着加载转圈');
+    assert.match(await page.$eval('#popup-frame', f => getComputedStyle(f).backgroundImage), /loading\.svg/);
+    release();
+    await page.waitForFunction(() => document.querySelector('#popup-frame').contentDocument?.body?.textContent === 'ok');
+    await page.waitForFunction(() => !document.querySelector('#popup').hasAttribute('data-loading'));
+    // 关了再开（第二次开时框里先是上次关时留下的 about:blank）
+    await page.evaluate(() => document.querySelector('#popup-x').click());
+    let release2; const gate2 = new Promise(r => { release2 = r; });
+    await page.unroute('**/slow-page.html*');
+    await page.route('**/slow-page.html*', async r => { await gate2; await r.fulfill({ contentType: 'text/html', body: 'ok' }); });
+    await page.evaluate(() => window.postMessage({ catbox: 'popup', title: '提交详情', url: '/slow-page.html?2' }, '*'));
+    await page.waitForSelector('#popup[open]');
+    await page.waitForTimeout(300);
+    const lum2 = await brightness(page, await page.screenshot(), ...box1);
+    release2();
+    assert.ok(lum2 < 80, `第二次开、页面没载完时也该是深色底，现在亮度 ${lum2}`);
+  } finally { release?.(); await page.close(); box.server.close(); await rm(top, { recursive: true, force: true }); }
+});

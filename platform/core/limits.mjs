@@ -1,0 +1,164 @@
+// 额度用完时怎么办（设置 › Agent「额度用完时」，存在 agents.json 的 onLimit）：
+//   stop   停下不动，等你自己来
+//   wait   停下，等额度恢复了自动说一句「接着做」（默认；恢复时间过了一分钟后就做；不知道几点恢复的先等半小时试一次，
+//          试了还是没额度就把间隔翻倍（一小时、两小时……最长 8 小时），同一段对话前面报过的恢复时间还没到就照它等）
+//   switch 按你勾的顺序找下一个还有额度的备用模型，交给它接着做；都没额度就退回 wait。没勾的模型绝不自动用
+// 对话服务在一段对话因为额度用完停下时记下 limit（/sessions 里带 { at, resetAt }，落盘在它的 runtime/limits.json），并马上 POST /api/limits/hit 告诉这里；
+// 这里每次停下只处理一回，处理过哪次、几点接着做落盘在数据目录 limit-waits.json：主服务或对话服务重启了，到点照样接着做。
+// 万一通知丢了，每 10 分钟再对一遍。
+import { readFile } from 'node:fs/promises';
+import { writeText } from '../lib/agent/jsonfile.mjs';
+const RETRY_MS = 30 * 60e3;   // 不知道几点恢复：先等半小时试一次
+const RETRY_MAX = 8 * 3600e3; // 一直没恢复：间隔翻倍，最长这么久
+const TRIED_MS = 10 * 60e3;   // 试了以后这么久之内又撞上额度，算「试了还没恢复」
+const AFTER_MS = 60e3;        // 恢复时间过后再等一分钟，免得卡点
+// 备用模型写成 'Agent:模型|强度'（没强度不带 |）
+const split = k => { const i = k.lastIndexOf('|'); return i > 0 ? [k.slice(0, i), k.slice(i + 1)] : [k, '']; };
+const sleep = ms => new Promise(r => setTimeout(r, ms).unref?.());
+const KEEP_MS = 7 * 86400e3;  // 处理过的记号留一周，免得重启后同一次停下又处理一回
+
+export function createLimits({ chat, agents, switcher, store, file = '', every = 10 * 60e3, after = AFTER_MS, now = Date.now, log = line => console.error(line) }) {
+  // id → { at: 处理过的那次 limit.at, due: 几点接着做（0 = 不用等）, resetAt: 已知的恢复时间, tries: 不知道几点恢复时连着试了几回, poked: 上回去试的时间 }
+  const handled = new Map();
+  const timers = new Map();    // id → 等恢复的定时器
+  let loop = null, loaded = null, saving = Promise.resolve();
+
+  const load = () => (loaded ||= (async () => {
+    if (!file) return;
+    let j = {};
+    try { j = JSON.parse(await readFile(file, 'utf8').catch(() => '{}') || '{}'); } catch { j = {}; }
+    for (const [id, v] of Object.entries(j && typeof j === 'object' ? j : {})) if (v && Number(v.at) && now() - v.at < KEEP_MS) handled.set(id, { at: Number(v.at), due: Number(v.due) || 0, resetAt: Number(v.resetAt) || 0, tries: Number(v.tries) || 0, poked: Number(v.poked) || 0 });
+  })().catch(() => { loaded = null; }));
+  const save = () => {
+    if (!file) return saving;
+    saving = saving.then(() => writeText(file, JSON.stringify(Object.fromEntries(handled)), { mode: 0o644 })).catch(e => log(`额度：记号写不进去：${e.message || e}`));
+    return saving;
+  };
+  const mark = (id, at, due = 0, more = {}) => { const prev = handled.get(id); handled.set(id, { resetAt: 0, tries: 0, poked: 0, ...(prev?.at === at ? prev : {}), ...more, at, due }); return save(); };
+
+  async function sessions() {
+    const r = await chat.term('sessions').catch(() => null);
+    const j = r?.ok ? await r.json().catch(() => null) : null;
+    return j?.sessions || [];
+  }
+  // 对话开着就直接说；没开着先开起来；换 Agent 刚重开的，起好之前会被拒，多试几次
+  async function say(id, text) {
+    for (let i = 0; i < 10; i++) {
+      await chat.ensure(id).catch(() => null);
+      const r = await chat.term('agent/send', { method: 'POST', id, body: { text } }).catch(() => null);
+      if (r?.ok) return true;
+      await sleep(3000);
+    }
+    log(`额度：${id} 发不出去`);
+    return false;
+  }
+  // 这个模型还有没有额度：查得到的看各窗口剩多少，查不到的（别家、本地）当有
+  async function hasQuota(agent, model) {
+    try {
+      const ws = await Promise.race([switcher.usage.forModel(agent, model), sleep(20e3).then(() => [])]);
+      return !ws.some(w => Number(w.left) <= 0);
+    } catch { return true; }
+  }
+  // 到点 due 接着做；重启后照落盘的 due 重新定上（已经过了的马上做）
+  function arm(id, at, due) {
+    clearTimeout(timers.get(id));
+    const t = setTimeout(async () => {
+      timers.delete(id);
+      // 对话服务重启过、这一条还没开：先开起来，它会带回落盘的额度记号
+      await chat.ensure(id).catch(() => null);
+      const s = (await sessions()).find(x => x.id === id);
+      const known = (handled.get(id)?.resetAt || 0) > 0;
+      await mark(id, at, 0, { poked: now() });
+      // 期间你自己说过话、或者已经接着在干：不用再催
+      if (s && (!s.limit || s.limit.at !== at || s.phase === 'run')) return;
+      log(`额度：${id} 到点了，接着做`);
+      // 不知道几点恢复的只是去试一下，不说「恢复了」
+      await say(id, known ? '额度应该恢复了，接着刚才没做完的事继续做。' : '试一下额度恢复了没有：恢复了就接着刚才没做完的事继续做。');
+    }, Math.max(0, due - now()));
+    t.unref?.();
+    timers.set(id, t);
+  }
+  // prev：这段对话上一次停下的记号（处理新的一次之前取）
+  async function waitFor(id, at, resetAt, prev = null) {
+    // 这次没说几点恢复，但前面报过、还没到：照前面的等
+    if (!resetAt && prev?.resetAt > now()) resetAt = prev.resetAt;
+    // 不知道几点恢复：上回去试了、没多久又撞上，间隔翻倍
+    const tries = !resetAt && prev?.poked && at - prev.poked < TRIED_MS ? (prev.tries || 0) + 1 : 0;
+    const due = now() + (resetAt ? Math.max(0, resetAt - now()) + after : Math.min(RETRY_MS * 2 ** tries, RETRY_MAX));
+    await mark(id, at, due, { resetAt, tries, poked: 0 });
+    arm(id, at, due);
+  }
+  async function handOff(id, at, resetAt, fallbacks, prev = null) {
+    const cur = await switcher.current(id).catch(() => null);
+    const list = await switcher.catalog({ includeHidden: true }).catch(() => []);
+    const curKey = cur ? `${cur.agent}:${cur.model}` : '';
+    for (const raw of fallbacks) {
+      const [key, want] = split(raw);
+      if (key === curKey) continue;
+      const entry = list.find(m => `${m.agent}:${m.model}` === key);
+      if (!entry || !(await hasQuota(entry.agent, entry.model))) continue;
+      const from = list.find(m => `${m.agent}:${m.model}` === curKey);
+      const label = `${entry.group} ${entry.name}`;
+      log(`额度：${id} 换给 ${key}`);
+      try {
+        const effort = entry.efforts?.includes(want) ? want : '';
+        await store.setTune(id, entry.agent, { model: entry.model, effort });
+        if (cur?.agent === entry.agent) {
+          const r = await chat.term('agent/retune', { method: 'POST', id, body: { model: entry.model, effort, label } }).catch(() => null);
+          if (!r?.ok) await switcher.retune(id, { model: entry.model, effort });
+        } else await switcher.move(id, entry.agent);
+      } catch (e) { log(`额度：${id} 换 ${key} 没换成：${e.message || e}`); continue; }
+      await say(id, `${from ? `${from.group} ${from.name}` : '刚才的模型'}额度用完了，换成 ${label} 接着做刚才没做完的事。`);
+      return;
+    }
+    log(`额度：${id} 备用模型都没额度，等恢复`);
+    await waitFor(id, at, resetAt, prev);
+  }
+  async function check() {
+    await load();
+    const list = await sessions();
+    const { mode, fallbacks } = await agents.onLimit();
+    for (const s of list) {
+      if (!s.limit || handled.get(s.id)?.at === s.limit.at || s.phase === 'run') continue;
+      const prev = handled.get(s.id) || null;
+      await mark(s.id, s.limit.at, 0);
+      if (mode === 'stop') continue;
+      if (mode === 'switch' && fallbacks.length) await handOff(s.id, s.limit.at, s.limit.resetAt || 0, fallbacks, prev);
+      else await waitFor(s.id, s.limit.at, s.limit.resetAt || 0, prev);
+    }
+  }
+  const run = () => check().catch(e => log(`额度：${e.message || e}`));
+  // 起来时：落盘里还没到点的接着定上，再对一遍
+  async function resume() {
+    await load();
+    const cut = now() - KEEP_MS;
+    for (const [id, v] of handled) if (v.at < cut) handled.delete(id); else if (v.due && !timers.has(id)) arm(id, v.at, v.due);
+    await run();
+  }
+  // POST /api/limits/hit（对话服务在一段对话因为额度用完停下时发）：马上处理
+  async function handle({ req, url, send }) {
+    if (url.pathname !== '/api/limits/hit' || req.method !== 'POST') return false;
+    // 对话服务先回了这里，sessions 里也要能看到这次停下，稍等一下再对
+    setTimeout(() => void run(), 500).unref?.();
+    send(200, { ok: true });
+    return true;
+  }
+  async function isLimited(id) {
+    await load();
+    if (handled.get(id)?.due) return true;
+    const s = (await sessions()).find(x => x.id === id);
+    return !!(s?.limit && s.phase !== 'run');
+  }
+  async function clear(id) {
+    await load();
+    clearTimeout(timers.get(id));
+    timers.delete(id);
+    const prev = handled.get(id);
+    if (prev?.due) { handled.set(id, { ...prev, due: 0 }); await save(); }
+  }
+  return {
+    check, handle, resume, isLimited, clear,
+    start() { if (!loop) { void resume(); loop = setInterval(() => void run(), every); loop.unref?.(); } },
+    stop() { clearInterval(loop); loop = null; for (const t of timers.values()) clearTimeout(t); timers.clear(); },
+  };
+}

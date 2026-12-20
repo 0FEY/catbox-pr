@@ -1,0 +1,31 @@
+// 模板自带的英文：template.json / catbox.json 的 en 收成「中文 → 英文」，跟着 /i18n.js 下发，模板名、页面名和说明跟着界面语言换。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { templateWords } from '../core/theme.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+
+test('模板英文：收 name、description、各页面的 name 和 description', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'tplwords-'));
+  try {
+    await mkdir(path.join(root, 'templates', 'trip'), { recursive: true });
+    await writeFile(path.join(root, 'templates', 'trip', 'template.json'), JSON.stringify({ name: '旅游', description: '旅行工作台', en: { name: 'Travel', description: 'Trip desk', tabs: { it: { name: 'Itinerary', description: 'Calendar and map' } } }, tabs: [{ id: 'it', name: '行程', description: '日历和地图' }] }));
+    await writeFile(path.join(root, 'catbox.json'), JSON.stringify({ name: '猫窝', en: { name: 'CatBox' } }));
+    assert.deepEqual(await templateWords({ templatesDir: path.join(root, 'templates'), selfDir: root }), { 猫窝: 'CatBox', 旅游: 'Travel', 旅行工作台: 'Trip desk', 行程: 'Itinerary', 日历和地图: 'Calendar and map' });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('装着的模板都带英文：名字、介绍和每个页面', async () => {
+  const dir = path.join(here, '..', '..', 'templates');
+  for (const e of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    if (!e.isDirectory() || e.name.startsWith('.')) continue;
+    const j = JSON.parse(await readFile(path.join(dir, e.name, 'template.json'), 'utf8').catch(() => 'null'));
+    if (!j) continue;
+    assert.ok(j.en?.name && j.en?.description, `${e.name} 缺英文名字或介绍`);
+    for (const t of j.tabs || []) assert.ok(j.en.tabs?.[t.id]?.name, `${e.name} 的页面 ${t.id} 缺英文名字`);
+  }
+});

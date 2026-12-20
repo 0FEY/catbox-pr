@@ -1,0 +1,278 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import net from 'node:net';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { readJsonStrict, renameRetrySync } from '../lib/agent/jsonfile.mjs';
+import { createDevices } from '../lib/devices.mjs';
+import { createChats } from '../core/chats.mjs';
+import { createRecycle } from '../core/recycle.mjs';
+import { createGoogleAuth } from '../core/google-auth.mjs';
+import { createTheme } from '../core/theme.mjs';
+import { createAgents } from '../lib/agent/agents.mjs';
+import { createSchedules } from '../core/schedules.mjs';
+import { createDev, recordTestRun } from '../core/dev.mjs';
+import { createPlatform } from '../lib/server.mjs';
+import { createTools } from '../core/tools.mjs';
+import { createLimits } from '../core/limits.mjs';
+import { createBgResume, createTierWatchdog } from '../core/bg-resume.mjs';
+import { createHostStore } from '../app/hosts.mjs';
+
+test('数据：readJsonStrict 拒绝坏 JSON，renameRetrySync 在 EPERM/EBUSY 后重试成功', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'cb-dl-json-'));
+  try {
+    const missing = path.join(dir, 'none.json');
+    assert.deepEqual(await readJsonStrict(missing, { ok: true }), { ok: true });
+    const bad = path.join(dir, 'bad.json');
+    await writeFile(bad, '{broken');
+    await assert.rejects(() => readJsonStrict(bad, {}), { code: 'ECORRUPT' });
+
+    let tries = 0;
+    renameRetrySync('a', 'b', {
+      doRename: () => {
+        tries++;
+        if (tries < 3) throw Object.assign(new Error('busy'), { code: tries === 1 ? 'EPERM' : 'EBUSY' });
+      },
+      wait: () => {},
+    });
+    assert.equal(tries, 3);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('数据：关键状态文件（devices/chats/recycle/google-auth/theme）损坏时绝不静默清空覆盖', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'cb-dl-corrupt-'));
+  try {
+    const broken = '{broken-json';
+
+    // devices.json
+    const devFile = path.join(dir, 'devices.json');
+    await writeFile(devFile, broken);
+    const devices = createDevices({ file: devFile });
+    assert.deepEqual(await devices.list(), []);
+    await assert.rejects(() => devices.setWeb({ enabled: true }), { code: 'ECORRUPT' });
+    assert.equal(await readFile(devFile, 'utf8'), broken);
+
+    // chats.json
+    const chatFile = path.join(dir, 'chats.json');
+    await writeFile(chatFile, broken);
+    const chats = createChats({ file: chatFile, tree: { find: async () => null, trail: async () => [] }, agents: {} });
+    await assert.rejects(() => chats.setAgent('demo', 'codex'), { code: 'ECORRUPT' });
+    assert.equal(await readFile(chatFile, 'utf8'), broken);
+
+    // trash/index.json（启动 sweep 绝不覆写损坏索引）
+    const trashDir = path.join(dir, 'trash');
+    await mkdir(trashDir, { recursive: true });
+    const trashFile = path.join(trashDir, 'index.json');
+    await writeFile(trashFile, broken);
+    const recycle = createRecycle({ dir: trashDir, tree: { nodes: async () => [] }, talks: { all: async () => ({}) } });
+    await assert.rejects(() => recycle.sweep(), { code: 'ECORRUPT' });
+    assert.equal(await readFile(trashFile, 'utf8'), broken);
+
+    // google tokens.json
+    const gDir = path.join(dir, 'google');
+    await mkdir(gDir, { recursive: true });
+    const tokFile = path.join(gDir, 'tokens.json');
+    await writeFile(tokFile, broken);
+    const ga = createGoogleAuth({ dir: gDir });
+    await assert.rejects(() => ga.add({ refresh_token: 'r1', scope: '' }), { code: 'ECORRUPT' });
+    assert.equal(await readFile(tokFile, 'utf8'), broken);
+
+    // theme.json（GET /i18n.js 不覆盖损坏文件）
+    const themeFile = path.join(dir, 'theme.json');
+    await writeFile(themeFile, broken);
+    const { fileURLToPath } = await import('node:url');
+    const theme = createTheme({ home: dir, root: path.resolve(fileURLToPath(new URL('..', import.meta.url))) });
+    let ended = '';
+    await theme.handle({
+      req: { method: 'GET', headers: { 'accept-language': 'en-US' } },
+      res: { writeHead() {}, end(s) { ended = String(s); } },
+      url: new URL('http://127.0.0.1:4500/i18n.js'),
+      send() {},
+      body: async () => ({}),
+    });
+    assert.match(ended, /CATBOX_LANG/);
+    assert.equal(await readFile(themeFile, 'utf8'), broken);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('数据：devices.json 含畸形 hash 时 check 不崩且并发配对不丢设备', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'cb-dl-dev-'));
+  try {
+    const file = path.join(dir, 'devices.json');
+    await writeFile(file, JSON.stringify({ devices: [{ id: 'bad', name: '坏条目', hash: 'short' }] }));
+    const d = createDevices({ file });
+    const c1 = d.newCode(), c2 = d.newCode();
+    const [t1, t2] = await Promise.all([d.pair(c1, 'Phone A'), d.pair(c2, 'Phone B')]);
+    assert.ok(t1 && t2);
+    assert.ok(await d.check(t1), '坏 hash 条目不能令合法设备校验崩溃');
+    assert.ok(await d.check(t2));
+    assert.equal((await d.list()).length, 3);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('并发：agents.save / recordTestRun / schedules.toggle 与 prompt 并发启动不互相覆盖或重发', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'cb-dl-conc-'));
+  try {
+    // agents.save 串行不互盖
+    let disk = { current: 'claude', overrides: {}, custom: [] };
+    const agents = createAgents({
+      store: {
+        read: async () => { await new Promise(r => setTimeout(r, 10)); return structuredClone(disk); },
+        write: async v => { disk = structuredClone(v); },
+      },
+      has: () => true,
+      models: async () => ({}),
+    });
+    await Promise.all([agents.save({ window: 300000 }), agents.save({ askBeforeAct: true })]);
+    assert.equal(disk.window, 300000);
+    assert.equal(disk.askBeforeAct, true);
+
+    // recordTestRun 串行不丢记录
+    const testFile = path.join(dir, 'dev-tests.json');
+    await Promise.all([
+      recordTestRun(testFile, { at: 1, ok: true }),
+      recordTestRun(testFile, { at: 2, ok: true }),
+      recordTestRun(testFile, { at: 3, ok: true }),
+    ]);
+    const savedRuns = JSON.parse(await readFile(testFile, 'utf8')).runs;
+    assert.equal(savedRuns.length, 3);
+
+    // schedules：重复显式 id 去重、并发 toggle 不互盖、prompt 并发 start 只发一次
+    const chatDir = path.join(dir, 'chat');
+    await mkdir(path.join(chatDir, '.catbox'), { recursive: true });
+    await writeFile(path.join(chatDir, '.catbox', 'schedules.json'), JSON.stringify([
+      { id: 'dup', name: '任务一', when: '0 9 * * *', prompt: '一' },
+      { id: 'dup', name: '任务二', when: '0 10 * * *', prompt: '二' },
+    ]));
+    let sends = 0;
+    const sched = createSchedules({
+      home: dir,
+      tree: {
+        nodes: async () => [{ id: 'demo', name: '示例', dir: chatDir }],
+        find: async id => (id === 'demo' ? { id: 'demo', name: '示例', dir: chatDir } : null),
+      },
+      chat: {
+        ensure: async () => { await new Promise(r => setTimeout(r, 30)); return { ok: true, kind: 'chat' }; },
+        term: async () => { sends++; return { ok: true }; },
+      },
+    });
+    const list = await sched.list('demo');
+    assert.deepEqual(list.map(x => x.id), ['dup', 'dup-2']);
+    await Promise.all([sched.toggle('demo', 'dup', true), sched.toggle('demo', 'dup-2', true)]);
+    const afterToggle = await sched.list('demo');
+    assert.deepEqual(afterToggle.map(x => x.off), [true, true]);
+
+    const [r1, r2] = await Promise.all([sched.start('demo', 'dup'), sched.start('demo', 'dup')]);
+    assert.equal(sends, 1, '并发触发同一条 prompt 定时任务只应发送一次');
+    assert.ok((r1.started && r2.running) || (r2.started && r1.running));
+
+    // dev.mjs：重复显式 todo id 去重
+    const todoFile = path.join(chatDir, '.catbox', 'todos.json');
+    await writeFile(todoFile, JSON.stringify({ items: [{ id: 'same', text: '一' }, { id: 'same', text: '二' }] }));
+    const dev = createDev({ home: dir, dataDir: dir, selfDir: dir, catboxDir: chatDir, todoFile, tree: { nodes: async () => [] } });
+    let todoPayload = null;
+    await dev.handle({
+      req: { method: 'GET', headers: {} },
+      res: null,
+      url: new URL('http://127.0.0.1:4500/api/dev/todos?id=catbox'),
+      send: (_, v) => { todoPayload = v; },
+      body: async () => ({}),
+    });
+    assert.deepEqual((todoPayload.todos || todoPayload.items).map(x => x.id), ['same', 'same-2']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('静态页文件没了：回 500 和一句通用的话，不是空的 200，也不露本机路径', async () => {
+  const root = path.join(tmpdir(), 'catbox-no-such-root');
+  const { server } = createPlatform({ devices: { check: async () => null }, term: async () => {}, root, pages: { '/x': 'x.html' } });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const was = console.error; console.error = () => {};
+  try {
+    const r = await fetch(`http://127.0.0.1:${server.address().port}/x`, { signal: AbortSignal.timeout(5000) });   // 以前出错的 Promise 没人接，请求一直挂着
+    assert.equal(r.status, 500);
+    const text = await r.text();
+    assert.match(text, /服务出错了/);
+    assert.doesNotMatch(text, /catbox-no-such-root|ENOENT/);
+  } finally { console.error = was; server.close(); }
+});
+
+test('编码与生命周期：HTTP 请求体拆碎 UTF-8 中文不乱码；tools spawn 失败正常收尾；损坏状态容错', async () => {
+  // UTF-8 分片测试（把一个 3 字节汉字拆在两个 TCP chunk 里发给 createPlatform）
+  let gotBody = null;
+  const { server } = createPlatform({
+    devices: { check: async () => null },
+    term: async () => {},
+    handlers: [async ({ url, body, send }) => {
+      if (url.pathname === '/api/echo') { gotBody = await body(); send(200, gotBody); return true; }
+      return false;
+    }],
+    root: tmpdir(),
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const dir = await mkdtemp(path.join(tmpdir(), 'cb-dl-life-'));
+  try {
+    const port = server.address().port;
+    const payload = Buffer.from(JSON.stringify({ msg: '中文猫窝测试' }), 'utf8');
+    // 在第一个中文字符的 3 字节正中间切开
+    const idx = payload.indexOf(0xe4);
+    assert.ok(idx > 0);
+    const rawResp = await new Promise((resolve, reject) => {
+      const sock = net.connect(port, '127.0.0.1', () => {
+        sock.write(`POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nX-Catbox: 1\r\nContent-Type: application/json\r\nContent-Length: ${payload.length}\r\nConnection: close\r\n\r\n`);
+        sock.write(payload.subarray(0, idx + 1));
+        setTimeout(() => sock.end(payload.subarray(idx + 1)), 15);
+      });
+      const out = [];
+      sock.on('data', d => out.push(d));
+      sock.on('end', () => resolve(Buffer.concat(out).toString('utf8')));
+      sock.on('error', reject);
+    });
+    assert.equal(gotBody?.msg, '中文猫窝测试');
+    assert.ok(rawResp.includes('中文猫窝测试'));
+
+    // tools.install：子进程 spawn 触发 error 时不悬挂、正确标记 failed
+    const tools = createTools({
+      registry: [{ id: 'fake', name: '假工具', use: '测试', bin: 'no-such-bin', managed: true, install: { mac: 'echo ok', linux: 'echo ok', win: 'echo ok' } }],
+      toolsDir: path.join(dir, 'tools'),
+      home: dir,
+      run: () => {
+        const em = new EventEmitter();
+        setTimeout(() => em.emit('error', new Error('spawn ENOENT')), 5);
+        return em;
+      },
+    });
+    const inst = await tools.install('fake');
+    assert.equal(await inst.done, false);
+
+    // limits / bg-resume / hosts 损坏容错
+    const badLim = path.join(dir, 'limit-waits.json');
+    await writeFile(badLim, '{bad');
+    const lim = createLimits({ chat: { term: async () => null }, agents: { onLimit: async () => ({ mode: 'wait', fallbacks: [] }) }, switcher: {}, store: {}, file: badLim });
+    await lim.check();
+
+    const badBg = path.join(dir, 'bg.json');
+    await writeFile(badBg, '{bad');
+    const bg = createBgResume({ file: badBg, gen: async () => 'g1', waitingAll: async () => ({}), send: async () => true });
+    assert.deepEqual(await bg.tick(), []);
+    const wd = createTierWatchdog({ file: badBg, busy: async () => false, waiting: async () => false, send: async () => true });
+    assert.equal(await wd.tick(), false);
+
+    const hostsFile = path.join(dir, 'hosts.json');
+    await writeFile(hostsFile, JSON.stringify({ current: 'bad1', hosts: [{ id: 'bad1', origin: 'not a url', name: '' }] }));
+    const hs = createHostStore({ file: hostsFile });
+    assert.equal(hs.active().name, 'not a url');
+  } finally {
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

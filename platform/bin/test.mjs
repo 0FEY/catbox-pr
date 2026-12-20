@@ -1,0 +1,193 @@
+#!/usr/bin/env node
+// 自动测试（提交、推送两类的单测和无头界面测试），分法和排法见 core/test-plan.mjs：
+//   node bin/test.mjs              提交档：test/*.test.mjs 按上次耗时从长到短一起跑（计时；共用一个无头浏览器），
+//                                  再跑这次改动碰到的推送档测试（*.push.test.mjs，不计时）；结果记进数据目录的 dev-tests.json
+//   node bin/test.mjs --push       推送档：全部 *.push.test.mjs 各开一个进程跑（各记各碰过哪些源文件的哪几行，test-touch.json）
+//   node bin/test.mjs --template <名> [--push]   模板自己的测试（template.json 的 test：command 是提交档，push 是推送档），记进 dev-tests/<名>.json
+//   node bin/test.mjs test/x.test.mjs …   只跑这几个，不记
+// 核心那批最近三次的中位数超过 130 秒就打一行提醒：照规范现在就优化到 120 秒以下。
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { availableParallelism, loadavg, tmpdir } from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import path from 'node:path';
+import { codeStamp, parseTestOutput, recordTestRun, testHome } from '../core/dev.mjs';
+import { COMMIT_GOAL_MS, COMMIT_LIMIT_MS, affectedPushTests, calmMedian, changedLines, inWorktree, listTests, orderByDuration, patchStamp, readDurations, readTouch, saveDurations, savePendingRun, saveTouch, setLive, templateTests, touchedFiles } from '../core/test-plan.mjs';
+import { spawnShell } from '../lib/os.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const plat = path.dirname(here);
+const root = path.dirname(plat);
+const home = testHome(plat);
+const wt = inWorktree(plat);
+const argv = process.argv.slice(2);
+const pushMode = argv.includes('--push');
+const tplAt = argv.indexOf('--template'), tplName = tplAt >= 0 ? argv[tplAt + 1] : '';
+const picked = argv.filter((a, i) => !a.startsWith('--') && (tplAt < 0 || i !== tplAt + 1));
+const record = !process.env.CATBOX_TEST_NO_RECORD && !picked.length;
+const started = Date.now();
+// 开跑时机器忙不忙（别的对话也在跑测试时慢一倍很平常）：算「超没超时」只看不忙时跑的
+const loadAtStart = Math.round(loadavg()[0] * 10) / 10;
+// 测的是哪份代码：开跑前记下，测试页拿它跟现在的比
+const stamp = codeStamp(plat);
+// 这一轮的临时目录：测试里建的临时文件夹、无头浏览器的资料都落在这里，跑完整个删掉
+const scratch = mkdtempSync(path.join(tmpdir(), 'catbox-t-'));
+const baseEnv = { ...process.env, CATBOX_TEST: '1', TMPDIR: scratch, TMP: scratch, TEMP: scratch };
+
+// 跑一次 node --test，输出照样打出来（quiet 时攒着最后一起打），回 { code, text, ms, durations }（durations：各文件用例耗时加起来）
+// 默认并发压在核数一半以内（最多 4 路），避免多核机吃满并发拉起大量 Node 与 Chromium 子进程；支持 CATBOX_TEST_CONCURRENCY 覆盖
+const testConcurrency = Math.max(1, Number(process.env.CATBOX_TEST_CONCURRENCY) || Math.max(2, Math.min(4, Math.floor(availableParallelism() / 2))));
+function nodeTest(files, { env = {}, quiet = false } = {}) {
+  return new Promise(resolve => {
+    const durFile = path.join(scratch, `dur-${Math.random().toString(36).slice(2)}.json`);
+    const conc = Math.min(testConcurrency, Math.max(1, files.length));
+    const args = ['--test', `--test-concurrency=${conc}`, '--test-reporter=spec', '--test-reporter-destination=stdout', `--test-reporter=${pathToFileURL(path.join(plat, 'test', '_dur-reporter.mjs')).href}`, `--test-reporter-destination=${durFile}`, ...files.map(f => (f.includes('/') ? f : `test/${f}`))];
+    const t0 = Date.now(), chunks = [];
+    const child = spawn(process.execPath, args, { cwd: plat, env: { ...baseEnv, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const out = d => { if (!quiet) process.stdout.write(d); chunks.push(d); };
+    child.stdout.on('data', out); child.stderr.on('data', out);
+    child.on('close', code => {
+      let durations = {};
+      try { durations = JSON.parse(readFileSync(durFile, 'utf8')); } catch { /* 没写出来就不记 */ }
+      const text = Buffer.concat(chunks).toString('utf8');
+      if (quiet) process.stdout.write(text);
+      resolve({ code: code ?? 1, text, ms: Date.now() - t0, durations });
+    });
+  });
+}
+
+// 一个文件一个进程，几条道一起跑（文件按给的先后领），每个跑完整段打出来；回 [{ file, code, text, ms }]，ms 是这个文件真花的墙钟时间
+async function runFiles(files, lanes, envOf = () => ({})) {
+  const queue = [...files], results = [];
+  await Promise.all(Array.from({ length: Math.min(lanes, files.length) }, async () => {
+    for (let f; (f = queue.shift());) results.push({ file: f, ...(await nodeTest([f], { quiet: true, env: envOf(f) })) });
+  }));
+  return results;
+}
+// 几个进程的输出合起来算：每个各解析再加起来（直接拼起来解析只认得第一段的总数）
+function parseMany(rs) {
+  const ps = rs.map(r => parseTestOutput(r.text));
+  const tiers = { mac: { pass: 0, fail: 0 }, android: { pass: 0, fail: 0 }, ios: { pass: 0, fail: 0 } };
+  for (const p of ps) for (const k of Object.keys(tiers)) { tiers[k].pass += p.tiers?.[k]?.pass || 0; tiers[k].fail += p.tiers?.[k]?.fail || 0; }
+  const cases = ps.flatMap(p => p.cases).sort((a, b) => b.ms - a.ms);
+  const crashed = rs.filter((r, i) => r.code !== 0 && !ps[i].fail).map(r => r.file);   // 退出码不是 0 却没有没过的用例：整个文件崩了
+  return { pass: ps.reduce((n, p) => n + p.pass, 0), fail: ps.reduce((n, p) => n + p.fail, 0) + crashed.length, cases: [...cases, ...crashed.map(f => ({ ok: false, name: f ? `${f} 整个文件没跑完` : "测试进程没正常退出", ms: 0, platform: 'mac' }))], tiers };
+}
+const msOf = rs => Object.assign({}, ...rs.map(r => r.durations));
+
+// 推送档：每个文件一个进程（各记各碰过的文件）
+async function runPush(files) {
+  const touchImport = pathToFileURL(path.join(plat, 'test', '_touch.mjs')).href;
+  const lanes = testConcurrency;
+  const tag = f => f.replace(/\W+/g, '_');
+  const rs = await runFiles(orderByDuration(files, readDurations(home)), lanes, f => ({ NODE_V8_COVERAGE: path.join(scratch, `cov-${tag(f)}`), CATBOX_TOUCH_LOG: path.join(scratch, `read-${tag(f)}.log`), NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --import="${touchImport}"`.trim() }));
+  return rs.map(r => ({ ...r, touched: touchedFiles(path.join(scratch, `cov-${tag(r.file)}`), path.join(scratch, `read-${tag(r.file)}.log`), root) }));
+}
+
+// 模板自己的测试：在模板目录跑它写的命令，输出照样打出来，记进 dev-tests/<名>.json
+function runTemplate(t, push) {
+  return new Promise(resolve => {
+    const t0 = Date.now(), chunks = [];
+    const child = spawnShell(push ? t.push : t.command, { cwd: t.cwd, env: { ...baseEnv, CATBOX_HEADLESS: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const out = d => { process.stdout.write(d); chunks.push(d); };
+    child.stdout.on('data', out); child.stderr.on('data', out);
+    child.on('error', () => resolve({ code: 1, text: '', ms: Date.now() - t0 }));
+    child.on('close', code => resolve({ code: code ?? 1, text: Buffer.concat(chunks).toString('utf8'), ms: Date.now() - t0 }));
+  });
+}
+
+let exitCode = 0;
+let liveKey = '';   // 正在跑的这一档（测试页「正在测」），跑完摘掉
+// 整轮共用一个无头浏览器：界面测试各文件连上去开页面，不各起一个（几十个浏览器同时起最占时间）
+const shared = !tplName ? await (await import('../test/_browser.mjs')).launchSharedBrowser() : null;
+if (shared) baseEnv.CATBOX_PW_WS = shared.wsEndpoint();
+try {
+  const { commit, push } = listTests(plat);
+  if (tplName) {
+    const t = templateTests(root).find(x => x.template === tplName);
+    if (!t) { console.error(`模板 ${tplName} 没配测试（template.json 的 test）`); exitCode = 2; }
+    else {
+      if (record) { liveKey = `tpl:${tplName}:${pushMode ? 'push' : 'commit'}`; setLive(home, liveKey, pushMode ? t.push : t.command); }
+      const r = await runTemplate(t, pushMode);
+      const parsed = parseTestOutput(r.text);
+      const has = parsed.pass + parsed.fail > 0;
+      const ok = r.code === 0 && (!has || parsed.ok);
+      exitCode = ok ? 0 : 1;
+      if (record) {
+        const patch = wt ? patchStamp(t.dir) : '';
+        const entry = { at: started, stamp: codeStamp(t.dir), ...(patch ? { patch } : {}), ok, pass: has ? parsed.pass : (ok ? 1 : 0), fail: has ? parsed.fail : (ok ? 0 : 1), durationMs: r.ms, tiers: parsed.tiers, cases: parsed.cases, ...(pushMode ? { tier: 'push' } : {}), platform: process.platform };
+        if (wt) { if (ok) savePendingRun(home, t.file, entry); }
+        else {
+          mkdirSync(path.join(home, 'dev-tests'), { recursive: true });
+          await recordTestRun(path.join(home, t.file), entry);
+        }
+      }
+      console.log(`\n模板「${t.name}」${pushMode ? '推送档' : '提交档'}测试：过了 ${parsed.pass}，没过 ${parsed.fail}，用了 ${Math.round(r.ms / 1000)} 秒`);
+    }
+  } else if (picked.length) {
+    if (record) { liveKey = `run:${process.pid}`; setLive(home, liveKey, picked.map(f => path.basename(f))); }
+    exitCode = (await nodeTest(picked)).code;
+  } else if (pushMode) {
+    const rs = await runPush(push);
+    exitCode = rs.some(r => r.code !== 0) ? 1 : 0;
+    if (record) {
+      saveDurations(home, msOf(rs), [...commit, ...push]);
+      saveTouch(home, Object.fromEntries(rs.filter(r => r.code === 0).map(r => [r.file, r.touched])));
+    }
+    const all = parseMany(rs), pass = all.pass, failed = all.cases.filter(c => !c.ok).map(c => c.name);
+    console.log(`\n推送档自动测试：${rs.length} 个文件，过了 ${pass}，没过 ${failed.length}${failed.length ? `：\n  ${failed.join('\n  ')}` : ''}`);
+  } else {
+    // 1. 核心那批：计时。一次 node --test 一起跑，上次慢的排前面先开跑
+    if (record) { liveKey = 'commit'; setLive(home, liveKey, '核心那批'); }
+    const core = await nodeTest(orderByDuration(commit, readDurations(home)));
+    const coreRs = [{ file: '', ...core }], coreParsed = parseMany(coreRs);
+    // 2. 这次改动碰到的推送档测试：不计时
+    const extraFiles = affectedPushTests(push, changedLines(plat), readTouch(home), path.relative(root, plat).split(path.sep).join('/'));
+    let extraRs = null;
+    if (extraFiles.length) {
+      console.log(`\n=== 这次改动碰到的推送档测试（不计时）：${extraFiles.join('、')} ===`);
+      if (liveKey) setLive(home, liveKey, extraFiles.length === 1 ? `test/${extraFiles[0]}` : `关联推送档（${extraFiles.length} 个文件）`);
+      const ex = await nodeTest(orderByDuration(extraFiles, readDurations(home)));
+      extraRs = [{ file: '', ...ex }]; extraRs.ms = ex.ms;
+    }
+    const extraParsed = extraRs ? parseMany(extraRs) : null;
+    const extra = extraRs && { ms: extraRs.ms };
+    const ok = coreParsed.fail === 0 && coreParsed.pass > 0 && (!extraParsed || extraParsed.fail === 0);
+    exitCode = ok ? 0 : 1;
+    const failedNames = [...coreParsed.cases, ...(extraParsed?.cases || [])].filter(c => !c.ok).map(c => c.name);
+    console.log(`\n提交档：过了 ${coreParsed.pass + (extraParsed?.pass || 0)}，没过 ${failedNames.length}${failedNames.length ? `：\n  ${failedNames.join('\n  ')}` : ''}`);
+    if (record) {
+      saveDurations(home, { ...msOf(coreRs), ...(extraRs ? msOf(extraRs) : {}) }, [...commit, ...push]);
+      const patch = wt ? patchStamp(plat) : '';
+      const entry = {
+        at: started,
+        stamp,
+        ...(patch ? { patch } : {}),
+        ok,
+        pass: coreParsed.pass + (extraParsed?.pass || 0),
+        fail: coreParsed.fail + (extraParsed?.fail || 0),
+        durationMs: core.ms,
+        load: loadAtStart,
+        tiers: coreParsed.tiers,
+        cases: [...coreParsed.cases, ...(extraParsed?.cases || []).map(c => ({ ...c, push: true }))],
+        ...(extra ? { extra: { files: extraFiles, durationMs: extra.ms, ok: extraParsed.fail === 0 } } : {}),
+      };
+      let runs = [];
+      if (wt) {
+        if (ok) savePendingRun(home, 'dev-tests.json', entry);
+        try { runs = [entry, ...(JSON.parse(readFileSync(path.join(home, 'dev-tests.json'), 'utf8')).runs || [])]; } catch { runs = [entry]; }
+      } else {
+        runs = await recordTestRun(path.join(home, 'dev-tests.json'), entry).catch(() => []);
+      }
+      const median = calmMedian(runs);
+      console.log(`\n提交档核心那批用了 ${Math.round(core.ms / 1000)} 秒${extra ? `，另跑推送档 ${extraFiles.length} 个文件用了 ${Math.round(extra.ms / 1000)} 秒（不计时）` : ''}`);
+      if (median == null) console.log(`（开跑时负载 ${loadAtStart}，机器忙，这次不算超没超时）`);
+      else if (median > COMMIT_LIMIT_MS) console.log(`⚠️ 提交档核心那批最近几次中位数 ${Math.round(median / 1000)} 秒，超过 ${COMMIT_LIMIT_MS / 1000} 秒：照规范现在就优化到 ${COMMIT_GOAL_MS / 1000} 秒以下（把慢的改快，或把不重要的挪进 *.push.test.mjs，降档写进提交说明）`);
+    }
+  }
+} finally {
+  if (liveKey) setLive(home, liveKey, null);
+  await shared?.close().catch(() => {});
+  try { rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* 删不掉的下次系统自己清 */ }
+}
+process.exit(exitCode);

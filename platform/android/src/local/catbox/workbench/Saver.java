@@ -1,0 +1,157 @@
+package local.catbox.workbench;
+
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.net.Uri;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.util.Base64;
+import android.webkit.CookieManager;
+import android.webkit.MimeTypeMap;
+import android.webkit.URLUtil;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.cert.X509Certificate;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+
+import javax.net.ssl.HostnameVerifier;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
+
+// 把页面里的图片、下载链接存到手机：图片进相册「Pictures/CatBox」，别的文件进「下载」。
+// 配过对的那台电脑：带上 WebView 里的登录凭据，局域网自签证书只认配对时记下的指纹；别的地址照系统证书、不带凭据。
+final class Saver {
+  static final long MAX = 200L * 1024 * 1024;
+
+  static boolean zh() { return Locale.getDefault().getLanguage().startsWith("zh"); }
+  static String t(String zh, String en) { return zh() ? zh : en; }
+
+  static final class Saved { final String name; final boolean image; Saved(String n, boolean i) { name = n; image = i; } }
+
+  // data: 地址里不是 base64 的那种：按百分号逐字节解。「+」照原样（URLDecoder 会把它当成空格），%FF 这类不成 UTF-8 的字节也原样保留
+  static byte[] percentBytes(String s) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    for (int i = 0; i < s.length(); ) {
+      int h, l;
+      if (s.charAt(i) == '%' && i + 2 < s.length() && (h = Character.digit(s.charAt(i + 1), 16)) >= 0 && (l = Character.digit(s.charAt(i + 2), 16)) >= 0) { out.write(h * 16 + l); i += 3; continue; }
+      int j = s.indexOf('%', i + 1);
+      if (j < 0) j = s.length();
+      byte[] b = s.substring(i, j).getBytes(StandardCharsets.UTF_8);
+      out.write(b, 0, b.length);
+      i = j;
+    }
+    return out.toByteArray();
+  }
+
+  // ours：这个地址是不是配过对的那台电脑（同源才带凭据、才认指纹）
+  static Saved save(Context ctx, String url, String mime, String disposition, boolean ours, String pin) throws Exception {
+    byte[] data;
+    String type = mime == null ? "" : mime;
+    if (url.startsWith("data:")) {
+      int comma = url.indexOf(',');
+      if (comma < 0) throw new IllegalArgumentException("bad data url");
+      String head = url.substring(5, comma), body = url.substring(comma + 1);
+      if (type.isEmpty()) type = head.split(";")[0];
+      data = head.endsWith(";base64") ? Base64.decode(body, Base64.DEFAULT) : percentBytes(body);
+    } else if (url.startsWith("https://") || url.startsWith("http://")) {
+      HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+      c.setConnectTimeout(15000);
+      c.setReadTimeout(60000);
+      if (ours) {
+        String cookie = CookieManager.getInstance().getCookie(url);
+        if (cookie != null) c.setRequestProperty("Cookie", cookie);
+        if (c instanceof HttpsURLConnection && pin != null && !pin.isEmpty()) pinned((HttpsURLConnection) c, pin);
+      }
+      int code = c.getResponseCode();
+      if (code < 200 || code >= 300) throw new IllegalStateException("HTTP " + code);
+      if (type.isEmpty() && c.getContentType() != null) type = c.getContentType().split(";")[0].trim();
+      if (disposition == null || disposition.isEmpty()) disposition = c.getHeaderField("Content-Disposition");
+      try (InputStream in = c.getInputStream()) { data = readAll(in); }
+      finally { c.disconnect(); }
+    } else {
+      throw new IllegalArgumentException("unsupported url");
+    }
+    if (type.isEmpty()) type = "application/octet-stream";
+    String name = URLUtil.guessFileName(url.startsWith("data:") ? "" : url, disposition, type);
+    if (name == null || name.isEmpty() || name.equals("downloadfile.bin")) {
+      String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(type);
+      name = "catbox-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date()) + (ext != null ? "." + ext : "");
+    }
+    boolean image = type.startsWith("image/");
+    ContentResolver cr = ctx.getContentResolver();
+    ContentValues v = new ContentValues();
+    v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+    v.put(MediaStore.MediaColumns.MIME_TYPE, type);
+    v.put(MediaStore.MediaColumns.RELATIVE_PATH, image ? Environment.DIRECTORY_PICTURES + "/CatBox" : Environment.DIRECTORY_DOWNLOADS);
+    v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+    Uri where = image ? MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) : MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+    Uri item = cr.insert(where, v);
+    if (item == null) throw new IllegalStateException("insert failed");
+    try (OutputStream out = cr.openOutputStream(item)) { out.write(data); }
+    catch (Exception e) { cr.delete(item, null, null); throw e; }
+    ContentValues done = new ContentValues();
+    done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+    cr.update(item, done, null, null);
+    return new Saved(name, image);
+  }
+
+  static byte[] readAll(InputStream in) throws Exception {
+    ByteArrayOutputStream bo = new ByteArrayOutputStream();
+    byte[] buf = new byte[64 * 1024];
+    long total = 0;
+    for (int n; (n = in.read(buf)) > 0; ) {
+      total += n;
+      if (total > MAX) throw new IllegalStateException("too large");
+      bo.write(buf, 0, n);
+    }
+    return bo.toByteArray();
+  }
+
+  // 系统证书认的照认；不认的只有指纹等于配对时记下的那一张才认（跟 WebView 的 onReceivedSslError 一个规矩）
+  static void pinned(HttpsURLConnection c, String pin) throws Exception {
+    TrustManagerFactory f = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+    f.init((KeyStore) null);
+    X509TrustManager sys = null;
+    for (TrustManager m : f.getTrustManagers()) if (m instanceof X509TrustManager) sys = (X509TrustManager) m;
+    final X509TrustManager base = sys;
+    final boolean[] byPin = { false };
+    X509TrustManager tm = new X509TrustManager() {
+      @Override public void checkClientTrusted(X509Certificate[] chain, String auth) throws java.security.cert.CertificateException { base.checkClientTrusted(chain, auth); }
+      @Override public void checkServerTrusted(X509Certificate[] chain, String auth) throws java.security.cert.CertificateException {
+        try { base.checkServerTrusted(chain, auth); }
+        catch (java.security.cert.CertificateException e) {
+          if (chain == null || chain.length == 0 || !pin.equalsIgnoreCase(sha256(chain[0]))) throw e;
+          byPin[0] = true;
+        }
+      }
+      @Override public X509Certificate[] getAcceptedIssuers() { return base.getAcceptedIssuers(); }
+    };
+    SSLContext ssl = SSLContext.getInstance("TLS");
+    ssl.init(null, new TrustManager[] { tm }, null);
+    c.setSSLSocketFactory(ssl.getSocketFactory());
+    final HostnameVerifier sysHost = HttpsURLConnection.getDefaultHostnameVerifier();
+    c.setHostnameVerifier((host, session) -> byPin[0] || sysHost.verify(host, session));
+  }
+
+  static String sha256(X509Certificate cert) {
+    try {
+      byte[] d = MessageDigest.getInstance("SHA-256").digest(cert.getEncoded());
+      StringBuilder sb = new StringBuilder();
+      for (byte b : d) sb.append(String.format("%02x", b));
+      return sb.toString();
+    } catch (Exception e) { return ""; }
+  }
+}

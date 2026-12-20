@@ -1,0 +1,168 @@
+// 跨对话通信（relay.mjs）
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createTree } from '../core/tree.mjs';
+import { createChats as createTalks } from '../core/chats.mjs';
+import { createRelay } from '../core/relay.mjs';
+import { createAgents } from '../lib/agent/agents.mjs';
+
+const platRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+
+test('跨 Session 原生通信（relay.mjs）：按名寻址、休眠只读、同步等回复、异步回传与防循环保护', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-relay-'));
+  const home = path.join(top, 'home');
+  const projLife = path.join(top, 'life');
+  const projTrip = path.join(projLife, 'seaside');
+  const projMedia = path.join(top, 'media');
+  await mkdir(path.join(home, 'run', 'chat-cache'), { recursive: true });
+  await mkdir(projTrip, { recursive: true });
+  await mkdir(projMedia, { recursive: true });
+
+  await writeFile(path.join(home, 'roots.json'), JSON.stringify([
+    { id: 'life', dir: projLife },
+    { id: 'media', dir: projMedia },
+  ]));
+  await writeFile(path.join(projLife, 'catbox.json'), JSON.stringify({
+    name: '生活',
+    children: [{ id: 'seaside', name: '海边旅游', dir: 'seaside' }],
+  }));
+  await writeFile(path.join(projMedia, 'catbox.json'), JSON.stringify({ name: '自媒体' }));
+  // 给休眠的「自媒体」放一份本地聊天缓存
+  await writeFile(path.join(home, 'run', 'chat-cache', 'media.json'), JSON.stringify({
+    v: 1, agent: 'codex', native: 'abc12345', items: [{ k: 'me', text: '旧问题' }, { k: 'ai', text: '视频已导出' }],
+  }));
+
+  const tree = createTree({ home, self: { id: 'catbox', dir: platRoot, name: '猫窝' } });
+  const agents = createAgents({ store: { read: async () => ({}), write: async () => {} }, models: async () => ({}) });
+  const talks = createTalks({ file: path.join(home, 'talks.json'), tree, agents });
+
+  // 模拟对话服务（4501）：支持唤醒、发消息、状态流转与快照
+  const state = new Map();
+  const woken = [], sentLog = [], notices = [];
+  const jsonRes = (status, data) => ({ ok: status >= 200 && status < 300, status, json: async () => data });
+  const chat = {
+    async ensure(id) {
+      woken.push(id);
+      if (!state.has(id)) state.set(id, { id, agent: id === 'life.seaside' ? 'claude' : 'antigravity', phase: 'idle', items: [] });
+      return { ok: true, kind: 'chat' };
+    },
+    async term(api, { id = '', body } = {}) {
+      if (api === 'sessions') return jsonRes(200, { sessions: [...state.values()].map(s => ({ id: s.id, agent: s.agent, phase: s.phase })) });
+      if (api === 'agent/snapshot') {
+        const s = state.get(id);
+        return s ? jsonRes(200, { agent: s.agent, items: s.items.slice() }) : jsonRes(404, { error: '未打开' });
+      }
+      if (api === 'agent/send') {
+        const s = state.get(id);
+        if (!s) return jsonRes(404, {});
+        sentLog.push({ id, text: body.text });
+        s.items.push({ k: 'me', text: body.text, at: Date.now() });
+        if (id === 'life.seaside') {
+          s.phase = 'run';
+          setTimeout(() => {
+            s.items.push({ k: 'ai', text: '预算已调至 300 美元\n已同步更新行程表。', at: Date.now() });
+            s.phase = 'done';
+          }, 40);
+        } else if (id === 'media') {
+          s.phase = 'run';
+          setTimeout(() => {
+            s.items.push({ k: 'ai', text: '正在等后台任务完成……', at: Date.now() });
+          }, 20);
+          setTimeout(() => {
+            s.items.push({ k: 'ai', text: '剪辑完成，共 3 分 20 秒', at: Date.now() });
+            s.phase = 'done';
+          }, 55);
+        }
+        return jsonRes(200, {});
+      }
+      return jsonRes(404, {});
+    },
+  };
+
+  const relay = createRelay({ home, tree, talks, chat, pollMs: 15, notify: (t, m) => notices.push({ t, m }) });
+  try {
+    // 1. notes() 自动注入跨对话协作说明
+    const note = await talks.notes('catbox');
+    assert.match(note, /\/api\/chat\/send/);
+    assert.match(note, /\/api\/chat\/read/);
+    assert.match(note, /派子 Agent 不用等用户开口/);
+
+    // 2. 只读休眠对话（读本地 chat-cache，不唤醒进程）
+    const peek = await relay.read('自媒体', 5);
+    assert.equal(peek.id, 'media');
+    assert.equal(peek.live, false);
+    assert.equal(peek.items.at(-1).text, '视频已导出');
+    assert.equal(woken.includes('media'), false, '只读不应唤醒休眠对话');
+
+    // 3. 同步派发（按中文名寻址、唤醒目标、等待并拿到完整回复）
+    const syncRes = await relay.send({ from: 'catbox', to: '海边旅游', text: '把酒店预算调到 300 美元', wait: true, timeoutSec: 5 });
+    assert.equal(syncRes.ok, true);
+    assert.equal(syncRes.done, true);
+    assert.equal(syncRes.id, 'life.seaside');
+    assert.equal(syncRes.firstLine, '预算已调至 300 美元');
+    assert.match(syncRes.reply, /已同步更新行程表/);
+
+    // 4. 默认异步派发 + 回传（不传 wait/callback 即默认异步、不阻塞发起方）；验证回传只取最后一条最终回答、忽略中途过渡提示
+    state.set('catbox', { id: 'catbox', agent: 'antigravity', phase: 'run', items: [] });
+    setTimeout(() => { state.get('catbox').phase = 'done'; }, 80);
+    const asyncRes = await relay.send({ from: 'catbox', to: '自媒体', text: '把最新视频剪出来' });
+    assert.equal(asyncRes.ok, true);
+    assert.equal(asyncRes.started, true);
+    assert.equal(asyncRes.callback, true);
+    // 等待异步任务完成并回传到 catbox
+    for (let i = 0; i < 40; i++) {
+      if (state.get('catbox').items.some(x => x.k === 'me' && x.text.includes('剪辑完成'))) break;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    const delivered = state.get('catbox').items.find(x => x.text.includes('【跨对话回复'));
+    assert.ok(delivered && delivered.text.includes('剪辑完成'), '异步完成后应自动回传给发起方');
+    assert.equal(delivered.text.includes('正在等后台任务完成'), false, '回传不应混入中途过渡提示');
+    assert.ok(notices.some(n => n.m.includes('剪辑完成')), '异步完成后应触发通知');
+
+    // 5. 防自发、防死循环跳数、目标 ask/run 拦截
+    await assert.rejects(() => relay.send({ from: 'catbox', to: 'catbox', text: 'hi' }), /不能给自己发/);
+    // 发起方编号写错（Agent 打错字）：要回话的当场说清楚，不悄悄发出去、回话没处送；不要回话的（callback: false）可以写个名字当落款
+    await assert.rejects(() => relay.send({ from: '不存在的对话', to: 'media', text: 'hi' }), /没有找到发消息的对话「不存在的对话」/);
+    await assert.rejects(() => relay.send({ from: 'catbox', to: 'media', text: 'hi', hops: 3 }), /超过最大跳数/);
+    state.get('media').phase = 'ask';
+    await assert.rejects(() => relay.send({ from: 'catbox', to: 'media', text: 'hi' }), /等待用户确认|等用户确认/);
+    state.get('media').phase = 'run';
+    await assert.rejects(() => relay.send({ from: 'catbox', to: 'media', text: 'hi' }), /正在忙/);
+
+    // 6. 列表与派发历史
+    const all = await relay.list();
+    assert.ok(all.some(x => x.id === 'life.seaside' && x.name === '海边旅游'));
+    assert.equal(relay.relays().length, 2);
+
+  } finally {
+    relay.stopAll();
+    await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('跨对话读记录：对话没开着、运行目录里也没缓存（刚从归档恢复）时，从对话自己目录的档案里读最近的', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-relay-hist-'));
+  const home = path.join(top, 'home'), life = path.join(top, 'life');
+  await mkdir(path.join(life, '.catbox', 'history', '2026-12'), { recursive: true });
+  await writeFile(path.join(life, '.catbox', 'chat.json'), JSON.stringify({ id: 'life', name: '生活' }));
+  await writeFile(path.join(life, '.catbox', 'history', '2026-12', 'talk.jsonl'), [
+    { key: 'a', k: 'me', text: '归档前说的', at: 1797500000000 },
+    { key: 'b', k: 'ai', text: '归档前答的', at: 1797500001000 },
+  ].map(x => JSON.stringify(x)).join('\n') + '\n');
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(home, 'roots.json'), JSON.stringify([{ id: 'life', dir: life }]));
+  const tree = createTree({ home, self: { id: 'catbox', dir: platRoot, name: '猫窝' } });
+  const agents = createAgents({ store: { read: async () => ({}), write: async () => {} }, models: async () => ({}) });
+  const talks = createTalks({ file: path.join(home, 'talks.json'), tree, agents });
+  const chat = { async ensure() { return { ok: true }; }, async term() { return { ok: false, status: 404, json: async () => ({}) }; } };
+  const relay = createRelay({ home, tree, talks, chat, notify: () => {} });
+  try {
+    const got = await relay.read('life', 8);
+    assert.deepEqual(got.items.map(x => x.text), ['归档前说的', '归档前答的']);
+    assert.equal(got.live, false);
+  } finally { await rm(top, { recursive: true, force: true }); }
+});

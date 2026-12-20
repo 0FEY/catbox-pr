@@ -1,0 +1,32 @@
+{
+  "name": "猫窝",
+  "description": "CatBox 平台本身：左栏列出所有对话，中间和你装好的 Agent（Claude、Codex、Antigravity……）聊，右边是每段对话的页面；平台管对话、服务、定时、备份和账号连接。",
+  "en": {
+    "name": "CatBox",
+    "description": "The CatBox platform itself: the left column lists every chat, the middle is where you talk to your installed agents (Claude, Codex, Antigravity…), and the right shows each chat's pages; the platform manages chats, services, schedules, backups and account connections.",
+    "tabs": {
+      "settings": {
+        "name": "Settings",
+        "description": "Theme, language, agents, account connections and data backup"
+      }
+    }
+  },
+  "services": [
+    {
+      "name": "主服务",
+      "port": 4500
+    },
+    {
+      "name": "对话服务",
+      "port": 4501
+    }
+  ],
+  "tabs": [
+    {
+      "id": "settings",
+      "name": "设置",
+      "file": "tabs/settings/index.html",
+      "description": "皮肤、语言、Agent、账号连接和数据备份"
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+# CatBox design
+
+[中文](design.zh.md)
+
+## 1. A thin platform; agents do the work
+
+The work is done by the agent CLIs you already use (Claude Code, Codex, Antigravity, or any ACP agent). CatBox only manages the chat list, the UI, session switching, on-demand services, schedules and cross-chat messaging.
+
+## 2. Three concepts: template, chat, tab
+
+- **Template**: a fixed set of tabs, skills and services (`templates/<name>/template.json` + `SKILL.md`). It also runs outside CatBox in other agent apps, and its first step is always to open its own UI. Code for other agent apps lives only in the template's `compat/`.
+- **Chat**: a directory whose `.catbox/chat.json` names its template; chats can nest. The root chat (`chats/猫窝/`) manages CatBox itself.
+- **Tab**: a page in the right pane, defined by the template, always followed by a "System" tab.
+
+## 3. Three tiers of data
+
+| Tier | What | Where | Goes to |
+|---|---|---|---|
+| Code | Programs and general methods, without personal preferences or personal information | `platform/`, `templates/`, `skills/` | A Git repository |
+| Personal data | Irreplaceable: context, docs, todos, schedules, chat history, generated pages and drafts; the chat list and archived chats | `chats/` (CatBox's own in `chats/.catbox/`) | Hourly incremental snapshots (`platform/bin/snapshot.mjs`, stored on Google Drive or a folder you pick in Settings › Connections › Backup & Repository; or pick your own whole-computer backup such as Time Machine) |
+| Replaceable | Keys and sign-ins, paired devices, logs, caches, dependencies, models, build output, media that already lives elsewhere | `runtime/`, `tools/`, each chat's `.local/` | Not backed up |
+
+- A chat's `.local/` holds replaceable things; a template lists anything irreplaceable in there under `backup.keep` in `template.json`, and snapshots include it.
+- Keys live only in `runtime/`: never in Git or snapshots, and never served by the file viewer. If lost, re-authorize in Settings › Connections.
+
+## 4. Prompts
+
+Skills, guidelines, instructions and comments state current rules only: no case history, and no real people or events as examples. When an example is needed, invent a generic one.
+
+## 5. Security
+
+- The main service listens only on `127.0.0.1:4500`; phones and tablets pair over HTTPS on `4502`, and a paired device is your own device.
+- Cross-site requests, spoofed Host headers and `Origin: null` are rejected; unpaired devices get no data; pages cannot be framed by other sites.
+
+## 6. Development
+
+- Change code in a Git worktree, verify it on the staging instance (4510/4511), and merge back to `main` after the tests pass.
+- Background processes always start through `platform/bin/catbox-run.mjs`, are recorded under their chat, and are stopped when done.

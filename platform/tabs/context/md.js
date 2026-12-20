@@ -1,0 +1,80 @@
+// Markdown 渲染：「技能」页的文档和「关于」页（README）共用，用 marked（web/vendor/marked.umd.js，MIT；对话页也用这一份），按 GitHub 的写法（表格、任务列表、列表里缩进的代码块……）。
+// 不放行原始 HTML（照字面显示）；img 把图片地址换成能打开的（相对项目目录的走 /raw）。链接带 data-href，页面自己决定怎么打开。
+import '../../web/vendor/marked.umd.js';
+const { Marked } = globalThis.marked;
+
+export const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+export const safeHref = h => {
+  // 浏览器认网址时会去掉里面的 Tab、换行（java⇥script: 照样是 javascript:），判断前先照它的样子去掉
+  const s = String(h || '').replace(/[\u0000-\u0020\u007f]+/g, c => (/^ +$/.test(c) ? c : '')).trim();
+  if (!s) return '';
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^(?:https?|mailto|file):/i.test(s)) return '';
+  return s;
+};
+function parseAttrs(raw) {
+  const out = {};
+  for (const m of String(raw || '').matchAll(/\b([a-zA-Z][a-zA-Z0-9-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+    out[m[1].toLowerCase()] = m[2] ?? m[3] ?? '';
+  }
+  return out;
+}
+function renderGithubHtml(text, img) {
+  const s = String(text || '').trim();
+  const h1 = s.match(/^<h1\b[^>]*>\s*<img\s+([^>]+?)\/?\s*>\s*([^<]+?)\s*<\/h1>$/i);
+  if (h1) {
+    const a = parseAttrs(h1[1]);
+    const u = a.src ? safeHref(img(a.src)) : '';
+    const w = /^\d{1,3}$/.test(a.width || '') ? Number(a.width) : 0;
+    const logo = u ? `<img class="gh-logo" src="${esc(u)}" alt="${esc(a.alt || '')}"${w ? ` width="${w}"` : ''}>` : '';
+    return `<h1 class="gh-title">${logo}<span>${esc(h1[2].trim())}</span></h1>\n`;
+  }
+  const pic = s.match(/^<picture\b[^>]*>([\s\S]*?)<\/picture>$/i);
+  if (pic) {
+    let darkSrc = '', lightSrc = '', alt = '';
+    for (const m of pic[1].matchAll(/<source\s+([^>]+?)\/?\s*>/gi)) {
+      const a = parseAttrs(m[1]);
+      if (/prefers-color-scheme\s*:\s*dark/i.test(a.media || '') && a.srcset) darkSrc = a.srcset.trim().split(/\s+/)[0];
+    }
+    const imgM = pic[1].match(/<img\s+([^>]+?)\/?\s*>/i);
+    if (imgM) {
+      const a = parseAttrs(imgM[1]);
+      lightSrc = a.src || '';
+      alt = a.alt || '';
+    }
+    const lightUrl = lightSrc ? safeHref(img(lightSrc)) : '';
+    const darkUrl = darkSrc ? safeHref(img(darkSrc)) : '';
+    if (lightUrl) {
+      return `<figure class="gh-pic"><img class="gh-shot" src="${esc(lightUrl)}" data-light="${esc(lightUrl)}"${darkUrl ? ` data-dark="${esc(darkUrl)}"` : ''} alt="${esc(alt)}" loading="lazy"></figure>\n`;
+    }
+  }
+  return esc(text);
+}
+// 标题的锚点照 GitHub 的算法（小写、去标点、空格换 -，重名的后面加 -1、-2），README 里的目录链接 [安装](#安装) 才点得到；
+// id 前面加 md-，不跟页面自己的元素撞
+export const slug = text => String(text).trim().toLowerCase().replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, '').replace(/ /g, '-');
+const plainText = html => html.replace(/<[^>]*>/g, '').replace(/&(amp|lt|gt|quot|#39);/g, (_, e) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" }[e]));
+const make = (img = src => src, { github = false } = {}) => { const used = new Map(); return new Marked({
+  gfm: true,
+  renderer: {
+    heading({ tokens, depth }) {
+      const inner = this.parser.parseInline(tokens);
+      if (!github) return `<h${depth}>${inner}</h${depth}>\n`;
+      const base = slug(plainText(inner)), n = used.get(base) || 0;
+      used.set(base, n + 1);
+      return `<h${depth} id="md-${esc(n ? `${base}-${n}` : base)}">${inner}</h${depth}>\n`;
+    },
+    html({ text }) { return github ? renderGithubHtml(text, img) : esc(text); },
+    image({ href, title, text }) {
+      const u = safeHref(img(href));
+      return u ? `<img src="${esc(u)}" alt="${esc(text)}"${title ? ` title="${esc(title)}"` : ''} loading="lazy">` : esc(text || '');
+    },
+    link({ href, title, tokens }) {
+      const label = this.parser.parseInline(tokens);
+      const u = safeHref(href);
+      return u ? `<a href="${esc(u)}" data-href="${esc(u)}"${title ? ` title="${esc(title)}"` : ''}>${label}</a>` : label;
+    },
+  },
+}); };
+const plain = make();
+export const md = (src, img, opts) => (img || opts?.github ? make(img || (x => x), opts) : plain).parse(String(src || ''));
+export const inline = src => plain.parseInline(String(src || ''));

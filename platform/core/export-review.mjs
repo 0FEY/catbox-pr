@@ -1,0 +1,60 @@
+// 导出测试的文件级检查（bin/export-review.mjs 用）：审的是导出到本机的那一份，只看会发出去的文件
+import { execFileSync } from 'node:child_process';
+import { existsSync, lstatSync, readdirSync, statSync } from 'node:fs';
+import path from 'node:path';
+
+// 会发出去的文件（相对仓库根，用 /）：有 .git 的按 Git 算（跟踪的加没忽略的新文件），没有的整个目录走一遍（跳过 .git）
+export function publishFiles(dir) {
+  if (existsSync(path.join(dir, '.git'))) {
+    const out = execFileSync('git', ['-C', dir, 'ls-files', '-co', '--exclude-standard', '-z'], { encoding: 'utf8', maxBuffer: 256 << 20, windowsHide: true });
+    return out.split('\0').filter(Boolean).filter(f => existsSync(path.join(dir, f)));
+  }
+  const files = [];
+  const walk = (d, rel) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      if (!rel && e.name === '.git') continue;
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) walk(path.join(d, e.name), r);
+      else files.push(r);
+    }
+  };
+  walk(dir, '');
+  return files;
+}
+
+// 钥匙类文件名：令牌、私钥、签名钥匙、口令、.env
+const KEY = /(^|[-_.])(access-)?token(s)?(\.json)?$|(^|[-_])key$|\.(keystore|jks|p12|pfx|pem|key)$|^id_(rsa|ed25519|ecdsa)$|^\.env(\..+)?$|keystore\.pass$|^browser-extension-token$|^client_secret.*\.json$/i;
+// 数据库、视频原片、大模型
+const DATA = /\.(sqlite3?|db|sqlite3?-(wal|shm)|mp4|mov|mkv|m4v|avi|gguf|safetensors|ckpt|onnx)$/i;
+// 个人数据、本机运行态、签名钥匙所在的目录（只有占位的 .gitkeep 可以带）
+const DIRS = /(^|\/)(\.catbox|\.local|runtime|signing|node_modules|\.worktrees)\//;
+export const MAX_BYTES = 5 << 20;
+
+// 不该发出去的文件：回 [{ file, why }]
+export function badFiles(dir, files) {
+  const out = [];
+  for (const f of files) {
+    const name = f.split('/').pop();
+    let why = '';
+    if (DIRS.test(f) && name !== '.gitkeep') why = '个人数据或本机运行态目录';
+    else if (KEY.test(name)) why = '钥匙类文件';
+    else if (DATA.test(name)) why = '数据库、视频或模型';
+    else {
+      try { const st = lstatSync(path.join(dir, f)); if (!st.isSymbolicLink() && statSync(path.join(dir, f)).size > MAX_BYTES) why = '超过 5 MB'; } catch { /* 文件没了 */ }
+    }
+    if (why) out.push({ file: f, why });
+  }
+  return out;
+}
+
+// gitleaks 的结果去掉压缩过的第三方代码里的误报（generic-api-key 在一行几千字的 vendor 文件里常把变量名当密钥）
+export function realLeaks(list, publish) {
+  const keep = new Set(publish);
+  return (Array.isArray(list) ? list : []).filter(x => {
+    const f = String(x.File || '').split(path.sep).join('/');
+    const rel = [...keep].find(p => f === p || f.endsWith(`/${p}`));
+    if (!rel) return false;
+    if (x.RuleID === 'generic-api-key' && /(^|\/)vendor\/|\.min\.js$/.test(rel)) return false;
+    return true;
+  }).map(x => ({ file: String(x.File), line: x.StartLine, rule: x.RuleID }));
+}

@@ -1,0 +1,528 @@
+// 对话树：一段对话是一个目录，目录里的 .catbox/chat.json 标出它是一段对话（{ id, template?, name?, backup? }）。
+// 一段对话只来自一个模板（templates/<名>/template.json），页（tabs）和服务（services）跟着模板走、固定不拼：
+//   tabs: [{ id?, name, url 或 file, empty?, keep?, mobile? }]
+//   services: [{ name, command?, cwd?, port, idle?, auto? }]（有 command 和 port 默认按需起停，闲 idle 分钟睡）
+//   requires: 需要的上级模板编号（不写放哪都行）
+//   requiresTemplates: 代码里要用到的别的模板编号（没装齐就不能用这个模板建对话）
+//   suggests: 推荐的下级模板编号（排在「+ 新对话」最前面）
+//   childrenIn: 下级对话建在哪个子目录（如自媒体的 videos）
+//   limit: 同一个上级里最多几份（1 = 只能有一份；不写或 0 不限）
+//   dirs: 新建时自动创建的子目录（如视频的 sources/drafts/project/final）
+// 界面地址里的 {dir}、{name} 换成这个对话的目录和名字（网址编码），{up} 换成上级目录地址（/raw/<上级编号>），
+// {template} 换成模板目录，{data} 换成 <对话目录>/.catbox/tabs/<页编号>。
+// 直接子目录和 childrenIn 那个子目录里带 .catbox/chat.json的自动挂为下级，层数不限（树最多展开 8 层）。
+// 最上面一层记在数据目录的 roots.json：[{ id, dir }]；平台自己（猫窝）永远排第一：目录是 chats/猫窝（个人数据），清单在平台代码的 catbox.json（self.manifest）。
+// 编号是一路的 id 用点连起来（life.reading），对话、文件、服务都按它认。
+import { statSync } from 'node:fs';
+import { mkdir, readdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { readJson, writeJson } from '../lib/agent/jsonfile.mjs';
+import { execShell } from '../lib/os.mjs';
+import { backupSkipsName } from './snapshot-plan.mjs';
+import { ensureChatAgents } from './chat-agents.mjs';
+
+const PART = /^[\p{L}\p{N}_-]{1,60}$/u;
+// 左栏图标动法（iconMotion）：不写 = wobble；写预设名（wobble / bounce / tilt / none）；或分层 { layers: [{ src }, { src, motion, origin?, clip? }] }
+export const ICON_PRESETS = ['wobble', 'bounce', 'tilt', 'none'];
+const PART_MOTIONS = ['shake', 'wobble', 'bounce', 'tilt'];
+const layerUrls = (raw, iconUrl, dir = '') => (raw && typeof raw === 'object' && Array.isArray(raw.layers)
+  ? { ...raw, layers: raw.layers.map(l => {
+    if (!l || typeof l.src !== 'string' || /^(?:\/|https?:|data:)/i.test(l.src)) return l;
+    let v = 0; try { v = dir ? Math.round(statSync(path.join(dir, l.src)).mtimeMs) : 0; } catch { /* 没有就不带 */ }
+    return { ...l, src: `${iconUrl}/${l.src.split('/').map(encodeURIComponent).join('/')}${v ? `?v=${v}` : ''}` };
+  }) }
+  : raw);
+export function normIconMotion(raw, resolve = s => s) {
+  if (typeof raw === 'string') return ICON_PRESETS.includes(raw) ? raw : '';
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.layers)) return '';
+  const layers = raw.layers.slice(0, 4).filter(l => l && typeof l.src === 'string' && l.src.trim()).map(l => ({
+    src: resolve(l.src.trim()),
+    ...(PART_MOTIONS.includes(l.motion) ? { motion: l.motion } : {}),
+    ...(typeof l.origin === 'string' && /^-?[\d.]+% -?[\d.]+%$/.test(l.origin) ? { origin: l.origin } : {}),
+    ...(typeof l.clip === 'string' && /^polygon\([\d.%,\s-]+\)$/.test(l.clip) ? { clip: l.clip } : {}),
+  }));
+  return layers.length >= 2 && layers.some(l => l.motion) ? { layers } : '';
+}
+
+export const idOk = id => typeof id === 'string' && id.length <= 200 && id.split('.').every(p => PART.test(p));
+const untilde = d => (d === '~' || d.startsWith('~/') || d.startsWith('~\\') ? path.join(homedir(), d.slice(1)) : d);
+const isDir = d => stat(d).then(i => i.isDirectory(), () => false);
+const normList = v => (Array.isArray(v) ? v : (typeof v === 'string' && v.trim() ? [v] : [])).map(s => String(s || '').trim()).filter(Boolean);
+export const slug = name => String(name).trim().replace(/[^\p{L}\p{N}_-]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+
+const runList = (command, cwd) => new Promise(resolve => execShell(command, { cwd, timeout: 10000, maxBuffer: 4 << 20 }, (e, out) => { try { const j = JSON.parse(out); resolve(Array.isArray(j) ? j : []); } catch { resolve(null); } }));
+
+// 名字里的换行、Tab 这类控制字符压成一个空格：左栏不断行，Agent 在命令行里用路径也不出错
+// 看不见的字（零宽空格、BOM、改文字方向的控制符）去掉：名字只剩它们就是空的，留着会让左栏那一行看着是空白或倒过来；表情里连字用的 \u200d 留着
+const cleanName = name => String(name || '').replace(/[\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]+/g, '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/ {2,}/g, ' ').trim();
+// 名字变成目录名：Mac、Windows 都放得下（换电脑、从备份恢复到另一种系统也一样）——Windows 不收的字符换成 -，
+// 去掉开头的点（点开头的目录左栏不认）和结尾的点、空格，CON、NUL 这类 Windows 保留名和快照按名字排除的（依赖目录名、.log、视频后缀）后面补个 -
+// 目录名按字节截短：一个文件名各系统最多 255 字节（一个汉字 3 字节），还得给后面编号「 2」和 Windows 整条路径留地方；名字本身照旧整个记在 chat.json
+const DIR_BYTES = 120;
+const dirStem = name => {
+  let s = String(name || '').replace(/[<>:"\/\\|?*\u0000-\u001f]/g, '-').replace(/^[.\s]+/, '').replace(/[.\s]+$/, '');
+  if (Buffer.byteLength(s) > DIR_BYTES) { let cut = [...s]; while (Buffer.byteLength(cut.join('')) > DIR_BYTES) cut.pop(); s = cut.join('').replace(/[.\s]+$/, ''); }
+  return /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i.test(s) || backupSkipsName(s) ? `${s}-` : s;
+};
+
+export function createTree({ home, rootsFile = path.join(home, 'roots.json'), self, rootDir = '', chatsDir = '', skills = null, trash = path.join(homedir(), '.Trash'), listMs = 30000, onBroken = null, onNoTemplate = null }) {
+  const baseRoot = rootDir ? path.resolve(untilde(rootDir)) : '';
+  const resolveRoot = d => { const u = untilde(String(d || '')); return path.isAbsolute(u) || !baseRoot ? path.resolve(u) : path.resolve(baseRoot, u); };
+  const storeRoot = real => (baseRoot && (real === baseRoot || real.startsWith(baseRoot + path.sep)) ? path.relative(baseRoot, real).split(path.sep).join('/') : real);
+  const lists = new Map();
+  const dropList = dir => { for (const k of [...lists.keys()]) if (k.startsWith(`${dir}|`)) lists.delete(k); };
+  async function listed(command, dir) {
+    const key = `${dir}|${command}`, had = lists.get(key);
+    const fresh = () => { const job = runList(command, dir).then(items => { lists.set(key, { at: Date.now(), items: items || had?.items || [] }); return lists.get(key).items; }); lists.set(key, { ...(had || { at: 0, items: [] }), job }); return job; };
+    if (!had) return fresh();
+    if (had.job) return had.items.length || had.at ? had.items : had.job;
+    if (Date.now() - had.at > listMs) void fresh();
+    return had.items;
+  }
+  const manifestOf = dir => path.join(dir, 'catbox.json');
+  const chatFile = dir => path.join(dir, '.catbox', 'chat.json');
+  // chat.json 没有 = 不是对话（null）；有但读不懂（手改坏了）照样算对话，带 broken，先当空对话挂着、报给它，不从列表里消失
+  const reported = new Set();
+  const chatOf = async dir => {
+    const raw = await readFile(chatFile(dir), 'utf8').catch(() => null);
+    if (raw == null) return null;
+    let c = null, why = '';
+    try { c = JSON.parse(raw.replace(/^\uFEFF/, '')); } catch (e) { why = e.message; }
+    if (c && typeof c === 'object' && !Array.isArray(c)) { reported.delete(dir); return c; }
+    if (!reported.has(dir)) { reported.add(dir); try { onBroken?.({ dir, file: chatFile(dir), why: why || '不是一个对象' }); } catch {} }
+    return { broken: true };
+  };
+  const save = (file, value) => writeJson(file, value, { pretty: true, mode: 0o644 });
+  async function writeChat(dir, patch) {
+    const cur = await chatOf(dir);
+    // 坏了的不拿新内容整个盖掉（模板、图标这些就丢了）：先修好
+    if (cur?.broken) throw new Error('这段对话的 .catbox/chat.json 坏了，先修好再改');
+    const next = { ...(cur || {}), ...patch };
+    for (const [k, v] of Object.entries(next)) if (v === undefined || v === false || v === '') delete next[k];
+    await mkdir(path.join(dir, '.catbox'), { recursive: true });
+    await save(chatFile(dir), next);
+    return next;
+  }
+  const readOwn = async dir => { const m = await fixedOf(manifestOf(dir), {}, { check: v => v && typeof v === 'object' && !Array.isArray(v) }); return m; };
+  const read = async dir => { const m = await readJson(manifestOf(dir), null); return m && typeof m === 'object' && !Array.isArray(m) ? m : {}; };
+  // 要写回的清单（roots.json、catbox.json）：文件在但读不懂就停下，不拿只剩新的一条的清单盖掉它；读不懂也报一次（最上层的对话会从列表里不见）
+  const fixedOf = async (file, fallback, { check = null } = {}) => {
+    const raw = await readFile(file, 'utf8').catch(() => null);
+    if (raw == null) return fallback;
+    try {
+      const j = JSON.parse(raw.replace(/^\uFEFF/, ''));
+      if (check && !check(j)) throw new SyntaxError('invalid shape');
+      reported.delete(file);
+      return j;
+    } catch (e) {
+      if (!reported.has(file)) { reported.add(file); try { onBroken?.({ dir: path.dirname(file), file, why: e.message }); } catch {} }
+      throw new Error('对话清单文件（roots.json 或 catbox.json）坏了，先修好再改');
+    }
+  };
+  const roots = async () => { const list = await fixedOf(rootsFile, [], { check: Array.isArray }).catch(() => []); return [{ id: self.id, dir: self.dir }, ...list.filter(r => r && PART.test(r.id || '') && r.id !== self.id && typeof r.dir === 'string')]; };
+
+  // 单模板加载：每个对话只来自一个模板（templates/<id>/template.json），不再把多个应用拼在一起
+  function pickTemplateId(chatMeta, rawM) {
+    if (typeof chatMeta?.template === 'string' && chatMeta.template.trim()) return chatMeta.template.trim();
+    if (typeof rawM?.template === 'string' && rawM.template.trim()) return rawM.template.trim();
+    return '';
+  }
+
+  async function loadTemplate(templateId) {
+    let tplBase = {}, templateDir = '';
+    const skillFiles = [];
+    if (!skills) return { templateId, tplBase, templateDir, skillFiles };
+    const info = templateId
+      ? await skills.templateManifest?.(templateId).catch(() => null)
+      : null;
+    if (info) {
+      templateDir = info.dir;
+      if (info.skillMd) skillFiles.push(info.skillMd);
+      if (info.config) {
+        const { name: _sn, description: _sd, icon: _si, iconMotion: _sm, requiresSkills: _rs, ...rest } = info.config;
+        const expandStr = v => (typeof v === 'string' ? v.replace(/\{template\}/g, info.dir) : v);
+        const expandUrl = v => String(v).replace(/\{template\}/g, encodeURIComponent(info.dir));
+        const merged = { ...rest };
+        const rawTabs = Array.isArray(rest.tabs) ? rest.tabs : null;
+        if (rawTabs) {
+          merged.tabs = rawTabs.map(u => (u && typeof u === 'object'
+            ? { ...u, ...(u.url ? { url: expandUrl(u.url) } : {}), ...(u.file ? { file: expandStr(u.file) } : {}), ...(typeof u.empty === 'string' && u.empty ? { empty: path.resolve(info.dir, expandStr(u.empty)) } : {}) }
+            : u));
+        }
+        if (Array.isArray(rest.services)) {
+          merged.services = rest.services.map(s => (s && typeof s === 'object' ? { ...s, command: expandStr(s.command || ''), cwd: expandStr(s.cwd || '.') } : s));
+        }
+        for (const k of ['app', 'list', 'inventory', 'busy']) if (typeof rest[k] === 'string') merged[k] = expandStr(rest[k]);
+        if (rest.backup && typeof rest.backup === 'object') merged.backup = { ...rest.backup, ...(typeof rest.backup.command === 'string' ? { command: expandStr(rest.backup.command) } : {}) };
+        else if (typeof rest.backup === 'string') merged.backup = expandStr(rest.backup);
+        if (rest.test && typeof rest.test === 'object') merged.test = { ...rest.test, command: expandStr(rest.test.command || ''), cwd: expandStr(rest.test.cwd || info.dir) };
+        else if (typeof rest.test === 'string') merged.test = { command: expandStr(rest.test), cwd: info.dir };
+        if (info.icon) { merged.icon = info.icon; if (info.config.iconMotion !== undefined) merged.iconMotion = layerUrls(info.config.iconMotion, info.icon, info.dir); }
+        // 对话页欢迎卡片：模板的 welcome（几行「在这里能做什么」），没写就用模板的一句话说明；英文在 en 里
+        const en = info.config.en && typeof info.config.en === 'object' ? info.config.en : {};
+        const pickStr = (...v) => v.find(x => typeof x === 'string' && x.trim())?.trim() || '';
+        merged.welcome = { zh: pickStr(info.config.welcome, info.config.description), en: pickStr(en.welcome, en.description) };
+        tplBase = merged;
+      } else if (info.icon) {
+        tplBase = { icon: info.icon };
+      }
+    }
+    return { templateId, tplBase, templateDir, skillFiles };
+  }
+
+  async function expand(out, { id, dir, base, parent, depth, src, sameDir }) {
+    if (depth > 8 || out.some(n => n.id === id)) return;
+    // 猫窝的清单（catbox.json）跟着平台代码走，个人数据目录在 chats/ 下：self.manifest 指着它
+    const selfManifest = id === self.id && self.manifest;
+    const own = sameDir ? {} : selfManifest ? await readJson(self.manifest, {}) : await read(dir), file = selfManifest ? self.manifest : manifestOf(dir);
+    // 清单里写的是默认端口；这一套换了端口（试用版、另起的一套）就照实际的报，「后台」看的才是自己这一套
+    if (selfManifest && self.ports && Array.isArray(own.services)) own.services = own.services.map(s => ({ ...s, port: self.ports[s.port] || s.port }));
+    const missing = !base.auto && !(await isDir(dir));
+    const chatMeta = missing ? null : await chatOf(dir);
+    const rawM = { ...base, ...own };
+    const templateId = pickTemplateId(chatMeta, rawM);
+    const { tplBase, templateDir, skillFiles } = await loadTemplate(templateId);
+    // 写着用某个模板、模板却不在了（改了名、删了、这台电脑没有）：照空对话显示，报一次，别悄悄把页面和技能都弄没
+    if (templateId && skills?.templateManifest && !templateDir && !missing) {
+      const key = `${dir}\n${templateId}`;
+      if (!reported.has(key)) { reported.add(key); try { onNoTemplate?.({ id, dir, template: templateId, name: chatMeta?.name || path.basename(dir) }); } catch {} }
+    }
+    const m = { ...tplBase, ...base, ...own, ...(chatMeta?.name ? { name: chatMeta.name } : {}), ...(typeof chatMeta?.icon === 'string' && chatMeta.icon.trim() ? { icon: chatMeta.icon.trim() } : {}), ...(chatMeta?.backup ? { backup: chatMeta.backup } : {}), ...(Array.isArray(chatMeta?.tabs) ? { tabs: [...(Array.isArray(tplBase.tabs) ? tplBase.tabs : []), ...chatMeta.tabs] } : {}) };
+    const name = String(m.name || (id === self.id && self.name) || (dir && !base.auto ? path.basename(dir) : '') || id.split('.').at(-1));   // 名字跟目录名一样时 chat.json 不写 name
+    const fill = (u, tabId = '') => u
+      .replace(/\{dir\}/g, encodeURIComponent(dir))
+      .replace(/\{name\}/g, encodeURIComponent(name))
+      .replace(/\{up\}/g, parent ? `/raw/${encodeURIComponent(parent)}` : '')
+      .replace(/\{template\}/g, encodeURIComponent(templateDir))
+      .replace(/\{data\}/g, tabId ? encodeURIComponent(path.join(dir, '.catbox', 'tabs', tabId)) : '');
+    const fillFile = (f, tabId = '') => String(f)
+      .replace(/\{data\}/g, tabId ? path.posix.join('.catbox', 'tabs', tabId) : '');   // 拼进网址的相对路径，Windows 上也得是 /
+    const resolveNodeIcon = raw => {
+      if (typeof raw !== 'string') return '';
+      const s = fill(raw.trim());
+      if (!s) return '';
+      if (/^(?:\/|https?:\/\/|data:)/i.test(s)) return s;
+      return `/raw/${encodeURIComponent(id)}/${s.split('/').map(encodeURIComponent).join('/')}`;
+    };
+    const icon = resolveNodeIcon(m.icon);
+    const ownIcon = (typeof own.icon === 'string' && own.icon.trim()) || (typeof chatMeta?.icon === 'string' && chatMeta.icon.trim()) || (typeof base.icon === 'string' && base.icon.trim());
+    const iconMotion = normIconMotion(own.iconMotion ?? base.iconMotion ?? (ownIcon ? undefined : tplBase.iconMotion), resolveNodeIcon);
+    const rawTabs = Array.isArray(m.tabs) ? m.tabs : [];
+    // 页编号不重样：两页同名（模板一页、chat.json 又加一页同名的）时后面的编号带 -2、-3，不然点哪个都只开第一页
+    const usedTab = new Set();
+    const tabs = rawTabs
+      .filter(u => u && u.name && (u.url || u.file))
+      .map(u => {
+        const want = typeof u.id === 'string' && u.id.trim() ? u.id.trim() : (slug(u.name) || 'tab');
+        let tid = want;
+        for (let k = 2; usedTab.has(tid); k++) tid = `${want}-${k}`;
+        usedTab.add(tid);
+        const fileRel = u.file ? fillFile(u.file, tid) : '';
+        return {
+          id: tid,
+          name: String(u.name),
+          ...(u.description ? { description: String(u.description) } : {}),
+          url: u.url ? fill(String(u.url), tid) : `/raw/${encodeURIComponent(id)}/${fileRel.split('/').map(encodeURIComponent).join('/')}`,
+          ...(u.keep ? { keep: true } : {}),
+          ...(u.mobile === false ? { mobile: false } : {}),
+          ...(u.file && typeof u.empty === 'string' && u.empty ? { emptyFile: path.resolve(dir, u.empty) } : {}),
+        };
+      });
+    const services = (Array.isArray(m.services) ? m.services : []).filter(s => s && s.name).map(s => ({
+      name: String(s.name),
+      command: String(s.command || ''),
+      cwd: path.resolve(dir, untilde(String(s.cwd || '.'))),
+      port: Number(s.port) || 0,
+      ...(s.auto === false ? { auto: false } : {}),
+      ...(s.idle !== undefined && Number.isFinite(Number(s.idle)) ? { idle: Number(s.idle) } : {}),
+    }));
+    const backup = typeof m.backup === 'string' && m.backup.trim() ? { command: m.backup.trim() } : (m.backup && typeof m.backup === 'object' ? m.backup : null);
+    const test = typeof m.test === 'string' && m.test.trim()
+      ? { command: m.test.trim(), cwd: dir }
+      : (m.test && typeof m.test === 'object' && m.test.command ? { command: String(m.test.command).trim(), cwd: path.resolve(dir, untilde(String(m.test.cwd || '.'))) } : null);
+    const childrenIn = String(m.childrenIn || '');
+    const suggests = normList(m.suggests);
+    if (!missing && templateId) void skills?.syncChatSkills?.(dir, templateId);
+    out.push({
+      id, name, dir, parent, depth, group: String(base.group || ''),
+      description: typeof m.description === 'string' ? m.description : '',
+      ...(m.welcome?.zh || m.welcome?.en ? { welcome: { zh: String(m.welcome.zh || ''), en: String(m.welcome.en || '') } } : {}),
+      icon, ...(iconMotion ? { iconMotion } : {}),
+      tabs,
+      services, template: templateId, templateDir, skillFiles,
+      missing, src, own: !sameDir,
+      childrenIn, suggests,
+      auto: !!base.auto, chat: !!chatMeta,
+      inventory: typeof m.inventory === 'string' ? m.inventory : '',
+      backup, test, app: typeof m.app === 'string' && m.app ? path.resolve(dir, m.app) : '',
+      busy: typeof m.busy === 'string' ? m.busy : '',
+    });
+    const kids = [...(Array.isArray(base.children) ? base.children.map(c => ({ c, src: { file: src.file, trail: [...src.trail, c?.id] } })) : []), ...(Array.isArray(own.children) ? own.children.map(c => ({ c, src: { file, trail: [c?.id] } })) : [])]
+      .filter(({ c }) => c && PART.test(c.id || ''))
+      .map(k => { const given = k.c.dir ? path.resolve(dir, untilde(String(k.c.dir))) : ''; return { ...k, dir: given && given !== dir ? given : path.join(dir, k.c.id) }; });
+    if (typeof m.list === 'string' && m.list.trim()) {
+      for (const c of await listed(m.list, dir)) {
+        if (!c || typeof c !== 'object' || !c.name) continue;
+        const part = PART.test(c.id || '') ? c.id : slug(c.name), cdir = path.resolve(dir, untilde(String(c.dir || part)));
+        if (!part || cdir === dir || kids.some(k => k.dir === cdir || k.c.id === part)) continue;
+        kids.push({ c: { ...c, id: part, name: String(c.name), auto: true }, src: null, dir: cdir });
+      }
+    }
+    // chat.json：直接子目录和 childrenIn 那个子目录里标了是对话的自动挂进来；按显示的名字排（改过名的跟着新名字走），数字按大小（第 2 期在第 10 期前面）
+    const fromAuto = kids.length;
+    for (const under of [...new Set([dir, ...(childrenIn ? [path.resolve(dir, untilde(childrenIn))] : [])])]) {
+      for (const e of (await readdir(under, { withFileTypes: true }).catch(() => [])).filter(e => e.isDirectory() && !e.name.startsWith('.')).sort((a, b) => a.name.localeCompare(b.name, 'zh', { numeric: true }))) {
+        const cdir = path.join(under, e.name);
+        if (kids.some(k => k.dir === cdir) || claimed.has(cdir)) continue;
+        const t = await chatOf(cdir);
+        if (!t) continue;
+        let part = PART.test(t.id || '') ? t.id : slug(e.name);
+        if (!part) continue;
+        const clash = kids.find(k => k.c.id === part);
+        if (clash) {
+          // 同一层两段编号一样（在访达里拷贝了对话文件夹，chat.json 跟着拷过去了）：上回就是这个编号的那段留着，另一段换个新编号写回它自己的 chat.json，两段都挂着、各是各的
+          const taken = new Set(kids.map(k => k.c.id)), fresh = d => { const b = slug(path.basename(d)) || 'chat'; let f = b, n = 1; while (taken.has(f)) f = `${b}-${++n}`; return f; };
+          if (clash.fromChat && known.get(`${id}.${part}`) === cdir) {
+            const other = fresh(clash.dir);
+            await writeChat(clash.dir, { id: other }).catch(() => {});
+            clash.c = { ...clash.c, id: other };
+          } else {
+            const mine = fresh(cdir);
+            if (!t.broken) await writeChat(cdir, { id: mine }).catch(() => {});
+            part = mine;
+          }
+        }
+        kids.push({ c: { id: part, name: typeof t.name === 'string' && t.name.trim() ? t.name.trim() : e.name, auto: true }, src: null, dir: cdir, fromChat: true });
+      }
+    }
+    kids.splice(fromAuto, Infinity, ...kids.slice(fromAuto).sort((a, b) => a.c.name.localeCompare(b.c.name, 'zh', { numeric: true })));
+    const order = Array.isArray(m.groups) ? m.groups.map(String) : [];
+    if (order.length) { const rank = k => { const i = order.indexOf(String(k.c.group || '')); return i < 0 ? order.length : i; }; kids.sort((a, b) => rank(a) - rank(b)); }
+    for (const { c, src: s, dir: cdir } of kids) await expand(out, { id: `${id}.${c.id}`, dir: cdir, base: c, parent: id, depth: depth + 1, src: s, sameDir: false });
+  }
+
+  let claimed = new Set();
+  // 上回列出来的各段在哪个目录（编号撞了时认哪段是原来的）
+  let known = new Map();
+  async function nodes() {
+    const out = [], rs = await roots();
+    claimed = new Set(rs.map(r => (r.id === self.id ? path.resolve(untilde(r.dir)) : resolveRoot(r.dir))));
+    for (const r of rs) await expand(out, { id: r.id, dir: r.id === self.id ? path.resolve(untilde(r.dir)) : resolveRoot(r.dir), base: {}, parent: '', depth: 0, src: { file: rootsFile, trail: [r.id] }, sameDir: false });
+    known = new Map(out.map(n => [n.id, n.dir]));
+    return out;
+  }
+  const find = async id => (idOk(id) ? (await nodes()).find(n => n.id === id) || null : null);
+  async function trail(id) { const all = await nodes(), out = []; for (let n = all.find(x => x.id === id); n; n = all.find(x => x.id === n.parent)) out.unshift(n); return out; }
+
+  const walk = (m, trail) => { let list = m.children ||= [], hit = null; for (const [i, part] of trail.entries()) { hit = list.find(c => c?.id === part); if (!hit) return null; if (i < trail.length - 1) list = hit.children ||= []; } return { list, hit }; };
+
+  // remote：配对的手机、平板来建的。它挑的目录只能在对话总目录或上级对话的目录里面，CatBox 以外的目录要在电脑上挑（不然登记成对话就能从 /raw 读到那里的文件）
+  // 解析目标路径最近已存在祖先目录的真实路径，堵住用目录内符号链接绕出边界
+  async function realTarget(p) {
+    let cur = path.resolve(p);
+    const tail = [];
+    while (true) {
+      const r = await realpath(cur).catch(() => null);
+      if (r) return tail.length ? path.join(r, ...tail) : r;
+      const up = path.dirname(cur);
+      if (up === cur) return path.resolve(p);
+      tail.unshift(path.basename(cur));
+      cur = up;
+    }
+  }
+  async function insideAny(real, tops) {
+    const resolved = await realTarget(real);
+    for (const t of tops.filter(Boolean)) {
+      const r = await realTarget(t);
+      if (resolved === r || resolved.startsWith(r + path.sep)) return true;
+    }
+    return false;
+  }
+  const farDir = () => Object.assign(new Error('CatBox 以外的目录只能在电脑上选'), { status: 403 });
+  // fresh(id)：目录是这次新建的（以前没有）时调，调用方据此记下「不接目录里以前的会话」——同一路径上归档掉的旧对话不能被新对话接回来
+  async function add({ parent = '', name, dir = '', group = '', id: want = '', template = '', plain = false, remote = false, fresh = null }) {
+    name = cleanName(name);
+    const tplId = String(template || '').trim();
+    const part = PART.test(want) ? want : slug(name);
+    if (!part) throw new Error('名字不能空');
+    const all = await nodes();
+    const p = parent ? all.find(n => n.id === parent) : null;
+    if (parent && !p) throw new Error('没有这个上级对话');
+    if (p && p.depth >= 8) throw new Error('层数太深了，不能再往下加');
+    let tplCfg = null;
+    if (tplId && skills) {
+      const info = await skills.templateManifest?.(tplId).catch(() => null);
+      tplCfg = info?.config || null;
+      // 没有这个模板（拼错、删了）：不悄悄建成空对话
+      if (!info && skills.templateManifest) throw new Error('没有这个模板');
+      if (tplCfg?.requires) {
+        const req = String(tplCfg.requires).trim();
+        if (!p || p.template !== req) {
+          const reqInfo = await skills.templateManifest?.(req).catch(() => null);
+          throw new Error(`模板「${tplCfg.name || tplId}」需要放在「${reqInfo?.config?.name || req}」下面`);
+        }
+      }
+      // 代码要用别的模板（如引用它的程序）：那个模板没装就建不了，不然建出来的对话页面起不来
+      const need = Array.isArray(tplCfg?.requiresTemplates) ? tplCfg.requiresTemplates.map(String) : [];
+      const lack = [];
+      for (const t of need) if (!(await skills.templateManifest?.(t).catch(() => null))) lack.push(t);
+      if (lack.length) throw new Error(`模板「${tplCfg.name || tplId}」还要装模板「${lack.join('、')}」才能用`);
+      if (Number(tplCfg?.limit) > 0) {
+        const count = all.filter(n => n.parent === (parent || '') && n.template === tplId).length;
+        if (count >= Number(tplCfg.limit)) throw new Error(`这里最多只能建 ${tplCfg.limit} 个「${tplCfg.name || tplId}」`);
+      }
+    }
+    if (!parent) {
+      // 没给目录：放在对话总目录下，目录名照名字起（跟下级对话同一套规矩），那里已经是对话了就往后编号
+      if (!dir && !chatsDir) throw new Error('最上层的对话要给目录');
+      let real = dir ? resolveRoot(dir) : path.join(chatsDir, dirStem(name) || part);
+      if (remote && dir && !(await insideAny(real, [chatsDir]))) throw farDir();
+      if (!dir) for (let i = 2; all.some(n => n.dir && path.resolve(n.dir) === real); i++) real = path.join(chatsDir, `${dirStem(name) || part} ${i}`);
+      const list = await fixedOf(rootsFile, []), rs = await roots();
+      if (all.some(n => n.dir && path.resolve(n.dir) === real)) throw new Error('这个目录已经是一段对话了，换个名字或目录');
+      let id = part; for (let i = 2; rs.some(r => r.id === id); i++) id = `${part}-${i}`;
+      await mkdir(real, { recursive: true });
+      await mkdir(path.join(real, '.catbox'), { recursive: true });
+      await ensureChatAgents(real, chatsDir, name);
+      await writeChat(real, { id, ...(name !== path.basename(real) ? { name } : {}), ...(tplId ? { template: tplId } : {}) });
+      if (Array.isArray(tplCfg?.dirs)) {
+        for (const sub of tplCfg.dirs) {
+          const subDir = path.resolve(real, String(sub || ''));
+          if (subDir.startsWith(real + path.sep)) await mkdir(subDir, { recursive: true });
+        }
+      }
+      if (tplId) await skills?.syncChatSkills?.(real, tplId);
+      await writeJson(rootsFile, [...(Array.isArray(list) ? list : []), { id, dir: storeRoot(real) }]);
+      return id;
+    }
+    let id = part; for (let i = 2; all.some(n => n.id === `${parent}.${id}`); i++) id = `${part}-${i}`;
+    const useChildrenIn = !plain && p.childrenIn && (p.suggests.length ? p.suggests.includes(tplId) : true);
+    // 目录名：斜杠冒号换成 -，去掉开头的点（点开头的目录左栏不认，建了就看不见）；那里已经是一段对话了就往后编号，不跟它共用一个目录
+    let real = dir ? path.resolve(p.dir, untilde(dir)) : '';
+    if (remote && real && !(await insideAny(real, [chatsDir, p.dir]))) throw farDir();
+    if (!real) {
+      const stem = dirStem(name) || part, under = path.join(p.dir, useChildrenIn ? p.childrenIn : '');
+      real = path.join(under, stem);
+      for (let i = 2; await chatOf(real); i++) real = path.join(under, `${stem} ${i}`);
+    } else if (real !== p.dir && all.some(n => n.dir && path.resolve(n.dir) === real)) throw new Error('这个目录已经是一段对话了');
+    const isNew = !(await stat(real).catch(() => null));
+    await mkdir(real, { recursive: true });
+    if (real === p.dir) throw new Error('下级对话要有自己的目录');
+    const rel = real.startsWith(p.dir + path.sep) ? path.relative(p.dir, real) : real;
+    await mkdir(path.join(real, '.catbox'), { recursive: true });
+    await ensureChatAgents(real, chatsDir, name);
+    if (!dir) await writeChat(real, { id, ...(name !== path.basename(real) ? { name } : {}), ...(tplId ? { template: tplId } : {}) });
+    else if (tplId) await writeChat(real, { id, ...(name !== path.basename(real) ? { name } : {}), template: tplId });
+    if (Array.isArray(tplCfg?.dirs)) {
+      for (const sub of tplCfg.dirs) {
+        const subDir = path.resolve(real, String(sub || ''));
+        if (subDir.startsWith(real + path.sep)) await mkdir(subDir, { recursive: true });
+      }
+    }
+    if (tplId) await skills?.syncChatSkills?.(real, tplId);
+    const found = !dir && [p.dir, ...(p.childrenIn ? [path.resolve(p.dir, untilde(p.childrenIn))] : [])].includes(path.dirname(real));
+    await mkdir(p.dir, { recursive: true });
+    const own = await readOwn(p.dir);
+    if (!found || group) {
+      (own.children ||= []).push({ id, name, dir: rel, ...(group ? { group } : {}) });
+      await save(manifestOf(p.dir), own);
+    }
+    dropList(p.dir);
+    if (isNew) await fresh?.(`${parent}.${id}`);
+    return `${parent}.${id}`;
+  }
+
+  async function remove(id, { into = trash } = {}) {
+    const all = await nodes(), n = all.find(x => x.id === id);
+    if (!n) throw new Error('没有这段对话');
+    if (id === self.id) throw new Error('平台自己删不掉');
+    const ids = all.filter(x => x.id === id || x.id.startsWith(`${id}.`)).map(x => x.id);
+    if (!n.parent) { const list = await fixedOf(rootsFile, []), item = list.find(r => r?.id === id); await writeJson(rootsFile, list.filter(r => r?.id !== id)); return { ids, trashed: '', from: n.dir, undo: { kind: 'root', item: item || null, index: list.indexOf(item) } }; }
+    let undo = { kind: 'auto' };
+    if (!n.auto) {
+      const m = await fixedOf(n.src.file, {}), at = walk(m, n.src.trail);
+      if (!at?.hit) throw new Error('清单里找不到这一条');
+      undo = { kind: 'child', file: n.src.file, trail: n.src.trail, index: at.list.indexOf(at.hit), item: at.hit };
+      at.list.splice(at.list.indexOf(at.hit), 1);
+      await save(n.src.file, m);
+    }
+    const parentNode = all.find(x => x.id === n.parent);
+    const shared = all.some(x => !ids.includes(x.id) && (x.dir === n.dir || x.dir.startsWith(n.dir + path.sep)));
+    if (shared || !(await isDir(n.dir))) { if (parentNode) dropList(parentNode.dir); return { ids, trashed: '', from: n.dir, undo }; }
+    await mkdir(into, { recursive: true });
+    let to = path.join(into, path.basename(n.dir));
+    if (await stat(to).then(() => true, () => false)) to = path.join(into, `${path.basename(n.dir)} ${new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-')}`);
+    await rename(n.dir, to);
+    if (parentNode) dropList(parentNode.dir);
+    return { ids, trashed: to, from: n.dir, undo };
+  }
+
+  async function restore({ id = '', trashed = '', from = '', undo = null } = {}) {
+    // 只能有几份的模板（如直播）：归档以后又新建了一个，再恢复旧的就超了，两个抢同一个服务端口
+    if (trashed && id && skills?.templateManifest) {
+      const tplId = (await chatOf(trashed))?.template || '';
+      const cfg = tplId ? (await skills.templateManifest(tplId).catch(() => null))?.config : null;
+      if (Number(cfg?.limit) > 0) {
+        const up = id.includes('.') ? id.slice(0, id.lastIndexOf('.')) : '';
+        const count = (await nodes()).filter(n => n.parent === up && n.template === tplId).length;
+        if (count >= Number(cfg.limit)) throw new Error(`这里最多只能有 ${cfg.limit} 个「${cfg.name || tplId}」，先把现在那个归档再恢复这一个`);
+      }
+    }
+    if (trashed) {
+      if (await stat(from).then(() => true, () => false)) throw new Error('原来的位置已经有同名的目录了');
+      if (!(await isDir(trashed))) throw new Error('归档里的目录已经不在了');
+      await mkdir(path.dirname(from), { recursive: true });
+      await rename(trashed, from);
+    }
+    if (undo?.kind === 'root' && undo.item) {
+      const list = await fixedOf(rootsFile, []);
+      if (!list.some(r => r?.id === undo.item.id)) { list.splice(Math.max(0, Math.min(undo.index ?? list.length, list.length)), 0, undo.item); await writeJson(rootsFile, list); }
+    } else if (undo?.kind === 'child' && undo.item) {
+      const m = await fixedOf(undo.file, null);
+      if (!m) throw new Error('上级对话的清单已经不在了');
+      const up = undo.trail.slice(0, -1);
+      const parent = up.length ? walk(m, up)?.hit : m;
+      if (!parent) throw new Error('上级对话已经不在了');
+      const list = parent.children ||= [];
+      if (!list.some(c => c?.id === undo.item.id)) list.splice(Math.max(0, Math.min(undo.index ?? list.length, list.length)), 0, undo.item);
+      await save(undo.file, m);
+      dropList(path.dirname(undo.file));
+    }
+    if (from) dropList(path.dirname(from));
+  }
+
+  async function renameNode(id, name) {
+    const next = cleanName(name);
+    if (!next) throw new Error('名字不能空');
+    const all = await nodes(), n = all.find(x => x.id === id);
+    if (!n) throw new Error('没有这段对话');
+    if (id === self.id) throw new Error('平台自己不能改名');
+    if (!n.parent || n.auto) {
+      await mkdir(n.dir, { recursive: true });
+      if (await chatOf(n.dir)) await writeChat(n.dir, { name: next });
+      const own = await readOwn(n.dir);
+      if (own.name || !(await chatOf(n.dir))) await save(manifestOf(n.dir), { ...own, name: next });
+    } else {
+      const m = await fixedOf(n.src.file, {}), at = walk(m, n.src.trail);
+      if (!at?.hit) throw new Error('清单里找不到这一条');
+      at.hit.name = next;
+      await save(n.src.file, m);
+      if (await chatOf(n.dir)) await writeChat(n.dir, { name: next });
+      const own = await readOwn(n.dir);
+      if (own.name) await save(manifestOf(n.dir), { ...own, name: next });
+    }
+    const parentNode = n.parent ? all.find(x => x.id === n.parent) : null;
+    if (parentNode) dropList(parentNode.dir);
+    return { id, name: next };
+  }
+
+  // 建、删、恢复、改名排着队来：两边同时建同名的（手机电脑各点一下）各得一段，不挤进同一个目录、也不互相盖清单
+  let line = Promise.resolve();
+  const inLine = fn => (...a) => { const run = line.catch(() => {}).then(() => fn(...a)); line = run; return run; };
+  return {
+    nodes, find, trail, add: inLine(add), remove: inLine(remove), restore: inLine(restore), rename: inLine(renameNode),
+    writeChat, chatOf,
+    roots, rootsFile,
+  };
+}

@@ -1,0 +1,7 @@
+/* 等数据的加载动画（平台规矩：读的不是页面本地就有的信息，等的时候一律显示）。
+   用法：在要填数据的地方先放 <div class="cb-loading"></div>（行内小的加 inline），数据来了整个换掉；读完是空的再显示空白默认态。
+   和外壳、右栏等待页同一个样子：蜂蜜色的转圈（/loading.svg）。 */
+.cb-loading { display: flex; align-items: center; justify-content: center; min-height: 96px; }
+.cb-loading::before { content: ""; width: 26px; height: 26px; background: url(/loading.svg) center / contain no-repeat; }
+.cb-loading.inline { display: inline-flex; min-height: 0; vertical-align: middle; }
+.cb-loading.inline::before { width: 16px; height: 16px; }

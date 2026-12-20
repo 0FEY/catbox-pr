@@ -1,0 +1,110 @@
+{
+  "about": "猫窝调别家命令行当 Agent（往外的兼容）：每家怎么接、能做到哪些。改驱动时一起改这里；本机没装的 Agent 在猫窝里不显示；会说 ACP 的别家 Agent 在 platform/lib/agent/acp-agents.mjs 加一行就能接（看那里的注释），「系统 › 文档 › 简介」的「Agent 接入」表就是它。caps 的值：true 支持、false 不支持、\"partial\" 部分支持（看 notes）。",
+  "caps": {
+    "chat": "对话",
+    "resume": "续接",
+    "ask": "提问卡片",
+    "usage": "额度",
+    "effort": "强度",
+    "image": "生图",
+    "skills": "技能",
+    "mcp": "MCP"
+  },
+  "agents": [
+    {
+      "id": "claude",
+      "name": "Claude",
+      "cli": "claude",
+      "driver": "drivers/claude.mjs（stream-json）",
+      "status": "ok",
+      "tested": "2026-12-13",
+      "caps": {
+        "chat": true,
+        "resume": true,
+        "ask": true,
+        "usage": true,
+        "effort": true,
+        "image": false,
+        "skills": true,
+        "mcp": true
+      },
+      "notes": "额度靠 claude -p /usage；技能在 ~/.claude/skills，MCP 在 ~/.claude.json；不会生图，生图默认交给 Codex。"
+    },
+    {
+      "id": "codex",
+      "name": "Codex",
+      "cli": "codex",
+      "driver": "drivers/codex.mjs（app-server）",
+      "status": "ok",
+      "tested": "2026-12-13",
+      "caps": {
+        "chat": true,
+        "resume": true,
+        "ask": true,
+        "usage": true,
+        "effort": true,
+        "image": true,
+        "skills": true,
+        "mcp": true
+      },
+      "notes": "额度问 app-server 的 account/rateLimits/read；技能在 ~/.codex/skills，MCP 在 ~/.codex/config.toml 的 [mcp_servers.*]。"
+    },
+    {
+      "id": "antigravity",
+      "name": "Antigravity",
+      "cli": "agy",
+      "driver": "drivers/acp.mjs（agy acp）",
+      "status": "ok",
+      "tested": "2026-12-13",
+      "caps": {
+        "chat": true,
+        "resume": true,
+        "ask": "partial",
+        "usage": true,
+        "effort": true,
+        "image": true,
+        "skills": true,
+        "mcp": true
+      },
+      "notes": "提问只有要权限的卡片（ACP 没有选择题）；模型名带强度（gemini-4-neon-high），平台并成一个模型多档；续接用 session/load 会把历史重放一遍。"
+    },
+    {
+      "id": "goose",
+      "name": "Goose（本地）",
+      "cli": "goose",
+      "driver": "drivers/acp.mjs（goose acp + Ollama）",
+      "status": "ok",
+      "tested": "2026-12-13",
+      "caps": {
+        "chat": true,
+        "resume": true,
+        "ask": "partial",
+        "usage": false,
+        "effort": false,
+        "image": false,
+        "skills": false,
+        "mcp": false
+      },
+      "notes": "本地模型（Ollama），不花额度；不读技能目录；生图另有本地 Z-Image。"
+    },
+    {
+      "id": "codebuddy",
+      "name": "CodeBuddy（WorkBuddy）",
+      "cli": "codebuddy",
+      "driver": "drivers/acp.mjs（codebuddy --acp，见 acp-agents.mjs）",
+      "status": "ok",
+      "tested": "2026-12-13",
+      "caps": {
+        "chat": true,
+        "resume": true,
+        "ask": "partial",
+        "usage": false,
+        "effort": true,
+        "image": false,
+        "skills": "partial",
+        "mcp": "partial"
+      },
+      "notes": "npm i -g @tencent-ai/codebuddy-code，终端跑一次 codebuddy 再 /login（WorkBuddy App 登着不算）。已进 Agent 选单：模型现查（不花积分的 Hy4 flash 排第一，剩多少额度从它的会话记录里读），换模型、强度用 ACP 配置项（model、thought_level）；一次性的活用 codebuddy -p。积分和 WorkBuddy 共用。技能和 MCP 读它自己的目录，没跟猫窝同步。"
+    }
+  ]
+}

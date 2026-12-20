@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<script src="/i18n.js"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>测试详情</title>
+<link rel="stylesheet" href="dev.css">
+<link rel="stylesheet" href="/loading.css">
+<link rel="stylesheet" href="/theme.css" id="theme">
+<style>
+  body { padding: 14px 16px 20px; }
+  .run-sum { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 12px; font-size: 13px; }
+  .run-sec { margin: 14px 0 6px; font-size: 12px; font-weight: 600; color: var(--mute); white-space: nowrap; }
+  .run-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .run-list li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: baseline; padding: 7px 10px; font-size: 12.5px; }
+  .run-list li + li { border-top: 1px solid var(--line); }
+  .run-list .what { overflow-wrap: anywhere; }
+  .run-list .note { grid-column: 2 / -1; font-size: 11.5px; color: var(--mute); overflow-wrap: anywhere; white-space: pre-wrap; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--mute); align-self: center; }
+  .dot.ok { background: var(--ok); } .dot.bad { background: var(--bad); } .dot.warn { background: var(--honey); }
+</style>
+</head>
+<body>
+<main id="run"><div class="cb-loading"></div></main>
+<script type="module" src="run.js"></script>
+</body>
+</html>

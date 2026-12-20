@@ -1,0 +1,89 @@
+// 「简介 › 规范」：按继承顺序列出这段对话的 Agent 读到的规范（各级 AGENTS.md——对话目录根上的或 .catbox/ 里的、模板 SKILL.md、规范里点名的技能），能搜
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createContext } from '../core/context.mjs';
+import { createCatbox } from '../server.mjs';
+import { openBrowser } from './_browser.mjs';
+
+const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const browser = await openBrowser();
+test.after(() => browser?.close());
+
+async function fixture() {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-rules-'));
+  const root = path.join(top, 'root'), chats = path.join(root, 'chats'), life = path.join(chats, 'life'), trip = path.join(life, 'trip'), tpl = path.join(root, 'templates', 'trip'), skills = path.join(root, 'skills');
+  for (const d of [path.join(life, '.catbox'), path.join(trip, '.catbox'), tpl, path.join(skills, 'demo-skill')]) await mkdir(d, { recursive: true });
+  await writeFile(path.join(root, 'AGENTS.md'), '# 总规矩\n\n- 一律中文\n');
+  await writeFile(path.join(chats, 'AGENTS.md'), '# 对话共享\n\n做法见 skills/demo-skill。\n');
+  await symlink('AGENTS.md', path.join(chats, 'CLAUDE.md'));
+  await writeFile(path.join(life, 'AGENTS.md'), '# 生活\n\n## 规范\n\n- 周末不排事\n\n## 现状\n\n- 正常\n');
+  // 旅行自己是个代码仓库：根上的 AGENTS.md 是代码的，个人的那份在 .catbox/AGENTS.md
+  await mkdir(path.join(trip, '.git'));
+  await writeFile(path.join(trip, '.catbox', 'AGENTS.md'), '# 旅行\n\n## 规范\n\n- 住宿选近地铁的\n');
+  await writeFile(path.join(trip, 'AGENTS.md'), '# 旅行自己的规矩\n');
+  await writeFile(path.join(tpl, 'SKILL.md'), '# 旅行模板说明\n');
+  await writeFile(path.join(skills, 'demo-skill', 'SKILL.md'), '# 示例技能\n\n先量后改。\n');
+  return { top, root, chats, life, trip, tpl, skills };
+}
+
+test('规范接口：总目录 → 全部对话 → 上级 → 本级，软链同一份只算一次，.catbox/ 里的个人那份也算，带上点名的技能', async () => {
+  const f = await fixture();
+  try {
+    const nodes = [{ id: 'life', name: '生活', dir: f.life }, { id: 'life.trip', name: '旅行', dir: f.trip, templateDir: f.tpl }];
+    const tree = { trail: async id => (id === 'life.trip' ? nodes : nodes.slice(0, 1)) };
+    const ctx = createContext({ tree, chatsDir: f.chats, rootDir: f.root, skillsDir: f.skills });
+    const got = await ctx.rules('life.trip');
+    ctx.close();
+    assert.deepEqual(got.map(r => [r.level, r.kind]), [['总目录', 'agents'], ['全部对话', 'agents'], ['生活', 'agents'], ['旅行', 'agents'], ['旅行', 'template'], ['旅行', 'agents'], ['技能', 'skill']]);
+    assert.match(got.find(r => r.level === '生活').text, /周末不排事/);
+    assert.match(got.filter(r => r.level === '旅行').at(-1).text, /住宿选近地铁/, '代码仓库里的对话读 .catbox/AGENTS.md');
+    assert.equal(got.find(r => r.kind === 'skill').name, 'demo-skill');
+    // 猫窝：平台的 AGENTS.md 算它的模板说明
+    const plat2 = path.join(f.top, 'plat'), nest = path.join(f.chats, 'nest');
+    await mkdir(plat2, { recursive: true }); await mkdir(nest, { recursive: true });
+    await writeFile(path.join(plat2, 'AGENTS.md'), '# 平台约定\n');
+    const c2 = createContext({ tree: { trail: async () => [{ id: 'catbox', name: '猫窝', dir: nest }] }, chatsDir: f.chats, rootDir: f.root, skillsDir: f.skills, platformDir: plat2 });
+    const cat = await c2.rules('catbox'); c2.close();
+    assert.ok(cat.some(r => r.level === '猫窝' && /平台约定/.test(r.text)), '猫窝带上平台的 AGENTS.md');
+  } finally { await rm(f.top, { recursive: true, force: true }); }
+});
+
+test('简介里的「规范」页：等的时候转圈，按级列出，能搜', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+  const f = await fixture(), home = path.join(f.top, 'home');
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(f.life, '.catbox', 'chat.json'), JSON.stringify({ id: 'life', name: '生活' }));
+  await writeFile(path.join(home, 'roots.json'), JSON.stringify([{ id: 'life', dir: f.life }]));
+  const box = createCatbox({ home, selfDir: plat, chatsDir: f.chats, catboxDir: path.join(f.top, 'nest'), skillsDir: f.skills, templatesDir: path.join(f.root, 'templates'), agentOptions: { models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const page = await browser.newPage({ viewport: { width: 900, height: 900 } });
+  let release; const held = new Promise(r => { release = r; });
+  await page.route('**/api/context/rules*', async r => { await held; await r.continue(); });
+  try {
+    await page.goto(`http://127.0.0.1:${box.server.address().port}/raw/catbox/tabs/context/index.html?id=life&view=rules`);
+    await page.waitForSelector('#pane-rules:not([hidden]) #rules-list .cb-loading');
+    release();
+    await page.waitForSelector('#rules-list details');
+    const secs = await page.$$eval('#rules-list h2.sec', l => l.map(e => e.textContent));
+    assert.ok(secs.includes('全部对话') && secs.includes('生活') && secs.includes('技能'), `按级分组：${secs}`);
+    assert.ok(await page.$eval('#rules-list', e => e.textContent.includes('周末不排事')), '本级 AGENTS.md');
+    // 搜：只留对得上的，自动展开
+    await page.fill('#rules-q', '周末');
+    await page.waitForFunction(() => document.querySelectorAll('#rules-list details').length === 1);
+    assert.equal(await page.$eval('#rules-list details', e => e.open), true);
+    assert.match(await page.textContent('#rules-list details .md'), /周末不排事/);
+    await page.fill('#rules-q', '对不上的词');
+    await page.waitForSelector('#rules-list .empty');
+    // 外壳「系统」的子菜单里这一页叫「文档」（里面分简介、规范、文件）
+    await page.goto(`http://127.0.0.1:${box.server.address().port}/`);
+    await page.waitForSelector('.node[data-id="life"]');
+    await page.click('.node[data-id="life"] .name');
+    await page.click('[role="tab"]:has(.tlabel:text-is("系统"))');
+    await page.waitForFunction(() => [...document.querySelectorAll('.setnav')].some(n => n.offsetParent && n.querySelector('button')));
+    const items = await page.$$eval('.setnav', l => [...l.find(n => n.offsetParent).querySelectorAll('button')].map(e => e.textContent));
+    assert.ok(items.includes('文档') && !items.includes('简介'), `系统子菜单：${items}`);
+  } finally { await page.close(); box.server.close(); await rm(f.top, { recursive: true, force: true }); }
+});

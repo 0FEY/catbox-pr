@@ -1,0 +1,489 @@
+// 「系统 › 文档 › 简介」：这段对话的模板是什么（一句介绍）、有哪些页（一页一行）、专属的下级模板（一个一行，列出它的页）、
+// 本级文档（设计文档与对话的 AGENTS.md / .catbox/docs/）与文件视图；猫窝另有兼容总表（技能与工具移至「开发 › 依赖」）。
+// 文件一变外壳转发 context / tree 事件，原地重画（记住展开状态和正在看的文件）。
+const $ = id => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+import { md, slug } from './md.js';
+const id = new URLSearchParams(location.search).get('id') || 'catbox';
+const isDark = () => {
+  const cs = getComputedStyle(document.documentElement).colorScheme || '';
+  if (cs === 'dark') return true;
+  if (cs === 'light') return false;
+  return matchMedia('(prefers-color-scheme: dark)').matches;
+};
+function syncShots(root = document) {
+  const dark = isDark();
+  for (const img of root.querySelectorAll('img.gh-shot[data-light]')) {
+    const want = (dark && img.dataset.dark) ? img.dataset.dark : img.dataset.light;
+    if (want && img.getAttribute('src') !== want) img.setAttribute('src', want);
+  }
+}
+new BroadcastChannel('catbox-theme').onmessage = () => {
+  const link = $('theme');
+  link.onload = () => syncShots();
+  link.href = `/theme.css?t=${Date.now()}`;
+};
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => syncShots());
+window.addEventListener('load', () => syncShots());
+
+const EMPTY = { template: {}, tabs: [], subs: [], manage: false, readme: null };
+let levels = [], view = EMPTY, openDoc = null, readmeLang = '', editingReadme = false;
+let fileScopes = [], designDocs = [], curTab = ['files', 'rules'].includes(new URLSearchParams(location.search).get('view')) ? new URLSearchParams(location.search).get('view') : 'about';
+let curScope = '', curPath = '';
+const openState = new Map();
+const docName = rel => rel.replace(/\.(md|markdown|txt)$/i, '');
+function openPopupPage(title, url) {
+  if (window.parent && window.parent !== window) window.parent.postMessage({ catbox: 'popup', title, url }, '*');
+  else window.open(url, '_blank', 'noopener');
+}
+const openFilePopup = (title, absPath) => openPopupPage(title, `/raw/catbox/tabs/file/index.html?path=${encodeURIComponent(absPath)}`);
+// 入口里的链接：指向本级 docs/ 的在页内打开，外面的网址交给浏览器
+function wireLinks(box, level) {
+  // 反引号里写的 docs/ 路径，本级真有这份文档的也能点
+  for (const c of box.querySelectorAll('code')) {
+    const rel = c.textContent.replace(/^\.?\/?(\.catbox\/)?docs\//, '');
+    if (rel !== c.textContent && level.docs.some(d => d.rel === rel)) { c.classList.add('doclink'); c.onclick = () => void showDoc(level.index, rel); }
+  }
+  box.addEventListener('click', e => {
+    const a = e.target.closest('a[data-href]');
+    if (!a) return;
+    e.preventDefault();
+    const href = a.dataset.href;
+    if (/^https?:\/\//.test(href)) { window.open(href, '_blank'); return; }
+    const rel = href.replace(/^\.?\/?(\.catbox\/)?docs\//, '');
+    if (level.docs.some(d => d.rel === rel)) void showDoc(level.index, rel);
+  });
+}
+function chips(label, files, onOpen) {
+  const box = el('div', 'docs');
+  box.append(el('span', 'docs-k', label));
+  for (const f of files) { const c = el('button', 'chip', docName(f)); c.type = 'button'; c.translate = false; c.onclick = () => onOpen(f); box.append(c); }
+  return box;
+}
+// 「技能」页的卡片一律默认收起，点开过的在这一页里记住
+function card(key, open, summary, body, mark) {
+  const d = el('details', 'level');
+  if (mark) d.dataset.key = mark;
+  d.open = openState.has(key) ? openState.get(key) : open;
+  d.ontoggle = () => openState.set(key, d.open);
+  const sum = el('summary'); sum.append(...summary);
+  d.append(sum, body);
+  return d;
+}
+function drawDesignDocs() {
+  const box = $('design-docs');
+  if (!box) return;
+  box.textContent = '';
+  box.hidden = !designDocs.length;
+  if (!designDocs.length) return;
+  box.append(el('span', 'docs-k', '设计文档'));
+  for (const d of designDocs) {
+    const c = el('button', 'chip', d.label || d.name);
+    c.type = 'button'; c.translate = false; c.title = d.showPath || d.path;
+    c.onclick = () => openFilePopup(d.label || d.name, d.path);
+    box.append(c);
+  }
+}
+function drawLevels() {
+  const box = $('levels');
+  box.textContent = '';
+  for (const lv of levels.filter(l => l.own || id === 'catbox')) {
+    const name = el('span', 'lv-name', lv.name); name.title = lv.name; if (lv.id || lv.name !== '全部对话') name.translate = false;
+    // 放不下时省掉前面、露着最后几层（各级都叫 AGENTS.md，分得出是哪一级的是后面那段）
+    const p = el('span', 'lv-path tail'), pb = document.createElement('bdi'); pb.textContent = lv.path; p.append(pb); p.translate = false; p.title = lv.path;
+    const body = el('div', 'lv-body');
+    if (lv.exists && lv.text.trim()) { const m = el('div', 'md'); m.translate = false; m.innerHTML = md(lv.text); wireLinks(m, lv); body.append(m); }
+    else body.append(el('div', 'empty', '暂无'));
+    if (lv.docs.length) body.append(chips('文档', lv.docs.map(d => d.rel), rel => void showDoc(lv.index, rel)));
+    box.append(card(`lv:${lv.index}`, false, [name, p], body));
+  }
+}
+const mono = (t, cls = 'lv-path') => { const e = el('span', cls, t); e.translate = false; return e; };
+const icon = src => { const i = el('img', 'ic'); i.alt = ''; if (src) i.src = src; else i.hidden = true; return i; };
+// 系统页签每段对话都有，介绍里也列上
+const SYSTEM = { name: '系统', description: '设置、待办和定时、后台、Token、开发、简介' };
+// 上面：有 GitHub 同款 README（猫窝、自媒体、旅游等）时直接按 GitHub 排版渲染（含深浅色切换配图），否则显示精简模板头
+function resolveRel(baseDir, href) {
+  const [rel, hash] = String(href || '').split('#');
+  const normBase = String(baseDir || '').replace(/\\/g, '/');
+  const winDrive = /^([a-zA-Z]:)\/?(.*)$/.exec(normBase);
+  const prefix = winDrive ? `${winDrive[1]}/` : '/';
+  const parts = (winDrive ? winDrive[2] : normBase).split('/').filter(Boolean);
+  for (const seg of rel.replace(/\\/g, '/').split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') parts.pop();
+    else parts.push(seg);
+  }
+  return prefix + parts.join('/') + (hash ? `#${hash}` : '');
+}
+function drawReadme() {
+  const wrap = $('readme-wrap'), box = $('readme'), editBox = $('readme-edit');
+  const r = view.readme;
+  if (!r?.text) {
+    editingReadme = false;
+    wrap.hidden = true;
+    box.textContent = '';
+    $('head').hidden = false;
+    return;
+  }
+  $('head').hidden = true;
+  wrap.hidden = false;
+  $('readme-file').textContent = r.file || 'README.md';
+  const zhBtn = $('readme-zh'), enBtn = $('readme-en'), editBtn = $('readme-edit-btn');
+  const dual = Boolean(r.hasZh && r.hasEn);
+  zhBtn.hidden = !dual;
+  enBtn.hidden = !dual;
+  zhBtn.classList.toggle('active', r.lang === 'zh');
+  enBtn.classList.toggle('active', r.lang === 'en');
+  zhBtn.onclick = () => { if (r.lang !== 'zh') { editingReadme = false; readmeLang = 'zh'; void load(); } };
+  enBtn.onclick = () => { if (r.lang !== 'en') { editingReadme = false; readmeLang = 'en'; void load(); } };
+
+  const showEdit = on => {
+    editingReadme = on;
+    editBox.hidden = !on;
+    box.hidden = on;
+    editBtn.hidden = on;
+    $('readme-err').textContent = '';
+    if (on) {
+      const ta = $('readme-ta');
+      ta.value = r.text;
+      ta.focus();
+    }
+  };
+  editBtn.onclick = () => showEdit(true);
+  $('readme-cancel').onclick = () => showEdit(false);
+  const doSave = async () => {
+    const saveBtn = $('readme-save'), errEl = $('readme-err'), ta = $('readme-ta');
+    const text = ta.value;
+    if (!text.trim()) { errEl.textContent = window.catboxT?.('内容不能为空') || '内容不能为空'; return; }
+    saveBtn.disabled = true;
+    errEl.textContent = '';
+    try {
+      const res = await fetch('/api/about/readme', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' },
+        body: JSON.stringify({ id, lang: r.lang, text }),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok || !j?.ok) throw new Error(j?.error || '没存上，稍后再试');
+      view.readme = j.readme;
+      editingReadme = false;
+      drawReadme();
+    } catch (e) {
+      errEl.textContent = e?.message || '没存上，稍后再试';
+    } finally {
+      saveBtn.disabled = false;
+    }
+  };
+  $('readme-save').onclick = doSave;
+  $('readme-ta').onkeydown = e => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); void doSave(); }
+    else if (e.key === 'Escape') { e.preventDefault(); showEdit(false); }
+  };
+
+  showEdit(editingReadme);
+  const outside = u => /^([a-z][a-z0-9+.-]*:|\/|#)/i.test(u);
+  const imgUrl = src => (outside(src) ? src : `/api/about/asset?id=${encodeURIComponent(id)}&path=${encodeURIComponent(src.replace(/^\.\//, ''))}`);
+  box.innerHTML = md(r.text, imgUrl, { github: true });
+  syncShots(box);
+  box.onclick = e => {
+    const a = e.target.closest('a[data-href]');
+    if (!a) return;
+    e.preventDefault();
+    const href = a.dataset.href || '';
+    if (/^(https?|mailto):/i.test(href)) { window.open(href, '_blank', 'noopener'); return; }
+    const [clean0, hash = ''] = href.split('#'), clean = clean0.replace(/^\.\//, '');
+    // 页内目录（#安装）、指着自己这份 README 的锚点：滚到那个标题
+    if (!clean || (hash && clean === String(r.file || '').split(/[\\/]/).pop())) {
+      let h = ''; try { h = decodeURIComponent(hash); } catch { h = hash; }
+      (document.getElementById(`md-${h}`) || document.getElementById(`md-${slug(h)}`))?.scrollIntoView({ block: "start" });
+      return;
+    }
+    if (clean === 'README.md' && r.hasEn) { editingReadme = false; readmeLang = 'en'; void load(); return; }
+    if (clean === 'README.zh.md' && r.hasZh) { editingReadme = false; readmeLang = 'zh'; void load(); return; }
+    if (r.dir && clean) openFilePopup(a.textContent?.trim() || clean, resolveRel(r.dir, href));
+  };
+}
+function drawHead() {
+  const box = $('head');
+  box.textContent = '';
+  const t = view.template;
+  const top = el('div', 'about-top');
+  // 模板名、介绍、页面名和说明跟着界面语言换（template.json 的 en）；空对话的名字是用户自己起的，不换
+  const nm = el('b', 'about-name', t.name || ''); nm.title = t.name || ''; if (!t.id) nm.translate = false;
+  top.append(icon(t.icon), nm);
+  if (t.id && !view.manage) { const tag = el('span', 'tag', '模板'); top.append(tag); }
+  else if (!t.id) top.append(el('span', 'tag', '空对话'));
+  if (t.missing) top.append(el('span', 'tag bad', '没装'));
+  box.append(top);
+  if (t.dir) box.append(mono(t.dir, 'about-path'));
+  if (t.description) { const d = el('p', 'about-desc', t.description); if (!t.id) d.translate = false; box.append(d); }
+}
+// 页：这段对话的每一页一行，写干什么用
+function drawTabs() {
+  const box = $('tabs');
+  box.textContent = '';
+  for (const x of [...view.tabs, SYSTEM]) {
+    const r = el('div', 'row');
+    const nm = el('b', 'row-name', x.name);
+    const d = el('span', 'row-desc', x.description || '');
+    r.append(nm, d);
+    box.append(r);
+  }
+}
+// 下级模板：只挂在这个模板下面的（猫窝：能直接建的），一个一行，后面写它的页
+function drawSubs() {
+  const box = $('subs'), head = $('subs-head');
+  box.textContent = '';
+  box.hidden = head.hidden = !view.subs.length;
+  for (const x of view.subs) {
+    const r = el('div', 'row');
+    const nm = el('b', 'row-name', x.name);
+    const pages = el('span', 'row-desc');
+    x.tabs.forEach((p, i) => { if (i) pages.append(window.catboxLang === 'en' ? ', ' : '、'); pages.append(el('span', '', p)); });
+    r.append(icon(x.icon), nm, pages);
+    box.append(r);
+  }
+}
+function showText(name, text, onLink) {
+  $('doc-name').textContent = name;
+  $('doc-body').innerHTML = md(text);
+  $('doc-body').onclick = e => {
+    const a = e.target.closest('a[data-href]');
+    if (!a) return;
+    e.preventDefault();
+    if (/^https?:\/\//.test(a.dataset.href)) window.open(a.dataset.href, '_blank');
+    else onLink?.(a.dataset.href);
+  };
+  $('list').hidden = true; $('doc').hidden = false;
+  scrollTo(0, 0);
+}
+const closeDoc = () => { openDoc = null; $('doc').hidden = true; $('list').hidden = false; };
+async function showDoc(level, rel) {
+  // 新打开一份：先切到文档视图转圈，再去读（重读开着的那份不闪）
+  if (openDoc?.level !== level || openDoc?.rel !== rel) {
+    openDoc = { level, rel };
+    $('doc-name').textContent = rel.split('/').pop();
+    $('doc-body').onclick = null;
+    $('doc-body').replaceChildren(el('div', 'cb-loading'));
+    $('list').hidden = true; $('doc').hidden = false;
+    scrollTo(0, 0);
+  }
+  const j = await fetch(`/api/context/doc?${new URLSearchParams({ id, level: String(level), path: rel })}`).then(r => r.json()).catch(() => null);
+  if (openDoc?.level !== level || openDoc?.rel !== rel) return;
+  if (!j || j.error) { closeDoc(); return; }
+  showText(j.rel, j.text);
+}
+$('back').onclick = closeDoc;
+
+// 兼容：GET /api/compat。只在猫窝那层画两张总表
+let compat = null;
+const STATUS_NAME = { ok: '能用', warn: '能用有坑', untested: '没测', no: '不行' };
+const badge = (status, label, title = '') => { const b = el('span', `cb ${status}`, label); if (title) b.title = title; return b; };
+function drawCompat() {
+  const box = $('compat'), head = $('compat-head');
+  box.textContent = '';
+  const list = compat?.templates || [];
+  const show = view.manage && list.length;
+  box.hidden = head.hidden = !show;
+  if (!show) return;
+  // 模板 × 各家 App
+  const t1 = el('table', 'cbt grid');
+  const h1 = el('tr'); h1.append(el('th', '', '模板'));
+  for (const h of compat.hosts) { const th = el('th', '', h.name); th.translate = false; h1.append(th); }
+  t1.append(h1);
+  for (const a of list) {
+    const tr = el('tr'); const nm = el('td', '', a.name); nm.translate = false; tr.append(nm);
+    for (const h of a.hosts) { const td = el('td'); const b = badge(h.status, STATUS_NAME[h.status], [h.tested, h.issues].filter(Boolean).join(' · ')); td.append(b); tr.append(td); }
+    t1.append(tr);
+  }
+  const w1 = el('div', 'cbwrap'); w1.append(t1);
+  // 各家命令行 × 能力
+  const caps = Object.entries(compat.caps || {});
+  const t2 = el('table', 'cbt grid');
+  const h2 = el('tr'); h2.append(el('th', '', 'Agent'), el('th', '', '状态'));
+  for (const [, name] of caps) h2.append(el('th', '', name));
+  t2.append(h2);
+  for (const a of compat.agents) {
+    const tr = el('tr'); const nm = el('td', '', a.name); nm.translate = false; if (a.notes) nm.title = a.notes; tr.append(nm);
+    const st = el('td'); st.append(badge(a.status, STATUS_NAME[a.status] || a.status, a.tested || '')); tr.append(st);
+    for (const [k] of caps) { const v = a.caps?.[k]; tr.append(el('td', `cap ${v === true ? 'y' : v === 'partial' ? 'p' : v === false ? 'n' : 'u'}`, v === true ? '✓' : v === 'partial' ? '部分' : v === false ? '—' : '')); }
+    t2.append(tr);
+  }
+  const w2 = el('div', 'cbwrap'); w2.append(t2);
+  const notes = el('div', 'cbnotes');
+  for (const a of compat.agents) if (a.notes) { const n = el('div'); const b = el('b', '', a.name); b.translate = false; const tx = el('span', '', a.notes); tx.translate = false; n.append(b, tx); notes.append(n); }
+  w2.append(notes);
+  const pad = w => { const b = el('div', 'lv-body'); b.append(w); return b; };
+  box.append(card('cp:apps', false, [el('span', 'lv-name', '模板在各家 App 里')], pad(w1)), card('cp:agents', false, [el('span', 'lv-name', '猫窝接各家 Agent')], pad(w2)));
+}
+
+const DIR_SVG = '<svg class="fic dir" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.3l2 2H19.5A1.5 1.5 0 0 1 21 8.5v9A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z"/></svg>';
+const FILE_SVG = '<svg class="fic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg>';
+const fmtSize = n => {
+  n = Number(n) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
+  if (n < 1024 ** 3) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / 1024 ** 3).toFixed(2)} GB`;
+};
+const fmtDate = ms => {
+  const d = new Date(Number(ms) || 0);
+  if (!+d) return '';
+  return `${d.getMonth() + 1}/${String(d.getDate()).padStart(2, '0')}`;
+};
+function syncSubtabs() {
+  for (const b of document.querySelectorAll('#subtabs button')) {
+    b.setAttribute('aria-selected', String(b.dataset.tab === curTab));
+  }
+  $('pane-about').hidden = curTab !== 'about';
+  $('pane-files').hidden = curTab !== 'files';
+  $('pane-rules').hidden = curTab !== 'rules';
+}
+// 「规范」：这段对话的 Agent 读到的规范，按继承顺序一级一级列；每份折起来，点开看全文；搜的时候只留对得上的、自动展开
+let rules = null, rulesState = 'wait';
+const RULE_KIND = { agents: '规矩', template: '模板说明', skill: '做法' };
+async function loadRules() {
+  const j = await fetch(`/api/context/rules?id=${encodeURIComponent(id)}`).then(r => (r.ok ? r.json() : null)).catch(() => null);
+  rules = Array.isArray(j?.rules) ? j.rules : rules;
+  rulesState = j ? 'ok' : (rules ? 'ok' : 'fail');
+  drawRules();
+}
+function drawRules() {
+  const box = $('rules-list');
+  if (rulesState === 'wait') { box.replaceChildren(el('div', 'cb-loading')); return; }
+  if (rulesState === 'fail') { const f = el('div', 'empty', '没连上，稍后再试'); box.replaceChildren(f); return; }
+  const q = $('rules-q').value.trim().toLowerCase();
+  const shown = rules.filter(r => !q || r.text.toLowerCase().includes(q) || r.name.toLowerCase().includes(q));
+  box.textContent = '';
+  if (!shown.length) { box.append(el('div', 'empty', q ? '没有对上的规范' : '暂无')); return; }
+  let level = null;
+  for (const [i, r] of shown.entries()) {
+    if (r.level !== level) { level = r.level; const h = el('h2', 'sec', r.level); if (!['总目录', '全部对话', '技能'].includes(r.level)) h.translate = false; box.append(h); }
+    const kind = el('span', 'rule-kind', RULE_KIND[r.kind] || ''), name = mono(r.name, 'lv-name'), p = el('span', 'lv-path tail'), pb = document.createElement('bdi');
+    pb.textContent = r.path; p.append(pb); p.translate = false; p.title = r.path;
+    const body = el('div', 'lv-body'), m = el('div', 'md'); m.translate = false; m.innerHTML = md(r.text); body.append(m);
+    const d = card(`rule:${r.path}:${r.kind}`, false, [kind, name, p], body, `rule-${i}`);
+    if (q) d.open = true;
+    box.append(d);
+  }
+}
+$('rules-q').oninput = () => drawRules();
+function drawScopePills() {
+  const box = $('file-scopes');
+  box.textContent = '';
+  if (!fileScopes.length) return;
+  if (!fileScopes.some(s => s.key === curScope)) {
+    curScope = (fileScopes.find(s => s.exists) || fileScopes[0]).key;
+    curPath = '';
+  }
+  for (const s of fileScopes) {
+    const b = el('button', 'pill', s.name);
+    b.type = 'button'; b.setAttribute('role', 'tab'); b.dataset.scope = s.key;
+    b.setAttribute('aria-selected', String(s.key === curScope));
+    b.title = s.path;
+    b.onclick = () => { if (curScope === s.key && !curPath) return; curScope = s.key; curPath = ''; drawScopePills(); void loadFiles(); };
+    box.append(b);
+  }
+}
+function drawCrumbs(rootLabel, relPath) {
+  const box = $('file-crumbs');
+  box.textContent = '';
+  const rootBtn = el('button', 'crumb', rootLabel || '/');
+  rootBtn.type = 'button';
+  rootBtn.onclick = () => { curPath = ''; void loadFiles(); };
+  box.append(rootBtn);
+  const segs = String(relPath || '').split('/').filter(Boolean);
+  let acc = '';
+  for (const seg of segs) {
+    acc = acc ? `${acc}/${seg}` : seg;
+    const target = acc;
+    box.append(el('span', 'csep', '/'));
+    const b = el('button', 'crumb', seg);
+    b.type = 'button';
+    b.onclick = () => { curPath = target; void loadFiles(); };
+    box.append(b);
+  }
+}
+let fileSeq = 0, filesShown = '';
+// scopesState：wait 还没读完目录清单（转圈）、ok 读到了、fail 没读到（说没连上，不说「暂无文件」）
+let scopesState = 'wait';
+const filesFail = () => el('div', 'empty', '没连上，稍后再试');
+async function loadFiles() {
+  const seq = ++fileSeq;
+  const list = $('file-list');
+  if (scopesState === 'wait') { $('file-crumbs').textContent = ''; list.replaceChildren(el('div', 'cb-loading')); filesShown = ''; return; }
+  const sc = fileScopes.find(s => s.key === curScope);
+  if (!sc) { $('file-crumbs').textContent = ''; list.replaceChildren(scopesState === 'fail' ? filesFail() : el('div', 'empty', '暂无文件')); filesShown = ''; return; }
+  drawCrumbs(sc.path, curPath);
+  if (!sc.exists) { list.replaceChildren(el('div', 'empty', '暂无文件')); filesShown = ''; return; }
+  // 换了目录才转圈；同一目录收到事件重读时留着现在的，不闪
+  const key = `${curScope}\n${curPath}`;
+  if (key !== filesShown) list.replaceChildren(el('div', 'cb-loading'));
+  const qs = new URLSearchParams({ id, scope: curScope, ...(curPath ? { path: curPath } : {}) });
+  const j = await fetch(`/api/files?${qs}`, { cache: 'no-store' }).then(r => (r.ok ? r.json() : null)).catch(() => null);
+  if (seq !== fileSeq) return;
+  if (!j || !Array.isArray(j.entries)) { list.replaceChildren(filesFail()); filesShown = ''; return; }
+  filesShown = key;
+  drawCrumbs(j.root || sc.path, j.path || '');
+  if (!j.entries.length) { list.replaceChildren(el('div', 'empty', '空目录')); return; }
+  list.textContent = '';
+  for (const it of j.entries) {
+    const row = el('button', 'frow');
+    row.type = 'button';
+    row.insertAdjacentHTML('beforeend', it.dir ? DIR_SVG : FILE_SVG);
+    const nm = el('span', 'fname', it.name); nm.translate = false; nm.title = it.name;
+    const meta = el('span', 'fmeta'); meta.translate = false;
+    if (it.dir) meta.append(el('span', 'fchev', '›'));
+    else meta.append(el('span', '', fmtSize(it.size)), el('span', '', fmtDate(it.at)));
+    row.append(nm, meta);
+    row.onclick = () => {
+      if (it.dir) { curPath = it.rel; void loadFiles(); }
+      else openFilePopup(it.name, it.abs);
+    };
+    list.append(row);
+  }
+  if (j.more > 0) list.append(el('div', 'empty', `还有 ${j.more} 个没列出`));
+}
+for (const b of document.querySelectorAll('#subtabs button')) {
+  b.onclick = () => {
+    curTab = b.dataset.tab;
+    syncSubtabs();
+    if (curTab === 'files') { drawScopePills(); void loadFiles(); }
+    if (curTab === 'rules' && !rules) void loadRules();
+  };
+}
+
+let loading = false, loadAgain = false;
+async function load() {
+  if (loading) { loadAgain = true; return; }
+  loading = true;
+  try {
+    const wantLang = readmeLang || (window.catboxLang === 'en' ? 'en' : 'zh');
+    const [c, k, cp, fs] = await Promise.all([
+      fetch(`/api/context?id=${encodeURIComponent(id)}`).then(r => r.json()).catch(() => null),
+      fetch(`/api/skills/about?id=${encodeURIComponent(id)}&lang=${wantLang}`).then(r => r.json()).catch(() => null),
+      fetch('/api/compat').then(r => r.json()).catch(() => null),
+      fetch(`/api/files/scopes?id=${encodeURIComponent(id)}`).then(r => (r.ok ? r.json() : null)).catch(() => null),
+    ]);
+    compat = cp;
+    levels = Array.isArray(c?.levels) ? c.levels : [];
+    view = k && k.template ? k : EMPTY;
+    fileScopes = Array.isArray(fs?.scopes) ? fs.scopes : [];
+    scopesState = fs ? 'ok' : 'fail';
+    designDocs = Array.isArray(fs?.designDocs) ? fs.designDocs : [];
+    syncSubtabs();
+    drawHead(); drawReadme(); drawTabs(); drawSubs(); drawDesignDocs(); drawLevels(); drawCompat();
+    drawScopePills();
+    if (curTab === 'files') void loadFiles();
+    if (rules || curTab === 'rules') void loadRules();
+    if (openDoc) await showDoc(openDoc.level, openDoc.rel);
+  } finally {
+    loading = false;
+    if (loadAgain) { loadAgain = false; void load(); }
+  }
+}
+const onEvent = () => void load();
+if ('BroadcastChannel' in window && window.parent !== window) new BroadcastChannel('catbox-events').addEventListener('message', e => { if (['context', 'skills', 'tree'].includes(e.data?.topic)) onEvent(); });
+else if (typeof EventSource !== 'undefined') { const es = new EventSource('/api/events'); es.addEventListener('context', onEvent); es.addEventListener('skills', onEvent); es.addEventListener('tree', onEvent); }
+await load();

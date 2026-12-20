@@ -1,0 +1,163 @@
+// 「任务」页下半的定时任务：这段对话和下面各级对话的（猫窝看全部），按下级对话分组可收起；立即运行、暂停 / 恢复、去对话、看记录、删除。数据见 core/schedules.mjs
+// 删除一点就删，原处留一窄行「已删除 xxx · 撤销」；只记在这一页里，不管它的话下次打开就没了
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const post = async (u, data) => { const r = await fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify(data) }).catch(e => { throw e instanceof TypeError ? new Error('没连上，稍后再试') : e; }); const j = await r.json().catch(() => ({})); if (!r.ok || j?.error) throw new Error(j?.error || '没成功'); return j; };
+const getJson = u => fetch(u).then(r => (r.ok ? r.json() : null)).catch(() => null);
+const T = s => (window.catboxT ? window.catboxT(s) : s);
+const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+const pad2 = n => String(n).padStart(2, '0');
+export function whenText(w) {
+  let m;
+  if ((m = w.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/))) return `${+m[2]}月${+m[3]}日 ${m[4]}:${m[5]} 一次`;
+  if ((m = w.match(/^(\d+) (\d+) \* \* \*$/))) return `每天 ${pad2(m[2])}:${pad2(m[1])}`;
+  if ((m = w.match(/^(\d+) (\d+) \* \* ([0-7])$/))) return `每${WEEKDAYS[+m[3] % 7]} ${pad2(m[2])}:${pad2(m[1])}`;
+  // 工作日、周末、一周几天、每月几号：用户常定的这几种也写成话，别露 cron
+  if ((m = w.match(/^(\d+) (\d+) \* \* 1-5$/))) return `工作日 ${pad2(m[2])}:${pad2(m[1])}`;
+  if ((m = w.match(/^(\d+) (\d+) \* \* (?:0,6|6,0|6,7|6-7)$/))) return `周末 ${pad2(m[2])}:${pad2(m[1])}`;
+  if ((m = w.match(/^(\d+) (\d+) \* \* ([0-7](?:,[0-7])+)$/))) {
+    const days = [...new Set(m[3].split(',').map(d => +d % 7))].sort((x, y) => ((x + 6) % 7) - ((y + 6) % 7));
+    return `每${days.map(d => WEEKDAYS[d]).join('、')} ${pad2(m[2])}:${pad2(m[1])}`;
+  }
+  if ((m = w.match(/^(\d+) (\d+) ([1-9]|[12]\d|3[01]) \* \*$/))) return `每月 ${m[3]} 日 ${pad2(m[2])}:${pad2(m[1])}`;
+  if ((m = w.match(/^\*\/(\d+) \* \* \* \*$/))) return `每 ${m[1]} 分钟`;
+  if ((m = w.match(/^(\d+) \*\/(\d+) \* \* \*$/))) return `每 ${m[2]} 小时`;
+  if (/^\d+ \* \* \* \*$/.test(w)) return '每小时';
+  return w;
+}
+function atText(t) {
+  const d = new Date(t), day = new Date(d).setHours(0, 0, 0, 0), today = new Date().setHours(0, 0, 0, 0), hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  return day === today ? `今天 ${hm}` : day === today + 864e5 ? `明天 ${hm}` : day === today - 864e5 ? `昨天 ${hm}` : `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+}
+const foldKey = 'catbox-sched-fold';
+const readFold = () => { try { return JSON.parse(localStorage.getItem(foldKey) || '{}') || {}; } catch { return {}; } };
+const writeFold = f => { try { localStorage.setItem(foldKey, JSON.stringify(f)); } catch { /* 忽略 */ } };
+const go = id => { try { window.parent.postMessage({ catbox: 'go', id }, '*'); } catch { /* 单独打开时不跳 */ } };
+
+// 往 host 里画定时一节；返回 redraw（数据事件来了调它）
+export function mountSched(host, id) {
+  // gone：这一页里刚删的 { t, at }（at 是它在那段对话的定时里排第几），画成一窄行可以撤销
+  const logs = new Map(), gone = new Map();
+  let menuOf = '';
+  // 点别处或按 Esc 收起「管理」下拉
+  const shut = () => { if (!menuOf) return; menuOf = ''; void draw(); };
+  document.addEventListener('click', e => { if (!e.target.closest?.('.schedmenu')) shut(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') shut(); });
+  let names = new Map(), oops = '';
+  // 重画排队：正在画的时候又要画（点了按钮、服务那边说变了），等这一遍画完再画一遍，不同时画两遍叠出两份
+  let drawing = null, again = false;
+  function draw() {
+    if (drawing) { again = true; return drawing; }
+    drawing = (async () => { do { again = false; await drawOnce(); } while (again); })().finally(() => { drawing = null; });
+    return drawing;
+  }
+  async function drawOnce() {
+    const [j, tree] = await Promise.all([getJson(`/api/schedules?id=${encodeURIComponent(id)}`), names.size ? null : getJson('/api/tree')]);
+    if (tree?.nodes) names = new Map(tree.nodes.map(n => [n.id, n.name]));
+    host.textContent = '';
+    const head = el('div', 'gname');
+    head.append(el('span', '', '定时'));
+    if (j?.tasks?.length) head.append(el('small', '', String(j.tasks.length)));
+    host.append(head);
+    // 没做成的（比如配对的设备不能写命令）在这一节顶上说一句，不弹系统框
+    if (oops) host.append(el('div', 'empty schederr', oops));
+    if (!j) { host.append(el('div', 'empty', '读不到定时任务')); return; }
+    // 刚删的插回原来的位置（画成可以撤销的一窄行）；已经又有了的（别处加回来了）不再画
+    const tasks = j.tasks.slice();
+    for (const [key, g] of gone) {
+      if (tasks.some(t => `${t.owner}/${t.id}` === key)) { gone.delete(key); continue; }
+      let i = 0, k = 0;
+      while (i < tasks.length && (tasks[i].owner !== g.t.owner || k++ < g.at)) i++;
+      if (i === tasks.length) { const last = tasks.map(t => t.owner).lastIndexOf(g.t.owner); i = last < 0 ? tasks.length : last + 1; }
+      tasks.splice(i, 0, { ...g.t, gone: true });
+    }
+    if (!tasks.length) { host.append(el('div', 'empty', '还没有定时任务')); return; }
+    // 本层自己的在最上面，下一级每段对话一组（猫窝直属子对话按各自子对话名分，其它顶层对话按顶层分）
+    const groupOf = owner => (owner === id ? '' : owner.startsWith(`${id}.`) ? `${id}.${owner.slice(id.length + 1).split('.')[0]}` : owner.split('.')[0]);
+    const groups = new Map([['', []]]);
+    for (const t of tasks) { const g = groupOf(t.owner); if (!groups.has(g)) groups.set(g, []); groups.get(g).push(t); }
+    const folded = readFold();
+    for (const [g, list] of groups) {
+      let box = host;
+      if (g) {
+        const d = el('details', 'sgroup'); d.open = !folded[g];
+        const sum = el('summary'), nm = el('b', '', names.get(g) || list[0]?.ownerName || g); nm.translate = false;
+        sum.append(nm, el('small', '', String(list.filter(t => !t.gone).length)));
+        d.ontoggle = () => { const f = readFold(); if (d.open) delete f[g]; else f[g] = 1; writeFold(f); };
+        d.append(sum); host.append(d); box = d;
+      }
+      for (const t of list) (t.gone ? tomb : row)(t, box, g, j.tasks);
+    }
+  }
+  // 刚删的：一窄行「已删除 xxx」和「撤销」
+  function tomb(t, box) {
+    const key = `${t.owner}/${t.id}`, r = el('div', 'sched gone');
+    const nm = el('b', '', t.name); nm.translate = false;
+    const back = el('button', 'btn', '撤销'); back.type = 'button';
+    back.onclick = async () => {
+      back.disabled = true; oops = '';
+      try { await post('/api/schedules/save', { owner: t.owner, task: { id: t.id, name: t.name, when: t.when, prompt: t.prompt, command: t.command, until: t.until, off: t.off, at: gone.get(key)?.at } }); gone.delete(key); }
+      catch (err) { oops = T(err.message); }
+      await draw();
+    };
+    r.append(el('span', '', '已删除'), nm, back);
+    box.append(r);
+  }
+  function row(t, box, g, all = []) {
+    const key = `${t.owner}/${t.id}`;
+    const r = el('div', 'sched');
+    r.dataset.state = t.running ? 'run' : t.off ? 'off' : t.last && !t.last.ok ? 'bad' : 'on';
+    const what = el('div', 'what'), b = el('b', '', t.name), meta = el('small');
+    b.translate = false;
+    const owner = t.owner !== id && t.owner !== g ? el('span', '', t.ownerName) : null;
+    if (owner) { owner.translate = false; meta.append(owner); }
+    const bits = [t.ok ? whenText(t.when) : '时间写得不对', t.off ? '暂停了' : '', t.running ? `${t.prompt ? '正在对话里做' : '正在跑'}（${atText(t.runAt)} 开始）` : t.next ? `下次 ${atText(t.next)}` : !t.off ? '不再跑了' : '', t.last && !t.running ? `上次 ${atText(t.last.at)}` : ''];
+    for (const x of bits.filter(Boolean)) meta.append(el('span', '', x));
+    what.append(b, meta);
+    if (t.last?.summary && !t.running) { const s = el('p', `sum${/^⚠️/.test(t.last.summary) ? ' warn' : ''}`, T(t.last.summary)); s.translate = false; what.append(s); }
+    // 操作收进行尾一个「管理」下拉，不占一行
+    const acts = el('div', 'acts');
+    const toggle = el('button', 'btn more', '管理'); toggle.type = 'button';
+    toggle.setAttribute('aria-haspopup', 'menu'); toggle.setAttribute('aria-expanded', String(menuOf === key));
+    const menu = el('div', 'schedmenu'); menu.setAttribute('role', 'menu'); menu.hidden = menuOf !== key;
+    toggle.onclick = e => { e.stopPropagation(); menuOf = menuOf === key ? '' : key; void draw(); };
+    const act = (label, job, cls = '') => {
+      const x = el('button', cls, label); x.type = 'button'; x.setAttribute('role', 'menuitem');
+      x.onclick = async e => { e.stopPropagation(); x.disabled = true; oops = ''; let keep = false; try { keep = await job() === 'keep'; } catch (err) { oops = T(err.message); } if (!keep) menuOf = ''; await draw(); };
+      menu.append(x);
+    };
+    if (t.running) act('停', () => post('/api/schedules/stop', { owner: t.owner, id: t.id }));
+    else act('立即运行', async () => { await post('/api/schedules/run', { owner: t.owner, id: t.id }); logs.set(key, ''); });
+    act(t.off ? '恢复' : '暂停', () => post('/api/schedules/toggle', { owner: t.owner, id: t.id, off: !t.off }));
+    if (t.prompt) act('去对话', async () => go(t.owner));
+    else act(logs.has(key) ? '收起记录' : '记录', async () => { if (logs.has(key)) logs.delete(key); else logs.set(key, ''); });
+    // 删除一点就删，原处留一窄行能撤销
+    act('删除', async () => {
+      const at = all.filter(x => x.owner === t.owner).findIndex(x => x.id === t.id);
+      await post('/api/schedules/remove', { owner: t.owner, id: t.id });
+      gone.set(key, { t, at: Math.max(0, at) });
+    }, 'bad');
+    acts.append(toggle, menu);
+    if (!menu.hidden) requestAnimationFrame(() => { if (menu.getBoundingClientRect().bottom > innerHeight - 8) menu.classList.add('up'); });
+    r.append(el('span', 'lamp'), what, acts);
+    if (logs.has(key)) {
+      const wrap = el('div', 'schedlog'), pre = el('pre', 'schedpre'); pre.translate = false;
+      pre.append(el('span', 'cb-loading inline'));
+      getJson(`/api/schedules/log?owner=${encodeURIComponent(t.owner)}&id=${encodeURIComponent(t.id)}&run=${encodeURIComponent(logs.get(key))}`).then(res => {
+        if (!res) { pre.textContent = T('没连上，稍后再试'); return; }
+        if (res.runs?.length > 1) {
+          const s = el('select');
+          if (res.running) { const o = el('option', '', '正在跑'); o.value = res.run; s.append(o); }
+          for (const x of res.runs) { const o = el('option', '', `${T(atText(x.at))} ${x.ok ? '' : '✗ '}${x.summary ? T(x.summary) : ''}`.slice(0, 80)); o.value = x.log; s.append(o); }
+          s.value = res.run; s.onchange = () => { logs.set(key, s.value); void draw(); }; wrap.prepend(s);
+        }
+        pre.textContent = res.text || (res.running ? '' : T('还没跑过')); pre.scrollTop = pre.scrollHeight;
+      });
+      wrap.append(pre); r.append(wrap);
+    }
+    box.append(r);
+  }
+  // 数据回来之前先放转圈
+  host.replaceChildren(el('div', 'cb-loading'));
+  void draw();
+  return () => void draw();
+}

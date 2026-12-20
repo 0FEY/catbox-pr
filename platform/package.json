@@ -1,0 +1,16 @@
+{
+  "name": "catbox",
+  "private": true,
+  "description": "CatBox：本机的 Agent 工作台——对话是一棵树，每段对话套一个模板，随时换 Agent",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "start": "node bin/start.mjs",
+    "test": "node bin/test.mjs",
+    "test:push": "node bin/push-test.mjs",
+    "test:release": "node bin/release-test.mjs"
+  }
+}

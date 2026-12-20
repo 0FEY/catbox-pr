@@ -1,0 +1,41 @@
+// 收闲着的对话：没人看着、闲够了才收；后台还等着东西（后台命令、Monitor……）的不收，问不到当它在等
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { createAgentHost, MAX_IDLE } from '../lib/agent/host.mjs';
+import { IDLE_MS } from '../lib/term/service.mjs';
+
+test('收闲着的对话：默认最多留 3 个、闲满 10 分钟收', () => {
+  assert.equal(MAX_IDLE, 3);
+  assert.equal(IDLE_MS, 10 * 60000);
+});
+
+test('收闲着的对话：后台还在等的不收', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-sweep-'));
+  const closed = [];
+  const mk = (opts) => ({ kind: 'claude', id: () => '', async start() {}, async history() { return []; }, send() {}, answer() { return false; }, interrupt() {}, close() { closed.push(opts.cwd); } });
+  const host = createAgentHost({ runtimeDir: top, drivers: { claude: mk }, version: async () => '' });
+  try {
+    for (const id of ['等着', '闲着', '问不到']) await host.open(id, { cwd: path.join(top, id), spec: { agent: 'claude' } });
+    await new Promise(r => setTimeout(r, 5));
+    await host.sweep(1, async id => { if (id === '问不到') throw new Error('主服务没起来'); return id === '等着'; });
+    const left = host.list().map(s => s.id).sort();
+    assert.deepEqual(left, ['等着', '问不到'].sort());
+  } finally { host.closeAll(); await rm(top, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }); }
+});
+
+test('收闲着的对话：一口气点开很多段，没人看着的最多留 3 个热着，先收最早闲下来的；后台还在等的不收', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-sweep-'));
+  const mk = () => ({ kind: 'claude', id: () => '', async start() {}, async history() { return []; }, send() {}, answer() { return false; }, interrupt() {}, close() {} });
+  const host = createAgentHost({ runtimeDir: top, drivers: { claude: mk }, version: async () => '' });
+  try {
+    const ids = Array.from({ length: 8 }, (_, i) => `第${i + 1}段`);
+    for (const id of ids) { await host.open(id, { cwd: path.join(top, id), spec: { agent: 'claude' } }); await new Promise(r => setTimeout(r, 3)); }
+    // 都还没闲够 10 分钟；第 2 段后台还在等东西
+    await host.sweep(IDLE_MS, async id => id === '第2段');
+    const left = host.list().map(s => s.id).sort();
+    assert.deepEqual(left, ['第2段', ...ids.slice(-3)].sort(), '留最近的 3 段和后台在等的');
+  } finally { host.closeAll(); await rm(top, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }); }
+});

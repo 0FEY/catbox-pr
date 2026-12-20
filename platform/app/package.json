@@ -1,0 +1,16 @@
+{
+  "name": "catbox-app",
+  "productName": "CatBox",
+  "private": true,
+  "description": "CatBox 的桌面外壳（Electron，Mac 与 Windows 共用）：一个窗口装着 CatBox 的页面，服务由它带起来",
+  "type": "module",
+  "main": "main.mjs",
+  "scripts": {
+    "dev": "electron .",
+    "build": "../scripts/build-app.sh"
+  },
+  "devDependencies": {
+    "electron": "45.6.1",
+    "@electron/packager": "^20.3.1"
+  }
+}

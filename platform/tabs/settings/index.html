@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<script src="/i18n.js"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>设置</title>
+<link rel="stylesheet" href="settings.css">
+<link rel="stylesheet" href="/loading.css">
+<link rel="stylesheet" href="/theme.css" id="theme">
+</head>
+<body>
+<main>
+  <nav id="subtabs" class="subtabs" role="tablist" aria-label="设置">
+    <button type="button" role="tab" data-tab="general" aria-selected="true">通用</button>
+    <button type="button" role="tab" data-tab="agent" aria-selected="false">Agent</button>
+    <button type="button" role="tab" data-tab="conn" aria-selected="false">连接</button>
+    <button type="button" role="tab" data-tab="data" aria-selected="false">数据</button>
+  </nav>
+  <div id="pane-general" class="pane">
+    <div class="pref-row">
+      <section class="pref"><h2>皮肤</h2><div id="modes" class="pills" role="radiogroup" aria-label="皮肤"><div class="cb-loading"></div></div></section>
+      <section class="pref"><h2>语言</h2><div id="langs" class="pills" role="radiogroup" aria-label="语言"><div class="cb-loading"></div></div></section>
+      <section class="pref"><h2>存储</h2><div class="storerow"><b id="storage-size" class="storesize" translate="no"></b><button id="storage-open" type="button" class="pickbtn">查看</button></div></section>
+    </div>
+    <section id="sec-relaunch" hidden><h2>重启</h2><div class="storerow"><span class="mute" id="relaunch-hint">退出猫窝再自动打开，服务全部重起</span><button id="relaunch" type="button" class="pickbtn">重启猫窝</button></div><div class="storerow" id="relaunch-svc-row" hidden><span class="mute">电脑上的猫窝服务全部停掉再起来，App 不动</span><button id="relaunch-svc" type="button" class="pickbtn">重启服务</button></div></section>
+    <section id="sec-webdebug" hidden><h2>WebView 调试</h2><label class="winauto"><input id="webdebug" type="checkbox"><span>开启</span></label></section>
+  </div>
+  <div id="pane-agent" class="pane" hidden>
+    <section><h2>上下文窗口</h2><div class="winrow"><label class="winauto"><input id="winauto" type="checkbox"><span>默认</span></label><input id="windows" type="range" min="1" max="19" step="1" aria-label="上下文窗口"><output id="winval" translate="no"></output></div></section>
+    <section><h2>执行权限</h2><div class="winrow"><label class="winauto"><input id="askact" type="checkbox"><span>每步先问</span></label></div></section>
+    <section><h2>额度用完时</h2><div id="limit-modes" class="pills" role="radiogroup" aria-label="额度用完时"></div><div id="limit-backups" class="backups" hidden><ol id="limit-list" class="backlist" translate="no"></ol><button id="limit-pick" type="button" class="pickbtn">选备用模型</button></div></section>
+    <section><h2>对话模型</h2><div id="chat-models" class="agents"></div></section>
+    <section><h2>生图模型</h2><div id="image-models" class="agents"></div></section>
+  </div>
+  <div id="pane-data" class="pane" hidden>
+    <p class="bk-note">本地需要备份的数据</p>
+    <div id="bk-stats" class="bk-stats"></div>
+    <div id="bk-groups" class="bk-groups"></div>
+  </div>
+  <div id="pane-conn" class="pane" hidden>
+    <section id="sec-hosts" hidden><div class="sec-head"><h2>电脑</h2><span id="host-acts" class="sec-acts"></span></div><div id="hosts" class="int-list"><div class="cb-loading"></div></div></section>
+    <section id="sec-web" hidden><div class="sec-head"><h2>网页版</h2><span id="web-acts" class="sec-acts"></span></div><div id="web-access" class="int-list"><div class="cb-loading"></div></div></section>
+    <section id="sec-devices" hidden><div class="sec-head"><h2>设备</h2><span id="device-acts" class="sec-acts"></span></div><div id="devices" class="int-list"><div class="cb-loading"></div></div></section>
+    <section><h2>备份与仓库</h2><div id="integrations" class="int-list"></div></section>
+    <section><h2>账号</h2><div id="connections" class="int-list"></div></section>
+  </div>
+</main>
+<script src="/raw/catbox/lib/agent/model-picker.js"></script>
+<script type="module" src="settings.js"></script>
+</body>
+</html>

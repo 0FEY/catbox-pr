@@ -1,0 +1,413 @@
+// 定时任务：平台自己按时跑，不靠各家 Agent 应用自带的定时。右栏「定时」页列出来、新建、改、暂停、立即跑、看每次跑的记录。
+// 每个项目的任务写在它目录里的 .catbox/schedules.json：[{ id, name, when, prompt 或 command, agent, until, off }]
+//   when：五段 cron（分 时 日 月 周，本机时间，如 "30 5 * * *" 每天 5:30、"0 */3 * * *" 每 3 小时），或一次性的 "2026-12-13 11:50"
+//   prompt：交给这个项目的对话做的事；command：在项目目录里跑的一条 shell 命令
+//   until：这天以后不再跑（"2026-12-28"）；off：暂停
+// 跑的状态和每次的记录在数据目录 schedules/：state.json 记下次什么时候、正在跑的、最近几次；<项目>/<任务>/<时间>.log 是每次的输出（每个任务留最近 30 份）。
+// 交给对话的：到点往这个项目已有的那段对话里发一条（对话没开就打开、接着原来那段），Agent 在对话里做，结果就留在对话里；
+// 它最后一条回答的第一行当这次的结论，以 ⚠️ 开头的发系统通知。对话正开在 Claude 应用里、开不起来的，这次算失败并发通知。
+// 命令放到单独一组进程里跑，平台重启不打断；跑完把退出码写进文件，平台回来照样认得出结果。电脑睡着错过的，醒来 12 小时内补跑一次。
+import { closeSync } from 'node:fs';
+import { mkdir, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { readJson, writeJson } from '../lib/agent/jsonfile.mjs';
+import { slug } from './tree.mjs';
+import { createAlerts } from './alerts.mjs';
+import { alive, killTree, notify as osNotify, shellArgv, spawnCommand, withPath, openLog } from '../lib/os.mjs';
+
+const KEEP_LOGS = 30, KEEP_HISTORY = 20, LATE = 12 * 3600e3, LONGEST = 90 * 60e3, LOG_MAX = 100 * 1024 ** 2;
+const ONCE = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/;
+
+// cron 一段：* */n a-b a-b/n 和逗号列表
+function field(text, lo, hi) {
+  const out = new Set();
+  for (const part of String(text).split(',')) {
+    const m = part.match(/^(\*|(\d+)(?:-(\d+))?)(?:\/(\d+))?$/);
+    if (!m) return null;
+    let a = m[1] === '*' ? lo : Number(m[2]), b = m[1] === '*' ? hi : m[3] != null ? Number(m[3]) : m[4] ? hi : a;
+    const step = m[4] ? Number(m[4]) : 1;
+    if (a < lo || b > hi || a > b || step < 1) return null;
+    for (let x = a; x <= b; x += step) out.add(hi === 7 && x === 7 ? 0 : x);
+  }
+  return out;
+}
+export function parseWhen(when) {
+  const s = String(when || '').trim(), once = s.match(ONCE);
+  // 不存在的日子、时刻（13 月、2 月 30 号、25 点）不收，免得 Date 往后进位变成别的时间
+  if (once) { const d = new Date(+once[1], once[2] - 1, +once[3], +once[4], +once[5]); return d.getFullYear() === +once[1] && d.getMonth() === once[2] - 1 && d.getDate() === +once[3] && d.getHours() === +once[4] && d.getMinutes() === +once[5] ? { once: d.getTime() } : null; }
+  const f = s.split(/\s+/);
+  if (f.length !== 5) return null;
+  const [mi, h, d, mo, w] = [field(f[0], 0, 59), field(f[1], 0, 23), field(f[2], 1, 31), field(f[3], 1, 12), field(f[4], 0, 7)];
+  if (!mi || !h || !d || !mo || !w) return null;
+  return { mi, h, d, mo, w, anyD: f[2] === '*', anyW: f[4] === '*' };
+}
+// from 之后下一次该跑的时刻（毫秒）；没有了回 0
+export function nextAfter(when, from) {
+  const c = typeof when === 'string' ? parseWhen(when) : when;
+  if (!c) return 0;
+  if (c.once) return c.once > from ? c.once : 0;
+  // 按墙上的钟一格格往后找（借 UTC 记墙上的年月日时分，里面没有夏令时），对上了再换成真的时刻：
+  // 春天拨快跳过的那一小时里的（2:30）跑在跳过以后（3:30），不是整天跳过；秋天拨回重来的那一小时不跑两遍
+  const f = new Date(from), t = new Date(Date.UTC(f.getFullYear(), f.getMonth(), f.getDate(), f.getHours(), f.getMinutes() + 1));
+  const dayOk = x => (c.anyD || c.anyW ? c.d.has(x.getUTCDate()) && c.w.has(x.getUTCDay()) : c.d.has(x.getUTCDate()) || c.w.has(x.getUTCDay()));
+  for (let guard = 0; guard < 200000; guard++) {
+    if (!c.mo.has(t.getUTCMonth() + 1)) { t.setUTCMonth(t.getUTCMonth() + 1, 1); t.setUTCHours(0, 0, 0, 0); continue; }
+    if (!dayOk(t)) { t.setUTCDate(t.getUTCDate() + 1); t.setUTCHours(0, 0, 0, 0); continue; }
+    if (!c.h.has(t.getUTCHours())) { t.setUTCHours(t.getUTCHours() + 1, 0, 0, 0); continue; }
+    if (!c.mi.has(t.getUTCMinutes())) { t.setUTCMinutes(t.getUTCMinutes() + 1, 0, 0); continue; }
+    const real = new Date(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate(), t.getUTCHours(), t.getUTCMinutes()).getTime();
+    if (real > from) return real;
+    t.setUTCMinutes(t.getUTCMinutes() + 1, 0, 0);
+  }
+  return 0;
+}
+// until 那天（本机时间）过完了没有
+const realDay = s => { const m = String(s || '').match(/^(\d{4})-(\d{2})-(\d{2})$/); if (!m) return false; const d = new Date(+m[1], m[2] - 1, +m[3]); return d.getFullYear() === +m[1] && d.getMonth() === m[2] - 1 && d.getDate() === +m[3]; };
+const pastUntil = (until, now) => { const m = String(until || '').match(/^(\d{4})-(\d{2})-(\d{2})$/); return !!m && now >= new Date(+m[1], m[2] - 1, +m[3] + 1).getTime(); };
+const stamp = t => { const d = new Date(t), p = n => String(n).padStart(2, '0'); return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`; };
+// 输出里头一行像样的话（去掉终端颜色）当这次的结果
+// 日志只读开头和结尾一段：啰嗦的命令（rsync -v、ffmpeg 进度）一次能写几百 MB，整个读进主服务会撑爆内存，超过 2 GB 还直接读不了
+const LOG_EDGE = 256 * 1024;
+async function logEnds(file) {
+  const fh = await open(file, 'r').catch(() => null);
+  if (!fh) return { head: '', tail: '' };
+  try {
+    const size = (await fh.stat()).size;
+    const read = async (pos, len) => { const b = Buffer.alloc(len); const { bytesRead } = await fh.read(b, 0, len, pos); return b.subarray(0, bytesRead); };
+    if (size <= 2 * LOG_EDGE) { const all = (await read(0, size)).toString('utf8'); return { head: all, tail: all }; }
+    let tail = await read(size - LOG_EDGE, LOG_EDGE), i = 0;
+    while (i < 4 && (tail[i] & 0xc0) === 0x80) i++;   // 截在一个字中间：从下一个字开始
+    tail = tail.subarray(i);
+    return { head: (await read(0, LOG_EDGE)).toString('utf8'), tail: tail.toString('utf8') };
+  } finally { await fh.close(); }
+}
+const firstLine = text => String(text || '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').split('\n').map(s => s.trim()).find(Boolean)?.slice(0, 240) || '';
+// 命令出错时给人看的一句：认得出的原因直接说怎么办；不然挑报错那一行（Python 的最后一行、Node 的 Error: 那行），不露堆栈
+export function failLine(out) {
+  const lines = String(out || '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').split('\n').map(x => x.trim()).filter(Boolean);
+  const all = lines.join('\n');
+  if (/invalid_grant|Token has been expired or revoked|Google 授权失效/.test(all) || (/connections\/token/.test(all) && /HTTP(Error| Error)/.test(all))) return 'Google 授权过期了，去「设置 › 连接」重新授权';
+  const stack = /^(at |File "|Traceback|Node\.js v|\^+$|raise |return |[a-z_]+\s*=|with |\{|\}|file:\/\/)/;
+  const err = [...lines].reverse().find(x => /^(Uncaught )?([\w.]*(Error|Exception))(:|$)/.test(x));
+  const pick = err || [...lines].reverse().find(x => !stack.test(x)) || lines.at(-1) || '';
+  return pick.replace(/^(Uncaught )?(\w+\.)*(Error|Exception):\s*/, '').slice(0, 240);
+}
+
+// home：数据目录；tree：项目树；shell：怎么跑命令；notify(标题, 话)：要提醒用户时
+// chat：对话服务（server.mjs 给）：ensure(项目) 打开那段对话，term(接口, { method, id, body }) 调它的 /api/…
+// wake(项目)：开跑前叫醒它要的服务（服务按需起停，见 core/procs.mjs）
+// alerts：按时跑出错时报进对话（core/alerts.mjs）；不给就照 chat、notify 自己造一个
+// logMax：一次的输出最多多大，超了收掉（卡在循环里一直打印的命令不把硬盘写满）
+export function createSchedules({ home, tree, chat, wake = async () => {}, shell = shellArgv(), notify = osNotify, now = Date.now, onChange = null, alerts = null, logMax = LOG_MAX }) {
+  alerts ||= createAlerts({ chat, notify, now });
+  const root = path.join(home, 'schedules'), stateFile = path.join(root, 'state.json');
+  const fileOf = dir => path.join(dir, '.catbox', 'schedules.json');
+  const keyOf = (owner, id) => `${owner}/${id}`;
+  // 每一截只留字母数字和 _.-；全是点的（. 和 ..）也换掉，不然编号写成 .. 就跳出 schedules/
+  const dirOf = key => path.join(root, ...key.split('/').map(p => p.replace(/[^\p{L}\p{N}_.-]+/gu, '_').replace(/^\.+$/, m => '_'.repeat(m.length)) || '_'));
+  let queue = Promise.resolve();
+  // 改状态排着队来，不互相盖
+  const change = (fn, { emit = true } = {}) => (queue = queue.catch(() => {}).then(async () => { const st = (await readJson(stateFile, {})) || {}; const out = await fn(st); await writeJson(stateFile, st); if (emit) onChange?.(); return out; }));
+  // schedules.json 读不懂（手改、Agent 写坏了）：里面的任务一条都不会跑，报给这段对话修（同一份坏内容只报一次）；改动不拿新内容盖掉它
+  const told = new Map();
+  // 手写（Agent 照规矩写）漏了 id 的：照名字补一个（跟新建时一样，重名的加 -2、-3），不悄悄丢掉；界面上改任何一条时一起写回去
+  const withIds = list => {
+    const taken = new Set();
+    return list.map(t => {
+      const hasExplicit = typeof t.id === 'string' && t.id;
+      const stem = hasExplicit ? t.id : (slug(String(t.name || '')).toLowerCase() || 'task');
+      let id = stem;
+      for (let i = 2; taken.has(id); i++) id = `${stem}-${i}`;
+      taken.add(id);
+      return id === t.id ? t : { ...t, id };
+    });
+  };
+  async function readTasks(n) {
+    const file = fileOf(n.dir), raw = await readFile(file, 'utf8').catch(() => null);
+    if (raw == null) { told.delete(file); return { list: [], broken: '' }; }
+    let j, broken = '';
+    try { j = JSON.parse(raw.replace(/^\uFEFF/, '')); } catch (e) { broken = e.message; }
+    if (!broken && !Array.isArray(j)) broken = '最外层不是数组';
+    if (!broken) { told.delete(file); return { list: withIds(j.filter(t => t && typeof t === 'object' && (t.prompt || t.command))), broken: '' }; }
+    if (told.get(file) !== raw) {
+      told.set(file, raw);
+      alerts.report({ key: `schedules-json:${file}:${raw.length}`, to: n.id, toName: n.name, title: `${n.name} · 定时任务文件坏了`, text: [
+        `⚠️【这段对话的定时任务文件读不懂：${broken}】`, `文件：${file}`, '',
+        '平台发来的：这个文件读不懂，里面的定时任务一条都不会按时跑，「任务」页面上也看不到。照原来的意思把它修成一个数组（每条 { id, name, when, prompt 或 command, until?, off? }），修好就照常跑。第一行以 ⚠️ 开头回一句。'].join('\n') }).catch(() => {});
+    }
+    return { list: [], broken };
+  }
+  const tasksOf = async n => (await readTasks(n)).list;
+  const tasksToWrite = async n => { const r = await readTasks(n); if (r.broken) throw new Error('这段对话的定时任务文件坏了，先修好再改'); return r.list; };
+  const writeTasks = (n, list) => writeJson(fileOf(n.dir), list, { pretty: true, mode: 0o644 });
+
+  // 这个项目看得到的任务：自己的和下面所有子项目的（「平台」看全部）
+  async function scope(id) {
+    const all = await tree.nodes();
+    if (id === 'catbox') return all;
+    const me = all.find(n => n.id === id);
+    return me ? all.filter(n => n.id === id || n.id.startsWith(`${id}.`)) : [];
+  }
+  async function list(id) {
+    // 跑完了的先收进记录（试用版不按时跑，也靠这里收）
+    await check();
+    const st = (await readJson(stateFile, {})) || {}, out = [];
+    for (const n of await scope(id)) {
+      if (n.missing) continue;
+      for (const t of await tasksOf(n)) {
+        const s = st[keyOf(n.id, t.id)] || {};
+        out.push({ owner: n.id, ownerName: n.name, id: t.id, name: t.name || t.id, when: t.when, prompt: t.prompt || '', command: t.command || '', until: t.until || '', off: !!t.off, ok: !!parseWhen(t.when), next: t.off || pastUntil(t.until, now()) ? 0 : s.next || nextAfter(t.when, now()), running: !!s.run, runAt: s.run?.at || 0, last: s.history?.[0] || null });
+      }
+    }
+    return out;
+  }
+  async function find(owner, id) { const n = await tree.find(owner); if (!n) throw new Error('没有这段对话'); const t = (await tasksOf(n)).find(x => x.id === id); if (!t) throw new Error('没有这个定时任务'); return { n, t }; }
+
+  // 存、删排着队来：同时存几条、开关几条（手机电脑各点一下）不互相盖掉
+  let tasksQueue = Promise.resolve();
+  const tasksLine = fn => (...a) => (tasksQueue = tasksQueue.catch(() => {}).then(() => fn(...a)));
+  const save = tasksLine(saveNow), remove = tasksLine(removeNow);
+  // 存一条（新的没有 id：照名字起一个）；时间写得不对不收
+  async function saveNow(owner, task) {
+    const n = await tree.find(owner);
+    if (!n || n.missing) throw new Error('没有这段对话');
+    const name = String(task.name || '').replace(/\s+/g, ' ').trim().slice(0, 80), when = String(task.when || '').trim();
+    if (!name) throw new Error('名字是空的');
+    if (!parseWhen(when)) throw new Error('时间写得不对');
+    const prompt = String(task.prompt || '').trim(), command = String(task.command || '').trim();
+    if (!prompt === !command) throw new Error('要么交给 Agent 做一件事，要么跑一条命令');
+    const until = String(task.until || '');
+    if (until && !realDay(until)) throw new Error('截止日期写得不对');
+    const list = await tasksToWrite(n), had = list.find(x => x.id === task.id);
+    // 新写的、改了时间的：时间已经过了或永远到不了就说，免得存下一条永远不跑的（只开关、改名的旧任务不管）
+    if (!had || had.when !== when) {
+      if (!nextAfter(when, now())) throw new Error(parseWhen(when).once ? '这个时间已经过了' : '这个时间永远到不了');
+    }
+    if (until && (!had || had.until !== until) && pastUntil(until, now())) throw new Error('截止日期已经过了');
+    // 新建：编号照名字取；删了又恢复的带着原来的编号和位置（at）回来
+    const asked = typeof task.id === 'string' && /^(?!\.+$)[\w.-]{1,80}$/.test(task.id) ? task.id : '';
+    let id = had?.id || asked || slug(name).toLowerCase() || 'task';
+    if (!had && !asked) for (let i = 2; list.some(x => x.id === id); i++) id = `${slug(name).toLowerCase() || 'task'}-${i}`;
+    const row = { id, name, when, ...(prompt ? { prompt } : { command }), ...(until ? { until } : {}), ...(task.off ? { off: true } : {}) };
+    const at = Number.isInteger(task.at) ? Math.max(0, Math.min(task.at, list.length)) : list.length;
+    await writeTasks(n, had ? list.map(x => (x.id === id ? row : x)) : [...list.slice(0, at), row, ...list.slice(at)]);
+    // 改了时间、恢复了：下次从现在算
+    await change(st => { const s = st[keyOf(owner, id)]; if (s) { s.next = 0; s.when = ''; } });
+    return { id };
+  }
+  // 刚删的任务记 10 分钟（键 → 命令）：配对的设备删了带命令的任务，点「撤销」放回原样的命令也认
+  const removed = new Map();
+  async function removeNow(owner, id) {
+    const { n, t } = await find(owner, id);
+    if (t?.command) removed.set(keyOf(owner, id), { command: String(t.command).trim(), at: now() });
+    await stop(owner, id).catch(() => {});
+    await writeTasks(n, (await tasksToWrite(n)).filter(x => x.id !== id));
+    await change(st => { delete st[keyOf(owner, id)]; });
+    await rm(dirOf(keyOf(owner, id)), { recursive: true, force: true });
+  }
+  const toggle = tasksLine(async (owner, id, off) => {
+    const { t } = await find(owner, id);
+    return saveNow(owner, { ...t, off: !!off });
+  });
+
+  // 发进对话的那一条：第一行带任务名和时刻（认得出是哪一次），再写规矩
+  const said = (t, at) => { const d = new Date(at), p = x => String(x).padStart(2, '0'); return `【定时任务「${t.name || t.id}」${d.getMonth() + 1}月${d.getDate()}日 ${p(d.getHours())}:${p(d.getMinutes())}】`; };
+  // 按时跑的没人在旁边，不能问；用户手动点「运行」的人就在旁边看着，照平常对话做
+  const message = (t, at, timer = true) => [timer
+    ? `${said(t, at)}平台按时发来的，没有人在旁边等着：不要问问题、不要等人确认，照下面做完。`
+    : `${said(t, at)}用户手动点了运行，照下面做。`,
+  '做完时最后一条回答的第一行写一句话的结论；需要用户知道或决定的，这一行以 ⚠️ 开头（平台会发通知），没事就平平常常写一行。', '', t.prompt].join('\n');
+  // 按时跑的出错了：发进这段对话（Agent 看一眼日志回一句，左栏亮黄点，早上起来就看得到），发不进去就发进猫窝；系统通知也发一份。
+  // 手动点的不发：结果当场就看得到，也免得 Agent 修完重跑又错、来回发
+  async function report(n, t, summary, logFile = '') {
+    const text = [`⚠️【定时任务「${t?.name || t?.id}」按时跑出错了】${summary}`, ...(logFile ? [`日志：${logFile}`] : []), ...(t?.command ? [`命令（在 ${n?.dir} 里跑）：${t.command}`] : []), '',
+      '平台发来的，没有人在旁边等着：看日志查清原因；能直接修好的（比如路径、配置写错）修好再手动跑一次这条定时任务确认；修不了的写清楚要用户做什么。回答第一行写一句话结论，以 ⚠️ 开头。'].join('\n');
+    return alerts.report({ key: `schedule:${n?.id}:${t?.id}`, to: n?.id, toName: n?.name, title: `${n?.name || '?'} · ${t?.name || t?.id || '?'}`, text });
+  }
+  const record = async (key, entry) => change(st => { const s = (st[key] ||= {}); delete s.run; (s.history ||= []).unshift(entry); s.history.length = Math.min(s.history.length, KEEP_HISTORY); });
+
+  // 开跑。交给对话的：打开那段对话，把这一条发进去；命令：一组单独的进程，输出进日志，退出码写进文件
+  // timer：到点自动跑的（出错了要报进对话）；手动点的不带
+  async function start(owner, id, { timer = false } = {}) {
+    const { n, t } = await find(owner, id), key = keyOf(owner, id), at = now();
+    await wake(n.id).catch(() => {});
+    if (t.prompt) {
+      // 先在队列里原子占坑 s.run，避免两次并发触发同时通过检查、把同一条定时提示发两遍
+      const claimed = await change(st => {
+        if (st[key]?.run) return false;
+        (st[key] ||= {}).run = { talk: true, at, mark: said(t, at) };
+        return true;
+      }, { emit: false });
+      if (!claimed) return { running: true };
+      const fail = async why => { await record(key, { at, end: now(), ok: false, summary: why, talk: true }); if (timer) await report(n, t, why); else notify(`${n.name} · ${t.name || t.id}`, why); return { failed: why }; };
+      const r = chat ? await chat.ensure(n.id).catch(e => ({ ok: false, error: e.message })) : { ok: false, error: '对话服务没起来' };
+      if (!r.ok || r.kind !== 'chat') return fail(r.busy ? '这段对话正开在 Claude 应用里，没发进去' : `对话打不开：${r.error || r.kind || r.status || ''}`.replace(/：$/, ''));
+      const sent = await chat.term('agent/send', { method: 'POST', id: n.id, body: { text: message(t, at, timer) } }).catch(() => null);
+      if (!sent?.ok) return fail('没能发进对话');
+      onChange?.();
+      return { started: true };
+    }
+    const dir = dirOf(key);
+    await mkdir(dir, { recursive: true });
+    const name = stamp(at), log = path.join(dir, `${name}.log`), code = path.join(dir, `${name}.code`);
+    return change(async st => {
+      const s = (st[key] ||= {});
+      if (s.run && (s.run.talk || alive(s.run.pid))) return { running: true };
+      await writeFile(log, '');
+      // 同一秒里又跑一次：上一次留下的退出码不能算这一次的
+      await rm(code, { force: true });
+      const fd = openLog(log);
+      let child;
+      try {
+        const isCmd = /^cmd(\.exe)?$/i.test(path.basename(shell[0] || ''));
+        const cmdArgs = isCmd
+          ? ['/v:on', ...shell.slice(1), `(${String(t.command || '').replace(/\r?\n/g, ' & ')}) & echo !ERRORLEVEL! > "%CATBOX_CODE%"`]
+          : [...shell.slice(1), `( ${t.command}\n) ; echo $? > "$CATBOX_CODE"`];
+        child = spawnCommand(shell[0], cmdArgs, { cwd: n.dir, detached: true, stdio: ['ignore', fd, fd], env: { ...withPath(process.env), CATBOX_CODE: code, CATBOX_TASK: key } });
+      } finally {
+        try { closeSync(fd); } catch { /* ignore */ }
+      }
+      child.on('error', () => {});
+      child.unref();
+      s.run = { pid: child.pid, at, log: name, ...(timer ? { timer: true } : {}) };
+      return { started: true };
+    });
+  }
+  // 发进对话的那一次做完没有：对话里这一条后面，Agent 停下来了（不在干、不在等你）就算做完，最后一条回答的第一行当结论
+  async function talkDone(key, r) {
+    const owner = key.split('/')[0];
+    const res = await chat.term('agent/snapshot', { id: owner }).catch(() => null);
+    // 对话已经收掉了（没人看、闲了很久）：结果在对话记录里
+    if (res?.status === 404) return { ok: true, summary: '做完了，结果在对话里' };
+    const j = res?.ok ? await res.json().catch(() => null) : null;
+    if (!j) return null;
+    const items = j.items || [], from = items.map(x => x.k === 'me' && String(x.text || '').startsWith(r.mark)).lastIndexOf(true);
+    const after = from < 0 ? [] : items.slice(from + 1), answer = after.filter(x => x.k === 'ai' && x.text).pop();
+    const phase = (await chat.term('sessions').then(x => x.json()).catch(() => ({}))).sessions?.find(x => x.id === owner)?.phase;
+    if (phase === 'run' || phase === 'ask' || (!answer && now() - r.at < 60e3 && phase !== 'gone' && phase !== 'error')) return null;
+    if (phase === 'error' && !answer) return { ok: false, summary: `出错了：${firstLine(after.filter(x => x.k === 'note').pop()?.text || '')}`.replace(/：$/, '') };
+    return { ok: true, summary: firstLine(answer?.text) || '做完了，结果在对话里' };
+  }
+  async function stop(owner, id) {
+    const st0 = (await readJson(stateFile, {})) || {}, r0 = st0[keyOf(owner, id)]?.run;
+    if (r0?.talk) { await chat?.term('agent/stop', { method: 'POST', id: owner, body: {} }).catch(() => {}); await change(st => { const r = st[keyOf(owner, id)]?.run; if (r) r.stopped = true; }); }
+    await change(st => { const r = st[keyOf(owner, id)]?.run; if (r && alive(r.pid)) { killTree(r.pid, 'SIGTERM'); r.stopped = true; } });
+    await check();
+  }
+
+  // 正在跑的跑完了没有：跑完的记一笔，要提醒的发通知；太久的收掉
+  async function check() {
+    const done = [];
+    await change(async st => {
+      for (const [key, s] of Object.entries(st)) {
+        const r = s.run;
+        if (!r) continue;
+        if (r.talk) {
+          // 对话里的这一轮不替用户收掉：太久了只是不再等它
+          const got = r.stopped ? { ok: false, summary: '手动停了' } : now() - r.at > LONGEST ? { ok: true, summary: '过了 90 分钟还在做，不再等了，结果看对话' } : chat ? await talkDone(key, r) : null;
+          if (!got) continue;
+          (s.history ||= []).unshift({ at: r.at, end: now(), ...got, talk: true });
+          s.history.length = Math.min(s.history.length, KEEP_HISTORY);
+          delete s.run;
+          done.push({ key, summary: got.summary, alert: got.ok && /^⚠️/.test(got.summary) });
+          continue;
+        }
+        const dir = dirOf(key), codeText = await readFile(path.join(dir, `${r.log}.code`), 'utf8').catch(() => null);
+        if (codeText == null && alive(r.pid)) {
+          if (now() - r.at > LONGEST) { killTree(r.pid, 'SIGTERM'); r.stopped = true; r.late = true; }
+          else if (((await stat(path.join(dir, `${r.log}.log`)).catch(() => null))?.size || 0) > logMax) { killTree(r.pid, 'SIGTERM'); r.stopped = true; r.huge = true; }
+          continue;
+        }
+        const out = await logEnds(path.join(dir, `${r.log}.log`));
+        const exit = codeText == null ? -1 : Number(codeText.trim());
+        const summary = r.late ? '跑了太久，收掉了' : r.huge ? `输出太多（超过 ${Math.round(logMax / 1024 ** 2)} MB），收掉了` : r.stopped ? '手动停了' : exit === 0 ? firstLine(out.head) : `出错了：${failLine(out.tail)}`.replace(/：$/, '');
+        (s.history ||= []).unshift({ at: r.at, end: now(), ok: exit === 0 && !r.stopped, summary, log: r.log });
+        s.history.length = Math.min(s.history.length, KEEP_HISTORY);
+        delete s.run;
+        done.push({ key, summary, alert: exit === 0 && /^⚠️/.test(summary), failed: r.timer && (r.late || r.huge || (!r.stopped && exit !== 0)) ? path.join(dir, `${r.log}.log`) : '' });
+        // 旧的记录只留最近几份
+        const files = (await readdir(dir).catch(() => [])).filter(f => f.endsWith('.log')).sort().reverse();
+        for (const f of files.slice(KEEP_LOGS)) for (const ext of ['.log', '.code', '.prompt']) await rm(path.join(dir, f.replace(/\.log$/, ext)), { force: true });
+      }
+    }, { emit: false });
+    // 真有跑完的才说「变了」：页面收到会重新来取列表，取列表又会走到这里，每次都说就成了死循环
+    if (done.length) onChange?.();
+    for (const d of done.filter(x => x.failed)) {
+      const [owner, id] = d.key.split('/'), n = await tree.find(owner).catch(() => null), t = n && (await tasksOf(n)).find(x => x.id === id);
+      await report(n || { id: owner, name: owner }, t || { id }, d.summary, d.failed).catch(e => console.error(`定时任务出错没报出去：${e.message}`));
+    }
+    for (const d of done.filter(x => x.alert)) {
+      const [owner, id] = d.key.split('/'), n = await tree.find(owner).catch(() => null), t = n && (await tasksOf(n)).find(x => x.id === id);
+      notify(`${n?.name || owner} · ${t?.name || id}`, d.summary.replace(/^⚠️\s*/, ''));
+    }
+    return done;
+  }
+
+  // 到点的开跑：每个任务记着下次的时刻；改了时间的重算；错过太久（电脑关着）的不补
+  // seen：上一圈各对话定时任务的样子；Agent 或用户直接改了 schedules.json（不经接口）时，下一圈发现不一样就发事件，开着的页跟着更新
+  let seen = null;
+  async function tick() {
+    await check();
+    const due = [], now_ = [];
+    for (const n of await tree.nodes()) {
+      if (n.missing) continue;
+      const tasks = await tasksOf(n);
+      if (tasks.length) now_.push([n.id, tasks]);
+      await change(st => {
+        for (const t of tasks) {
+          const key = keyOf(n.id, t.id), s = (st[key] ||= {}), c = parseWhen(t.when);
+          if (!c || t.off || pastUntil(t.until, now())) { s.next = 0; s.when = ''; continue; }
+          if (s.when !== t.when || !s.next) { s.when = t.when; s.next = nextAfter(c, now()); continue; }
+          if (now() < s.next) continue;
+          if (now() - s.next <= LATE && !s.run) due.push([n.id, t.id]);
+          s.next = nextAfter(c, now());
+        }
+      }, { emit: false });
+    }
+    const sig = JSON.stringify(now_);
+    if (seen !== null && sig !== seen) onChange?.();
+    seen = sig;
+    for (const [owner, id] of due) await start(owner, id, { timer: true }).catch(e => console.error(`定时任务 ${owner}/${id} 起不来：${e.message}`));
+    return due;
+  }
+
+  // 一次的记录：输出和交给 Agent 的提示
+  async function log(owner, id, run) {
+    const key = keyOf(owner, id), st = (await readJson(stateFile, {})) || {}, s = st[key] || {};
+    const name = /^\d{8}-\d{6}$/.test(String(run || '')) ? run : s.run?.log || s.history?.[0]?.log;
+    if (!name) return { text: '', runs: s.history || [] };
+    const file = path.join(dirOf(key), `${name}.log`);
+    const text = (await logEnds(file)).tail.slice(-60000);
+    return { run: name, text, running: s.run?.log === name, runs: s.history || [] };
+  }
+
+  async function handle({ req, url, send, body, remote = false }) {
+    const p = url.pathname;
+    if (!p.startsWith('/api/schedules')) return false;
+    const q = k => url.searchParams.get(k) || '';
+    try {
+      if (req.method === 'GET' && p === '/api/schedules') { send(200, { tasks: await list(q('id')) }); return true; }
+      if (req.method === 'GET' && p === '/api/schedules/log') { send(200, await log(q('owner'), q('id'), q('run'))); return true; }
+      if (req.method !== 'POST') return false;
+      const j = await body(), owner = String(j.owner || ''), id = String(j.id || '');
+      if (p === '/api/schedules/save') {
+        // 跑命令的定时任务只能在本机写：配对的手机能改时间、开关，不能新写或改命令
+        const command = String(j.task?.command || '').trim();
+        if (remote && command) {
+          const n = await tree.find(owner), had = n ? (await tasksOf(n)).find(x => x.id === j.task?.id) : null;
+          const gone = removed.get(keyOf(owner, String(j.task?.id || ''))), undo = !had && gone && now() - gone.at < 10 * 60000 && gone.command === command;
+          if (!undo && String(had?.command || '').trim() !== command) { send(403, { error: '只能在本机写命令' }); return true; }
+          if (undo) removed.delete(keyOf(owner, String(j.task?.id || '')));
+        }
+        send(200, await save(owner, j.task || {}));
+      }
+      else if (p === '/api/schedules/remove') { await remove(owner, id); send(200, {}); }
+      else if (p === '/api/schedules/run') send(200, await start(owner, id));
+      else if (p === '/api/schedules/stop') { await stop(owner, id); send(200, {}); }
+      else if (p === '/api/schedules/toggle') send(200, await toggle(owner, id, j.off));
+      else return false;
+    } catch (e) { send(400, { error: String(e.message || e).slice(0, 200) }); }
+    return true;
+  }
+  return { list, save, remove, toggle, start, stop, check, tick, log, handle };
+}

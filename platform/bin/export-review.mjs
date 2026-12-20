@@ -1,0 +1,142 @@
+#!/usr/bin/env node
+// 导出测试：把公开仓库导到本机，紧接着审导出的这一份（不审源码），合格了才能上线（catbox-export 技能照它做）。
+// 只看会发出去的文件（导出目录里 Git 忽略的不算），先审文件再跑测试，测试在导出目录里生出来的东西不算进去。
+// 各步见 core/test-plan.mjs 的 EXPORT_REVIEW；结果记进数据目录的 export-tests.json（chat.json 的 tests 点了 export 的对话在「开发 › 代码」里看）。
+//   node platform/bin/export-review.mjs [目标根目录]           全部清单导到目标根目录（不给就是 runtime/release/export）并审
+//     --repo <仓库名>   只导、只审这几个（可写几次）
+//     --no-ai           不让 Agent 逐文件读（花额度；没改的文件本来就不再问）
+//     --no-tests        不跑导出仓库自己的测试
+// 退出码：全过 0，有一步没过 1。
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { codeStamp, recordTestRun } from '../core/dev.mjs';
+import { badFiles, publishFiles, realLeaks } from '../core/export-review.mjs';
+import { EXPORT_REVIEW, setLive } from '../core/test-plan.mjs';
+import { exportPack, findManifests, scan } from './export-oss.mjs';
+import { historyScan, ignoreArgs, ignoreFile, mainRoot, missing, scripts, words } from '../test/release/_export.mjs';
+import { releaseHome } from '../test/release/_remote.mjs';
+
+const plat = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const root = path.dirname(plat);
+const argv = process.argv.slice(2);
+const flag = f => argv.includes(f);
+const repoArg = argv.flatMap((a, i) => (a === '--repo' && argv[i + 1] ? [argv[i + 1]] : []));
+const target = path.resolve(argv.find((a, i) => !a.startsWith('--') && argv[i - 1] !== '--repo') || path.join(mainRoot, 'runtime', 'release', 'export'));
+const home = releaseHome();
+const started = Date.now(), stamp = codeStamp(root);
+const ignore = existsSync(ignoreFile) ? readFileSync(ignoreFile, 'utf8').split('\n').map(s => s.trim()).filter(s => s && !s.startsWith('#')) : [];
+
+// 跑一条命令，输出照样打出来，回 { code, text }
+const sh = (cmd, args, opts = {}) => new Promise(resolve => {
+  const out = [];
+  const c = spawn(cmd, args, { cwd: plat, windowsHide: true, ...opts, stdio: ['ignore', 'pipe', 'pipe'] });
+  c.stdout.on('data', d => { if (!opts.quiet) process.stdout.write(d); out.push(d); });
+  c.stderr.on('data', d => { if (!opts.quiet) process.stderr.write(d); out.push(d); });
+  c.on('close', code => resolve({ code: code ?? 1, text: Buffer.concat(out).toString('utf8') }));
+  c.on('error', e => resolve({ code: 1, text: e.message }));
+});
+// 外部工具没装就按工具清单装上（要用户自己装的，退出码不是 0，照实报）
+const ensure = async id => (await sh(process.execPath, ['bin/tools.mjs', 'ensure', id, '--yes'], { quiet: true })).code === 0;
+const show = (list, n = 8) => list.slice(0, n).join('；') + (list.length > n ? ` 等 ${list.length} 处` : '');
+
+const manifests = findManifests().filter(m => m.repo && (!repoArg.length || repoArg.includes(m.repo)));
+if (!manifests.length) { console.error(repoArg.length ? `没有叫 ${repoArg.join('、')} 的清单` : '没有导出清单'); process.exit(1); }
+const repos = [...new Set(manifests.map(m => m.repo))];
+const dirOf = repo => path.join(target, repo);
+const files = {};
+
+const run = {
+  async export() {
+    mkdirSync(target, { recursive: true });
+    for (const m of manifests) { const r = exportPack(m, dirOf(m.repo)); console.log(`已导出 ${r.repo}：${r.files} 个文件 → ${r.dest}`); }
+    for (const repo of repos) files[repo] = publishFiles(dirOf(repo));
+    return { ok: true, note: repos.map(r => `${r} ${files[r].length} 个文件`).join('，') };
+  },
+  async files() {
+    const bad = repos.flatMap(repo => badFiles(dirOf(repo), files[repo]).map(x => `${repo}/${x.file}（${x.why}）`));
+    for (const b of bad) console.log(`  ✖ ${b}`);
+    return { ok: !bad.length, note: bad.length ? show(bad) : '' };
+  },
+  async content() {
+    const hits = repos.flatMap(repo => scan(dirOf(repo), { files: files[repo], ignore }).map(x => `${repo}/${x}`));
+    for (const h of hits) console.log(`  ✖ ${h}`);
+    return { ok: !hits.length, note: hits.length ? show(hits) : '' };
+  },
+  async words() {
+    if (missing()) return { skip: missing() };
+    const bad = [];
+    for (const repo of repos) if ((await sh(process.execPath, [path.join(scripts, 'leak-scan.mjs'), dirOf(repo), '--words', words, ...ignoreArgs()])).code !== 0) bad.push(repo);
+    return { ok: !bad.length, note: bad.length ? `${bad.join('、')} 带出了私人词` : '' };
+  },
+  async secrets() {
+    const lack = [];
+    for (const id of ['gitleaks', 'trufflehog']) if (!(await ensure(id))) lack.push(id);
+    if (lack.length) return { ok: false, note: `没装 ${lack.join('、')}（node platform/bin/tools.mjs ensure ${lack[0]}）` };
+    const hits = [];
+    for (const repo of repos) {
+      const dir = dirOf(repo), report = path.join(tmpdir(), `gitleaks-${process.pid}-${repo}.json`);
+      await sh('gitleaks', ['dir', '.', '--no-banner', '--redact', '--exit-code', '0', '-f', 'json', '-r', report], { cwd: dir, quiet: true });
+      let list = [];
+      try { list = JSON.parse(readFileSync(report, 'utf8')); } catch { /* 没报告当没命中 */ } finally { rmSync(report, { force: true }); }
+      for (const x of realLeaks(list.map(x => ({ ...x, File: String(x.File || '').replace(/^\.\//, '') })), files[repo])) hits.push(`${repo}/${x.file}:${x.line} gitleaks ${x.rule}`);
+      const th = await sh('trufflehog', ['filesystem', '.', '--no-update', '--json', '--results=verified,unknown'], { cwd: dir, quiet: true });
+      const keep = new Set(files[repo]);
+      for (const line of th.text.split('\n')) {
+        let x; try { x = JSON.parse(line); } catch { continue; }
+        const f = String(x?.SourceMetadata?.Data?.Filesystem?.file || '').replace(/^\.\//, '');
+        if (f && keep.has(f)) hits.push(`${repo}/${f}:${x.SourceMetadata.Data.Filesystem.line || '?'} trufflehog ${x.DetectorName}${x.Verified ? '（真能用）' : ''}`);
+      }
+    }
+    for (const h of hits) console.log(`  ✖ ${h}`);
+    return { ok: !hits.length, note: hits.length ? show(hits) : '' };
+  },
+  async ai() {
+    if (flag('--no-ai')) return { skip: '这次没让 Agent 读（--no-ai）' };
+    if (!existsSync(path.join(scripts, 'agent-scan.mjs'))) return { skip: '没有导出技能的 agent-scan.mjs' };
+    const bad = [];
+    for (const repo of repos) {
+      const r = await sh(process.execPath, [path.join(scripts, 'agent-scan.mjs'), dirOf(repo), '--model', 'sonnet', '--cache', path.join(mainRoot, 'runtime', 'release', 'scan-cache.json'), ...ignoreArgs()]);
+      if (r.code === 1) bad.push(`${repo} 有要处理的`);
+      else if (r.code !== 0) bad.push(`${repo} 有文件没读成`);
+    }
+    return { ok: !bad.length, note: bad.join('，') };
+  },
+  async tests() {
+    if (flag('--no-tests')) return { skip: '这次没跑（--no-tests）' };
+    if (!existsSync(path.join(scripts, 'test-export.mjs'))) return { skip: '没有导出技能的 test-export.mjs' };
+    const bad = [];
+    for (const repo of repos) if ((await sh(process.execPath, [path.join(scripts, 'test-export.mjs'), dirOf(repo)])).code !== 0) bad.push(repo);
+    return { ok: !bad.length, note: bad.length ? `${bad.join('、')} 自己的测试没全过` : '' };
+  },
+  async history() {
+    if (missing()) return { skip: missing() };
+    const res = await historyScan(repos);
+    const bad = res.filter(r => !r.skipped && !r.ok).map(r => r.repo), none = res.filter(r => r.skipped).map(r => r.repo);
+    if (none.length === res.length) return { skip: '本机还没有要推的公开仓库克隆' };
+    return { ok: !bad.length, note: bad.length ? `${bad.join('、')} 的历史里有要处理的` : none.length ? `${none.join('、')} 本机没有克隆，没查` : '' };
+  },
+};
+
+const results = [];
+const unlive = () => setLive(home, 'export', null);
+process.once('exit', unlive);
+for (const sig of ['SIGINT', 'SIGTERM']) process.once(sig, () => process.exit(130));
+for (const c of EXPORT_REVIEW) {
+  console.log(`\n=== ${c.name} ===`);
+  setLive(home, 'export', c.name, { steps: results });
+  const t0 = Date.now();
+  let r;
+  try { r = await run[c.id](); } catch (e) { r = { ok: false, note: e.message }; }
+  results.push({ id: c.id, name: c.name, ok: !r.skip && !!r.ok, skipped: !!r.skip, note: r.skip || r.note || '', durationMs: Date.now() - t0 });
+  // 导出都没成，后面审不了
+  if (c.id === 'export' && !results.at(-1).ok) break;
+}
+unlive();
+const pass = results.filter(r => r.ok).length, fail = results.filter(r => !r.ok && !r.skipped).length, skipped = results.filter(r => r.skipped).length;
+const entry = { at: started, stamp, durationMs: Date.now() - started, ok: fail === 0, pass, fail, skipped, ...(repoArg.length || flag('--no-ai') || flag('--no-tests') ? { partial: true } : {}), repos, target, steps: results, failed: results.filter(r => !r.ok && !r.skipped).map(r => r.name), platform: process.platform };
+await recordTestRun(path.join(home, 'export-tests.json'), entry);
+console.log(`\n导出测试：${results.map(r => `${r.ok ? '✔' : r.skipped ? '﹣' : '✖'} ${r.name}${r.note ? `（${r.note}）` : ''}`).join('\n          ')}\n过了 ${pass}，没过 ${fail}，跳过 ${skipped}，用了 ${Math.round(entry.durationMs / 60000)} 分钟；导出在 ${target}`);
+process.exit(fail ? 1 : 0);

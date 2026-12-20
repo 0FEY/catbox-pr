@@ -1,0 +1,112 @@
+// 导出技能的两个扫描脚本：逐文件 Agent 扫描（用假的 Agent，不花额度）、Git 全部历史扫描
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+// 夹具里的私人词都是编的：真实的私人词写进测试，测试本身就把它导出去了
+const scripts = path.join(import.meta.dirname, '..', '..', 'skills', 'catbox-export', 'scripts');
+const run = (script, args) => spawnSync(process.execPath, [path.join(scripts, script), ...args], { encoding: 'utf8' });
+
+// 假 Agent：从标准输入读提示词，每问一次在 calls 里记一行；文件里有「王小明」就报那一行
+const FAKE = `
+const fs = require('fs');
+let s = ''; process.stdin.on('data', d => s += d); process.stdin.on('end', () => {
+  fs.appendFileSync(process.env.CALLS, 'x\\n');
+  if (process.env.BROKEN) { console.log('我不回 JSON'); return; }
+  const files = [];
+  for (const block of s.split('=== 文件 ').slice(1)) {
+    const file = block.split(' 第 ')[0], issues = [];
+    for (const l of block.split('\\n').slice(1)) { const [n, ...t] = l.split('\\t'); if (t.join('\\t').includes('王小明')) issues.push({ line: Number(n), kind: '个人信息', text: t.join('\\t'), why: '真人名字' }); }
+    files.push({ file, issues });
+  }
+  console.log('好的\\n' + JSON.stringify({ files }));
+});`;
+
+test('逐文件 Agent 扫描：每个文本文件都问到、报出行号，二进制和锁文件不问；没改的走缓存；白名单能放过；Agent 出错算没扫成', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-agentscan-'));
+  try {
+    const dir = path.join(top, 'repo'), cache = path.join(top, 'cache.json'), calls = path.join(top, 'calls'), fake = path.join(top, 'fake.cjs');
+    await mkdir(path.join(dir, 'src'), { recursive: true });
+    await mkdir(path.join(dir, 'node_modules', 'x'), { recursive: true });
+    await writeFile(fake, FAKE);
+    await writeFile(path.join(dir, 'src', 'a.js'), 'const a = 1;\n// 作者王小明\n');
+    await writeFile(path.join(dir, 'README.md'), '# 示例\n');
+    await writeFile(path.join(dir, 'big.txt'), Array.from({ length: 1500 }, (_, i) => (i === 1200 ? '王小明的电话' : `第 ${i + 1} 行`)).join('\n'));
+    await writeFile(path.join(dir, 'logo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1, 2]));
+    await writeFile(path.join(dir, 'package-lock.json'), '{"王小明": 1}');
+    await writeFile(path.join(dir, 'node_modules', 'x', 'i.js'), '王小明');
+    const cmd = `"${process.execPath}" "${fake}"`;
+    process.env.CALLS = calls;
+    const first = run('agent-scan.mjs', [dir, '--cmd', cmd, '--cache', cache]);
+    assert.equal(first.status, 1, first.stdout + first.stderr);
+    assert.match(first.stdout, /src\/a\.js:2 \[个人信息\]/);
+    assert.match(first.stdout, /big\.txt:1201 \[个人信息\]/, '大文件切段后行号照样对');
+    assert.doesNotMatch(first.stdout, /package-lock|node_modules|logo\.png/);
+    const asked = (await readFile(calls, 'utf8')).split('\n').filter(Boolean).length;
+    assert.ok(asked >= 1);
+
+    const again = run('agent-scan.mjs', [dir, '--cmd', cmd, '--cache', cache]);
+    assert.equal(again.status, 1);
+    assert.equal((await readFile(calls, 'utf8')).split('\n').filter(Boolean).length, asked, '都没改，一次都不再问');
+    assert.match(again.stdout, /这次问了 0 段/);
+
+    const allow = path.join(top, 'allow.txt');
+    await writeFile(allow, '作者王小明\n王小明的电话\n');
+    assert.equal(run('agent-scan.mjs', [dir, '--cmd', cmd, '--cache', cache, '--ignore', allow]).status, 0, '白名单里的放过');
+
+    await writeFile(path.join(dir, 'README.md'), '# 改过了\n');
+    process.env.BROKEN = '1';
+    const broken = run('agent-scan.mjs', [dir, '--cmd', cmd, '--cache', cache, '--ignore', allow]);
+    assert.equal(broken.status, 2, '改过的文件 Agent 没回 JSON：算没扫成，不算干净');
+    assert.match(broken.stdout, /没扫成 README\.md/);
+  } finally { delete process.env.CALLS; delete process.env.BROKEN; await rm(top, { recursive: true, force: true }); }
+});
+
+test('历史扫描：删掉的文件、提交说明、作者、标签里的私人信息都查得到；短词不在颜色值里乱中；允许的作者放过', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-histscan-'));
+  try {
+    const repo = path.join(top, 'r'), words = path.join(top, 'words.txt');
+    await mkdir(repo);
+    const git = (...a) => execFileSync('git', ['-C', repo, ...a], { encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 'dev', GIT_AUTHOR_EMAIL: 'dev@users.noreply.github.com', GIT_COMMITTER_NAME: 'dev', GIT_COMMITTER_EMAIL: 'dev@users.noreply.github.com' } });
+    git('init', '-q');
+    await writeFile(words, 'zhaoming\nE5E\n');
+    await writeFile(path.join(repo, 'a.css'), 'a { color: #e5e5ea; }\n');
+    git('add', '.'); git('commit', '-qm', '第一版');
+    const ok = run('history-scan.mjs', [repo, '--words', words, '--allow-author', 'dev <dev@users.noreply.github.com>']);
+    assert.equal(ok.status, 0, ok.stdout);
+    await writeFile(path.join(repo, 'old.txt'), 'path /x/zhaoming/y\n');
+    git('add', '.'); git('commit', '-qm', '加了');
+    git('rm', '-q', 'old.txt'); git('commit', '-qm', '删掉');
+    git('tag', '-a', 'v1', '-m', 'v1');
+    const bad = run('history-scan.mjs', [repo, '--words', words, '--allow-author', 'dev <dev@users.noreply.github.com>']);
+    assert.equal(bad.status, 1);
+    assert.match(bad.stdout, /old\.txt @\w+:1 私人词「z\*{6}g」/, '删掉的文件也在历史里');
+    assert.doesNotMatch(bad.stdout, /zhaoming/, '私人词打码');
+    assert.doesNotMatch(bad.stdout, /a\.css/, '短词不在颜色值里乱中');
+    const author = run('history-scan.mjs', [repo, '--words', words]);
+    assert.doesNotMatch(author.stdout, /作者/, 'noreply 地址本身不算私人信息');
+    // 假邮箱运行时拼出来：写成字面量的话，这个测试文件自己就会被导出测试和历史扫描当成带了个人邮箱
+    git('commit', '-q', '--allow-empty', '-m', '再来', '--author', `Zhaoming <zhaoming@${'gmail'}.com>`);
+    const who = run('history-scan.mjs', [repo, '--words', words, '--allow-author', 'dev <dev@users.noreply.github.com>']);
+    assert.match(who.stdout, /作者:1 个人邮箱/);
+  } finally { await rm(top, { recursive: true, force: true }); }
+});
+
+test('私人词紧挨着转义（\\n、\\u0020）或 URL 编码（%20）也扫得到；颜色值、长单词里的不算', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-leakedge-'));
+  try {
+    const dir = path.join(top, 'repo'), words = path.join(top, 'words.txt');
+    await mkdir(dir);
+    await writeFile(words, 'E5E\n');
+    await writeFile(path.join(dir, 'a.mjs'), "write(f, 'x\\nE5E\\n');\n");
+    await writeFile(path.join(dir, 'b.txt'), 'https://x.test/?q=%20E5E\n');
+    await writeFile(path.join(dir, 'c.js'), "const s = '\\u0020E5E';\n");
+    await writeFile(path.join(dir, 'ok.css'), 'a { color: #e5e5ea; } .xE5E { }\n');
+    const r = run('leak-scan.mjs', [dir, '--words', words]);
+    for (const f of ['a.mjs', 'b.txt', 'c.js']) assert.match(r.stdout, new RegExp(f.replace('.', '\\.')), `${f} 没扫出来：${r.stdout}`);
+    assert.doesNotMatch(r.stdout, /ok\.css/);
+  } finally { await rm(top, { recursive: true, force: true }); }
+});

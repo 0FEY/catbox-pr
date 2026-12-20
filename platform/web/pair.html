@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#16171c" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="猫窝">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<link rel="icon" href="/logo.svg">
+<title>猫窝</title>
+<!-- 没配对的设备打开猫窝时看到这页：输电脑「设置 › 连接 › 网页版」给的访问密码，或「设备 › 连一台新的」给的 6 位配对码；自包含（没配对拿不到别的页面资源） -->
+<style>
+:root { color-scheme: light dark; --paper: #fff; --ink: #14151a; --mute: #7b7f8c; --line: #e2e4ea; --wash: #f1f2f5; --honey: #f5b92e; --bad: #d9534f; }
+@media (prefers-color-scheme: dark) { :root { --paper: #16171c; --ink: #eceef3; --mute: #9a9cab; --line: #2f323c; --wash: #22242c; } }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: env(safe-area-inset-top) 20px env(safe-area-inset-bottom); background: var(--paper); color: var(--ink); font: 15px/1.5 -apple-system, "PingFang SC", sans-serif; -webkit-font-smoothing: antialiased; }
+main { width: 100%; max-width: 340px; text-align: center; }
+img { width: 88px; height: 88px; }
+h1 { margin: 10px 0 18px; font-size: 21px; white-space: nowrap; }
+.tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px; margin-bottom: 14px; border-radius: 12px; background: var(--wash); }
+.tabs[hidden] { display: none; }
+.tabs button { height: 34px; margin: 0; border: 0; border-radius: 9px; background: none; color: var(--mute); font: 500 14px/1 -apple-system, "PingFang SC", sans-serif; white-space: nowrap; cursor: pointer; }
+.tabs button[aria-selected="true"] { background: var(--paper); color: var(--ink); font-weight: 600; box-shadow: 0 1px 2px rgb(0 0 0 / .08); }
+.pw-wrap { position: relative; }
+.pw-wrap[hidden], #pin[hidden] { display: none; }
+input { width: 100%; height: 58px; border: 1.5px solid var(--line); border-radius: 14px; background: none; color: inherit; text-align: center; font: 600 30px/1 ui-monospace, Menlo, monospace; letter-spacing: .38em; padding-left: .38em; outline: none; }
+input#pw { height: 52px; text-align: left; padding: 0 46px 0 16px; font: 500 17px/1 ui-monospace, Menlo, monospace; letter-spacing: .04em; }
+input#pw::placeholder { font-family: -apple-system, "PingFang SC", sans-serif; font-size: 15px; letter-spacing: 0; color: var(--mute); }
+input:focus { border-color: var(--honey); }
+.eye { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); width: 36px; height: 36px; margin: 0; border: 0; border-radius: 10px; background: none; color: var(--mute); display: grid; place-items: center; cursor: pointer; }
+.eye:hover { color: var(--ink); }
+.eye svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+button#go { width: 100%; height: 50px; margin-top: 14px; border: 0; border-radius: 14px; background: var(--honey); color: #2b1f00; font: 600 17px/1 -apple-system, "PingFang SC", sans-serif; white-space: nowrap; cursor: pointer; }
+button#go:disabled { opacity: .5; }
+/* 等 /api/devices/auth-mode 回来（定下来是密码还是配对码）时的转圈；没配对拿不到 /loading.css，同一个蜂蜜色转圈写在这里 */
+.cb-loading { display: flex; align-items: center; justify-content: center; min-height: 122px; }
+.cb-loading::before { content: ""; width: 26px; height: 26px; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='9' fill='none' stroke='%23f5b92e' stroke-opacity='.22' stroke-width='2.5'/%3E%3Cpath d='M12 3a9 9 0 0 1 9 9' fill='none' stroke='%23f5b92e' stroke-width='2.5' stroke-linecap='round'%3E%3CanimateTransform attributeName='transform' type='rotate' from='0 12 12' to='360 12 12' dur='.9s' repeatCount='indefinite'/%3E%3C/path%3E%3C/svg%3E") center / contain no-repeat; }
+.cb-loading[hidden], form[hidden] { display: none; }
+#err { min-height: 22px; margin: 12px 0 0; color: var(--bad); font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <img src="/logo.svg" alt="">
+  <h1 data-t="连接猫窝">连接猫窝</h1>
+  <div id="tabs" class="tabs" role="tablist" hidden>
+    <button id="tab-pw" type="button" role="tab" aria-selected="false" data-t="密码">密码</button>
+    <button id="tab-pin" type="button" role="tab" aria-selected="true" data-t="配对码">配对码</button>
+  </div>
+  <div id="wait" class="cb-loading"></div>
+  <form id="f" hidden>
+    <div id="pw-wrap" class="pw-wrap" hidden>
+      <input id="pw" type="password" autocomplete="current-password" aria-label="密码" data-ta="密码" data-tp="输入访问密码" placeholder="输入访问密码">
+      <button id="eye" class="eye" type="button" aria-label="显示密码" data-ta="显示密码"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button>
+    </div>
+    <input id="pin" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]*" aria-label="配对码" data-ta="配对码" placeholder="······">
+    <button id="go" type="submit" disabled data-t="连接">连接</button>
+  </form>
+  <p id="err" role="alert"></p>
+</main>
+<script src="/pair.js"></script>
+</body>
+</html>

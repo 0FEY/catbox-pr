@@ -1,0 +1,146 @@
+{
+  "tools": [
+    {
+      "id": "ffmpeg",
+      "name": "ffmpeg",
+      "use": "剪辑、导出和读视频音频",
+      "en": { "use": "Cut, export and read video and audio" },
+      "size": 80,
+      "check": [{ "bins": ["ffmpeg"] }, { "bins": ["ffprobe"] }],
+      "install": {
+        "mac": { "run": "brew install ffmpeg", "needs": "brew" },
+        "win": { "run": "winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements", "needs": "winget" },
+        "linux": { "user": "sudo apt install -y ffmpeg" }
+      }
+    },
+    {
+      "id": "chrome",
+      "name": "Chrome",
+      "use": "导出时在后台画字幕和标题（Edge 也行）",
+      "en": { "use": "Draws captions and titles in the background when exporting (Edge works too)" },
+      "size": 400,
+      "check": [{
+        "bins": ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"],
+        "paths": {
+          "mac": ["/Applications/Google Chrome.app", "/Applications/Microsoft Edge.app", "/Applications/Chromium.app", "{home}/Applications/Google Chrome.app"],
+          "win": ["{ProgramFiles}/Google/Chrome/Application/chrome.exe", "{ProgramFiles(x86)}/Google/Chrome/Application/chrome.exe", "{LOCALAPPDATA}/Google/Chrome/Application/chrome.exe", "{ProgramFiles(x86)}/Microsoft/Edge/Application/msedge.exe", "{ProgramFiles}/Microsoft/Edge/Application/msedge.exe"]
+        }
+      }],
+      "install": {
+        "mac": { "run": "brew install --cask google-chrome", "needs": "brew" },
+        "win": { "run": "winget install --id Google.Chrome -e --accept-source-agreements --accept-package-agreements", "needs": "winget" },
+        "linux": { "user": "https://www.google.com/chrome/" }
+      }
+    },
+    {
+      "id": "restic",
+      "name": "restic",
+      "use": "每小时给个人数据拍增量快照（存到 Google Drive 或选的文件夹）",
+      "en": { "use": "Takes hourly incremental snapshots of your data (to Google Drive or a folder you choose)" },
+      "size": 30,
+      "usedBy": [{ "name": "数据备份", "en": "Data backup" }],
+      "check": [{ "bins": ["restic"] }],
+      "install": {
+        "mac": { "run": "brew install restic", "needs": "brew" },
+        "win": { "run": "winget install --id restic.restic -e --accept-source-agreements --accept-package-agreements", "needs": "winget" },
+        "linux": { "user": "sudo apt install -y restic" }
+      }
+    },
+    {
+      "id": "rclone",
+      "name": "rclone",
+      "use": "把快照传到 Google Drive",
+      "en": { "use": "Uploads snapshots to Google Drive" },
+      "size": 70,
+      "usedBy": [{ "name": "数据备份", "en": "Data backup" }],
+      "check": [{ "bins": ["rclone"] }],
+      "install": {
+        "mac": { "run": "brew install rclone", "needs": "brew" },
+        "win": { "run": "winget install --id Rclone.Rclone -e --accept-source-agreements --accept-package-agreements", "needs": "winget" },
+        "linux": { "user": "sudo apt install -y rclone" }
+      }
+    },
+    {
+      "id": "adb",
+      "name": "adb",
+      "use": "把手机 App 装到用 USB 连着的安卓手机上",
+      "en": { "use": "Installs the phone app on an Android phone connected by USB" },
+      "size": 30,
+      "usedBy": [{ "name": "手机 App", "en": "Phone app" }],
+      "check": [{
+        "bins": ["adb"],
+        "paths": {
+          "mac": ["{home}/Library/Android/sdk/platform-tools/adb"],
+          "win": ["{LOCALAPPDATA}/Microsoft/WinGet/Links/adb.exe", "{LOCALAPPDATA}/Android/Sdk/platform-tools/adb.exe"]
+        }
+      }],
+      "install": {
+        "mac": { "run": "brew install --cask android-platform-tools", "needs": "brew" },
+        "win": { "run": "winget install --id Google.PlatformTools -e --accept-source-agreements --accept-package-agreements", "needs": "winget" },
+        "linux": { "user": "sudo apt install -y android-tools-adb" }
+      }
+    },
+    {
+      "id": "playwright",
+      "name": "Playwright",
+      "use": "跑界面测试的无头浏览器",
+      "en": { "use": "Headless browser for UI tests" },
+      "size": 120,
+      "managed": true,
+      "usedBy": [{ "name": "界面测试", "en": "UI tests" }],
+      "check": [
+        { "paths": { "all": ["{tools}/playwright/node_modules/playwright", "{tools}/browser-mcp/node_modules/playwright"] } },
+        { "paths": { "all": ["{pwcache}/chromium_headless_shell-*"] } }
+      ],
+      "install": {
+        "all": { "run": "npm install --prefix \"{tools}/playwright\" --no-audit --no-fund playwright && npm --prefix \"{tools}/playwright\" exec -- playwright install chromium-headless-shell", "needs": "npm" }
+      }
+    },
+    {
+      "id": "gitleaks",
+      "name": "gitleaks",
+      "use": "导出前扫全部提交历史里的密钥和令牌",
+      "en": { "use": "Scans the whole commit history for keys and tokens before release" },
+      "size": 20,
+      "usedBy": [{ "name": "导出前隐私检查", "en": "Pre-release privacy scan" }],
+      "check": [{ "bins": ["gitleaks"] }],
+      "install": {
+        "mac": { "run": "brew install gitleaks", "needs": "brew" },
+        "win": { "run": "winget install --id Gitleaks.Gitleaks -e --accept-source-agreements --accept-package-agreements", "needs": "winget" },
+        "linux": { "user": "从 https://github.com/gitleaks/gitleaks/releases 下载对应系统的版本" }
+      }
+    },
+    {
+      "id": "trufflehog",
+      "name": "TruffleHog",
+      "use": "导出前另一套密钥扫描，命中的能联网验真假",
+      "en": { "use": "A second key scanner before release; can check online whether a hit is a live key" },
+      "size": 100,
+      "usedBy": [{ "name": "导出前隐私检查", "en": "Pre-release privacy scan" }],
+      "check": [{ "bins": ["trufflehog"] }],
+      "install": {
+        "mac": { "run": "brew install trufflehog", "needs": "brew" },
+        "win": { "user": "从 https://github.com/trufflesecurity/trufflehog/releases 下载 Windows 版，把 trufflehog.exe 放进 PATH 里的目录" },
+        "linux": { "user": "从 https://github.com/trufflesecurity/trufflehog/releases 下载对应系统的版本" }
+      }
+    },
+    {
+      "id": "comfyui",
+      "name": "ComfyUI",
+      "use": "本地离线生图引擎与模型（体积几十 GB，按需安装，装前会先问）",
+      "en": { "use": "Local offline image generation engine and models (tens of GB, installed on demand after asking)" },
+      "size": 20000,
+      "managed": true,
+      "usedBy": [{ "name": "本地生图", "en": "Local image generation" }],
+      "check": [
+        { "paths": { "all": ["{tools}/comfyui/main.py"] } },
+        { "paths": { "all": ["{tools}/comfyui/venv", "{tools}/comfyui/.venv"] } }
+      ],
+      "install": {
+        "mac": { "run": "([ -f \"{tools}/comfyui/main.py\" ] || git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git \"{tools}/comfyui\") && python3 -m venv \"{tools}/comfyui/venv\" && \"{tools}/comfyui/venv/bin/pip\" install -r \"{tools}/comfyui/requirements.txt\"", "needs": "python3" },
+        "win": { "user": "将 https://github.com/comfyanonymous/ComfyUI 克隆到 tools/comfyui，建 Python venv 并按显卡安装 PyTorch 与 requirements.txt，再把生图模型放进 models/checkpoints/" },
+        "linux": { "user": "将 https://github.com/comfyanonymous/ComfyUI 克隆到 tools/comfyui，建 Python venv 并按显卡安装 PyTorch 与 requirements.txt，再把生图模型放进 models/checkpoints/" }
+      }
+    }
+  ]
+}

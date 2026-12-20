@@ -1,0 +1,55 @@
+# Security
+
+## Reporting a vulnerability
+
+Please report security problems privately through GitHub: open the **Security** tab of this repository and choose **Report a vulnerability**. Don't open a public issue for them. We aim to reply within a week and to ship a fix for confirmed problems as soon as we can. Only the latest release gets security fixes.
+
+## What CatBox protects, and what it doesn't
+
+CatBox runs on your own computer. It has no server of its own, no accounts and no telemetry.
+
+| Area | How it works |
+|---|---|
+| Local service | The main service (`127.0.0.1:4500`) and the chat service (`4501`) listen only on this computer. Requests are checked against DNS rebinding (the `Host` header), cross-site requests (`Origin`, a required `X-Catbox` header on writes) and framing by other sites. |
+| Phones and other computers | The HTTPS port `4502` only answers devices you paired (a one-time code or link from this computer) or browsers that signed in with the web-access password you turned on. It isn't open at all until you pair a device or turn web access on. Pairing codes and the password lock out after repeated wrong guesses. Proxied template services (`/svc/<port>/`) only reach ports a chat declared, never CatBox's own ports. |
+| Agents | Agents act without asking by default: they run commands and change files with the same rights you have in a terminal. You can switch to asking before each step on the welcome card or in Settings. |
+| Templates and skills | Installing a template or skill means trusting its code, the same as installing any app. Its pages run with CatBox's origin. Only install ones you trust. |
+| Prompt injection | Web pages, comments, live chat and other outside text can contain instructions aimed at your agent. CatBox can't fully prevent this; keep "ask before each step" on if your agent reads untrusted text. |
+| Data | Chats, files and history stay in folders on your computer. Chats go only to the agent you picked. Keys and sign-ins live in `runtime/` and are never exported or backed up. Backups go only where you choose (Google Drive or your own folder). |
+| Outside services | Your agent's vendor; Google, only if you connect it; OpenStreetMap map tiles and its public routing demo (trip template); the platforms you sign in to (media template); GitHub and package managers when installing tools. |
+| Desktop app | Pages run sandboxed with context isolation. Only the main window and this computer's own pages get the app bridge. A remote computer's self-signed certificate must be confirmed by fingerprint the first time. |
+| Android app | Plain HTTP is refused except to this phone itself; mixed content is blocked; the computer's certificate is pinned at pairing. Bridge methods that change pairing or turn on debugging need a key that only the paired computer's main page receives. The microphone is only granted to that page. |
+
+## Not covered
+
+- Someone who already controls your computer or your user account.
+- A template, skill, agent or MCP server you installed on purpose.
+- Exposing port 4502 to the internet through router port forwarding. Use Tailscale instead.
+
+---
+
+# 安全
+
+## 报告漏洞
+
+请走 GitHub 私下报告：在本仓库的 **Security** 页点 **Report a vulnerability**，不要公开发 Issue。一周内回复，确认的问题尽快修。只有最新版会收到安全修复。
+
+## 防什么、不防什么
+
+猫窝跑在你自己的电脑上：没有自己的服务器，不用注册，没有遥测。
+
+- **本机服务**：主服务（`127.0.0.1:4500`）和对话服务（`4501`）只听本机。请求会查 `Host`（防 DNS 重绑定）、`Origin` 和写操作必带的 `X-Catbox` 头（防跨站），页面不许被别的网站框起来。
+- **手机和别的电脑**：HTTPS 口 `4502` 只认配过对的设备（电脑上给的一次性码或链接）和输了网页版密码的浏览器；没配过设备、没开网页版时这个口根本不开。配对码和密码连错会锁。模板服务的反代（`/svc/<端口>/`）只通对话声明过的端口，永远不通猫窝自己的端口。
+- **Agent**：默认直接动手，跑命令、改文件，权限和你自己在终端里一样。欢迎卡上或「设置」里能改成每步先问。
+- **模板和技能**：装一个就等于信任它的代码，跟装软件一样；它的页面和猫窝同源。只装信得过的。
+- **提示注入**：网页、评论、弹幕这些外来文字里可能藏着冲 Agent 去的指令，猫窝防不全；Agent 要读不可信的文字时，开着「每步先问」。
+- **数据**：对话、文件和记录都在你电脑的文件夹里，对话只发给你选的那家 Agent。钥匙和登录态放在 `runtime/`，不导出、不备份。备份只存到你选的地方（Google Drive 或自己的文件夹）。
+- **会连的外部服务**：你用的 Agent 厂商；Google（只在你连了的时候）；OpenStreetMap 的地图瓦片和公共路线演示服务（旅游模板）；你登录的各平台（自媒体模板）；装工具时的 GitHub 和包管理器。
+- **桌面应用**：页面跑在沙箱里、上下文隔离；只有主窗口和本机自己的页面能用应用的通道；远端电脑的自签证书第一次要核对指纹。
+- **安卓应用**：只许本机用明文 HTTP，禁止混合内容，配对时钉住电脑的证书；能改配对、开调试的方法要带一把只给配对电脑主页面的钥匙；麦克风只给那个页面。
+
+## 不在范围内
+
+- 已经控制了你的电脑或用户账号的人。
+- 你自己装上的模板、技能、Agent 或 MCP 服务。
+- 用路由器端口转发把 4502 开到公网。要从外面连，用 Tailscale。

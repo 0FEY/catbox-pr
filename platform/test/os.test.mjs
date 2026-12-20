@@ -1,0 +1,194 @@
+// 跟操作系统打交道的都在 platform/os.mjs：别处不许直接写 /bin/zsh、lsof、ps、osascript、process.kill(-pid)，不然 Windows 上又坏
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
+import { cacheDirs, parseWinRows, secsToEtime, etimeMs, shellDataDir, commandOf, cwdTable, desktopAppDir, dirSize, diskSpace, findCommand, walkSize, pathKey, processRows, processTable, shellArgv, withPath } from '../lib/os.mjs';
+
+const plat = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// Mac 外壳（app/）、安卓、构建脚本本来就只在那个系统上跑
+const SKIP = new Set(['node_modules', 'test', 'app', 'android', 'scripts', 'oss', 'vendor']);
+function files(dir, out = []) {
+  for (const n of readdirSync(dir)) {
+    if (SKIP.has(n)) continue;
+    const f = path.join(dir, n);
+    if (statSync(f, { throwIfNoEntry: false })?.isDirectory()) files(f, out);
+    else if (/\.mjs$/.test(n) && n !== 'os.mjs') out.push(f);
+  }
+  return out;
+}
+
+test('系统相关的调用只在 os.mjs 里', () => {
+  const bad = [];
+  const rules = [[/['"]\/bin\/(zsh|bash|sh)['"]/, '/bin/zsh'], [/(execFile|spawn)(Sync)?\(\s*['"](zsh|bash|sh)['"]/, "裸写 'zsh'（用 shellArgv）"], [/\blsof\b['"]|['"]\/usr\/sbin\/lsof/, 'lsof'], [/osascript/, 'osascript'], [/process\.kill\(-/, 'process.kill(-pid)'], [/execFile(Sync)?\(['"]ps['"]/, 'ps'], [/split\(['"]:['"]\)\.filter\(Boolean\)/, "PATH.split(':')"], [/['"]du['"]\s*,/, 'du（Windows 没有，用 dirSize）'], [/Library\/(Caches|Application Support)/, 'Mac 才有的缓存、应用数据目录（用 cacheDirs、shellDataDir、playwrightCache）']];
+  for (const f of files(plat)) {
+    const lines = readFileSync(f, 'utf8').split('\n');
+    // core/tools.mjs 的 playwrightCache 本身就是按系统分的；core/compat.mjs 里是写给人看的各家 App 装法说明
+    const macDoc = ['tools.mjs', 'compat.mjs'].some(n => f.endsWith(path.join('core', n)));
+    lines.forEach((line, i) => { for (const [re, what] of rules) if (re.test(line) && !/^\s*\/\//.test(line) && !(macDoc && what.startsWith('Mac 才有'))) bad.push(`${path.relative(plat, f)}:${i + 1} ${what}`); });
+  }
+  assert.deepEqual(bad, [], `改用 platform/os.mjs：\n${bad.join('\n')}`);
+});
+
+test('withPath 补常见目录、去重、不改原来的', () => {
+  const env = { [pathKey()]: ['/a', '/a'].join(path.delimiter) };
+  const out = withPath(env, { home: '/h' });
+  const parts = out[pathKey()].split(path.delimiter);
+  assert.equal(parts.filter(p => p === '/a').length, 1);
+  assert.equal(env[pathKey()], ['/a', '/a'].join(path.delimiter));
+  if (process.platform !== 'win32') { assert.ok(parts.includes('/opt/homebrew/bin')); assert.ok(parts.indexOf('/h/.local/bin') < parts.indexOf('/a')); assert.ok(parts.indexOf('/usr/bin') > parts.indexOf('/a')); }
+});
+
+test('findCommand 按 PATH 找、给完整路径', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'os-'));
+  const name = process.platform === 'win32' ? 'fakeagent.cmd' : 'fakeagent';
+  writeFileSync(path.join(dir, name), process.platform === 'win32' ? '@echo off\r\n' : '#!/bin/sh\n');
+  chmodSync(path.join(dir, name), 0o755);
+  const env = { [pathKey()]: dir, PATHEXT: '.EXE;.CMD' };
+  assert.equal(findCommand('fakeagent', env), path.join(dir, name));
+  assert.equal(findCommand('nope-not-here', env), '');
+  assert.equal(findCommand(path.join(dir, name), env), path.join(dir, name));
+});
+
+test('shellArgv 给能跑一行命令的 shell', () => {
+  const argv = shellArgv();
+  assert.ok(argv.length >= 2);
+  if (process.platform !== 'win32') assert.match(argv[1], /^-l?c$/);
+});
+
+test('主服务在跑时插电不睡：mac 用 caffeinate -s、Windows 用藏着窗口的 PowerShell，都跟着主服务进程；别的系统不管', async () => {
+  const { keepAwake } = await import('../lib/os.mjs');
+  const fake = calls => (cmd, args, o) => { calls.push([cmd, args, o]); return { on() {}, unref() {} }; };
+  let calls = [];
+  assert.ok(keepAwake(4242, fake(calls), 'darwin'));
+  assert.deepEqual(calls.map(c => [c[0], ...c[1]]), [['/usr/bin/caffeinate', '-s', '-w', '4242']]);
+  calls = [];
+  assert.ok(keepAwake(4242, fake(calls), 'win32'));
+  assert.equal(calls[0][0], 'powershell.exe');
+  assert.equal(calls[0][2].windowsHide, true, '不弹窗口');
+  const script = calls[0][1].at(-1);
+  assert.match(script, /Get-Process -Id 4242/, '主服务没了就退');
+  assert.match(script, /SetThreadExecutionState\(0x80000001\)/, '插电时要求别睡（屏幕照常关）');
+  assert.match(script, /PowerLineStatus/, '只在插电时');
+  calls = [];
+  assert.equal(keepAwake(4242, fake(calls), 'linux'), null);
+  assert.equal(calls.length, 0);
+});
+
+// 真在 Windows 上：脚本 PowerShell 认得、跑得起来，主服务（这里是个假进程）一退它跟着退
+test('Windows 上不睡的脚本真跑得起来、跟着进程退', { skip: process.platform !== 'win32' && '只在 Windows 上跑' }, async () => {
+  const { keepAwake } = await import('../lib/os.mjs');
+  const host = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { stdio: 'ignore' });
+  const c = keepAwake(host.pid);
+  const exited = new Promise(r => c.on('exit', r));
+  const code = await Promise.race([exited, new Promise(r => setTimeout(() => r('还在'), 45000))]);
+  assert.equal(code, 0, '主服务退了它也退，退出码 0');
+});
+
+// 从 App 拉起的主服务没有 LANG：ps、lsof 照样要给出原样的中文目录和命令，不然中文名的对话认不出它的后台任务
+test('没有 LANG 也认得出中文目录和中文命令', { skip: process.platform === 'win32' && 'Windows 不走 ps / lsof' }, async () => {
+  const keep = {}, keys = Object.keys(process.env).filter(k => k === 'LANG' || k.startsWith('LC_'));
+  for (const k of keys) { keep[k] = process.env[k]; delete process.env[k]; }
+  const dir = mkdtempSync(path.join(tmpdir(), '猫窝-'));
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)', '小小厨师'], { cwd: dir, stdio: 'ignore' });
+  try {
+    await new Promise(r => setTimeout(r, 300));
+    const real = (await import('node:fs')).realpathSync(dir);
+    assert.ok((await cwdTable([child.pid])).split('\n').includes(`n${real}`), 'lsof 给的工作目录是原样的中文');
+    assert.match((await processTable()).split('\n').find(l => l.trim().startsWith(`${child.pid} `)) || '', /小小厨师$/, 'ps 的命令里中文原样');
+    assert.match((await processRows()).find(r => r.pid === child.pid)?.cmd || '', /小小厨师$/);
+    assert.match(commandOf(child.pid), /小小厨师$/);
+  } finally {
+    child.kill();
+    Object.assign(process.env, keep);
+  }
+});
+
+test('数目录多大：Windows 没有 du 也数得出来，软链默认不跟、跟的话绕圈也数得完', async t => {
+  const at = mkdtempSync(path.join(tmpdir(), 'catbox-size-'));
+  t.after(() => rmSync(at, { recursive: true, force: true }));
+  mkdirSync(path.join(at, 'a', 'b'), { recursive: true });
+  writeFileSync(path.join(at, 'a', 'one'), Buffer.alloc(300000));
+  writeFileSync(path.join(at, 'a', 'b', 'two'), Buffer.alloc(200000));
+  mkdirSync(path.join(at, 'far'));
+  writeFileSync(path.join(at, 'far', 'big'), Buffer.alloc(1000000));
+  symlinkSync(path.join(at, 'far'), path.join(at, 'a', 'link'), 'junction');
+  symlinkSync(path.join(at, 'a'), path.join(at, 'a', 'b', 'loop'), 'junction');
+  const own = await walkSize(path.join(at, 'a'));
+  assert.ok(own >= 500000 && own < 510000, `不跟软链只数自己的：${own}`);
+  const all = await walkSize(path.join(at, 'a'), { follow: true });
+  assert.ok(all >= 1500000 && all < 1510000, `跟软链把指过去的也数上、绕圈的只数一次：${all}`);
+  assert.equal(await walkSize(path.join(at, 'nope')), 0, '没有的当 0');
+  const real = await dirSize(path.join(at, 'a'));
+  assert.ok(real >= 500000 && real < 600000, `dirSize（这台系统的做法）也对得上：${real}`);
+});
+
+test('存储要算的各系统位置：桌面外壳装在哪、下载缓存在哪、盘多大', async () => {
+  assert.equal(desktopAppDir({ home: '/Users/a', platform: 'darwin' }), '/Users/a/Applications/CatBox.app');
+  assert.equal(desktopAppDir({ home: 'C:\\Users\\a', env: { LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local' }, platform: 'win32' }), 'C:\\Users\\a\\AppData\\Local\\Programs\\CatBox');
+  assert.equal(desktopAppDir({ home: '/home/a', platform: 'linux' }), '', 'Linux 没有桌面外壳');
+  for (const os of ['darwin', 'win32', 'linux']) assert.ok(cacheDirs(os).some(([n]) => n === 'npm 缓存'), `${os} 认得 npm 缓存`);
+  assert.ok(cacheDirs('win32').every(([, p]) => p.startsWith('AppData/')), 'Windows 的缓存在 AppData 下，不用 Mac 的 Library');
+  const d = await diskSpace(tmpdir());
+  assert.ok(d.total > 0 && d.free > 0 && d.free <= d.total, '盘多大、剩多少不靠 df 也查得到');
+  assert.deepEqual(await diskSpace(path.join(tmpdir(), 'no-such-dir-' + Date.now())), { total: 0, free: 0 });
+});
+
+test('外壳数据目录：Mac 在 Application Support、Windows 在 %APPDATA%、Linux 在 ~/.config', () => {
+  assert.equal(shellDataDir({ home: '/Users/a', platform: 'darwin' }), '/Users/a/Library/Application Support/CatBox');
+  assert.equal(shellDataDir({ home: 'C:\\Users\\a', env: { APPDATA: 'C:\\Users\\a\\AppData\\Roaming' }, platform: 'win32' }), 'C:\\Users\\a\\AppData\\Roaming\\CatBox');
+  assert.equal(shellDataDir({ home: '/home/a', env: {}, platform: 'linux' }), '/home/a/.config/CatBox');
+});
+
+test('Windows 的进程表：PowerShell 的一行一个进程拆成跟 ps 一样的样子，已跑时长能换回去', async () => {
+  const rows = parseWinRows('12\t4\t10485760\t3700\t"C:\\node.exe" a.js\r\n0\t0\t8192\t-1\tSystem Idle Process\r\n乱码\r\n');
+  assert.deepEqual(rows.map(r => [r.pid, r.ppid, r.mb, r.etime, r.cmd]), [[12, 4, 10, '01:01:40', '"C:\\node.exe" a.js'], [0, 0, 0, '', 'System Idle Process']]);
+  for (const s of [5, 3700, 90061]) assert.equal(etimeMs(secsToEtime(s)), s * 1000);
+  const mine = (await processRows()).find(r => r.pid === process.pid);
+  assert.ok(mine && mine.ppid > 0 && mine.cmd, '这台系统上进程表里找得到自己');
+});
+
+test('子进程的日志句柄：接在原来的内容后面写，不覆盖；这台系统的 shell 往里写得进去（Windows 上 Git bash 拿到追加句柄会直接退出）', async () => {
+  const { openLog, spawnCommand } = await import('../lib/os.mjs');
+  const { closeSync, readFileSync, writeFileSync } = await import('node:fs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'oslog-'));
+  try {
+    const f = path.join(dir, 'a.log');
+    writeFileSync(f, '旧的\n');
+    for (const line of ['echo 新的一行', 'echo 再一行']) {
+      const fd = openLog(f), sh = shellArgv({ login: false });
+      const code = await new Promise(r => spawnCommand(sh[0], [...sh.slice(1), line], { stdio: ['ignore', fd, fd] }).on('exit', r));
+      closeSync(fd);
+      assert.equal(code, 0, `${line} 跑成功`);
+    }
+    assert.equal(readFileSync(f, 'utf8'), '旧的\n新的一行\n再一行\n');
+    const fresh = path.join(dir, 'new.log'), fd = openLog(fresh);
+    closeSync(fd);
+    assert.equal(readFileSync(fresh, 'utf8'), '', '没有的文件新建');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('打包用的 tar：Windows 上用系统自带的（Git 的 GNU tar 把 C:\\… 当主机名），别的系统照常', async () => {
+  const { tarCommand } = await import('../lib/os.mjs');
+  const sys = 'D:\\Win\\System32\\tar.exe';
+  assert.equal(tarCommand({ platform: 'darwin' }), 'tar');
+  assert.equal(tarCommand({ platform: 'win32', env: { SystemRoot: 'D:\\Win' }, exists: f => f === sys }), sys);
+  assert.equal(tarCommand({ platform: 'win32', env: { SystemRoot: 'D:\\Win' }, exists: () => false }), 'tar', '系统里没有就退回 PATH 里的');
+});
+
+test('Windows 目录连接的目标：相对路径按链接所在目录的真实位置换算，对话目录经软链进来也指对', async () => {
+  const { junctionTarget } = await import('../lib/os.mjs');
+  const top = mkdtempSync(path.join(tmpdir(), 'catbox-junction-'));
+  try {
+    const real = path.join(top, 'deep', 'er', 'chat', '.claude', 'skills');
+    mkdirSync(real, { recursive: true }); mkdirSync(path.join(top, 'tpl', 'cut'), { recursive: true });
+    symlinkSync(path.join(top, 'deep', 'er'), path.join(top, 'linked'));
+    const at = path.join(top, 'linked', 'chat', '.claude', 'skills', 'cut');
+    const rel = path.relative(realpathSync(path.join(top, 'deep', 'er', 'chat', '.claude', 'skills')), realpathSync(path.join(top, 'tpl', 'cut')));
+    assert.equal(junctionTarget(at, rel), realpathSync(path.join(top, 'tpl', 'cut')));
+    assert.equal(junctionTarget(path.join(top, 'nope', 'x'), 'y'), path.join(top, 'nope', 'y'), '目录还不在就照原样换算');
+  } finally { rmSync(top, { recursive: true, force: true }); }
+});

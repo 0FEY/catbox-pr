@@ -1,0 +1,433 @@
+// 设置页版式：整列靠左、随右栏变宽到上限为止，区块都占满整列；写了 hidden 的（「选备用模型」那一块）真藏起来。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createCatbox } from '../server.mjs';
+import { openBrowser } from './_browser.mjs';
+
+const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const browser = await openBrowser();
+test.after(() => browser?.close());
+
+test('设置页：存储旁边写一共占多大；备用模型那块只在「换备用模型」时出现；滑条、统计格和列表一样宽，跟着右栏变', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-settings-'));
+  const home = path.join(top, 'home');
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(home, 'roots.json'), '[]');
+  await writeFile(path.join(home, 'agents.json'), JSON.stringify({ onLimit: { mode: 'wait', fallbacks: [] } }));
+  const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), templatesDir: path.join(top, 'templates'), agentOptions: { models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const page = await browser.newPage({ viewport: { width: 700, height: 900 } });
+  try {
+    await page.route('**/api/inventory?id=catbox', r => r.fulfill({ contentType: 'application/json', body: JSON.stringify({ sections: [{ size: 1610612736 }, { size: 536870912 }] }) }));
+    await page.goto(`http://127.0.0.1:${box.server.address().port}/raw/catbox/tabs/settings/index.html?lang=zh`);
+    await page.waitForFunction(() => document.getElementById('storage-size').textContent);
+    assert.equal(await page.textContent('#storage-size'), '2.0 GB', '存储旁边写着一共占多大');
+    assert.equal(await page.$eval('#storage-open', b => b.textContent), '查看', '数字在按钮外面');
+    await page.click('#subtabs > :nth-child(2)');
+    await page.waitForSelector('#limit-modes .pill');
+    const shown = () => page.$eval('#limit-backups', e => getComputedStyle(e).display !== 'none');
+    assert.equal(await shown(), false, '「等恢复后接着做」时不显示选备用模型');
+    await page.click('#limit-modes .pill:nth-child(3)');
+    await page.waitForFunction(() => !document.getElementById('limit-backups').hidden);
+    assert.equal(await shown(), true, '「换备用模型」时显示');
+
+    const width = sel => page.$eval(sel, e => Math.round(e.getBoundingClientRect().width));
+    const col = await width('#pane-agent');
+    assert.equal(await width('.winrow'), col, '上下文窗口滑条占满整列');
+    await page.click('#subtabs > :nth-child(4)');
+    await page.waitForSelector('.bk-stats');
+    assert.equal(await width('.bk-stats'), await width('#pane-data'), '数据页统计格占满整列');
+    // 手机上英文：「额度用完时」三个选项都在屏幕里，不切掉最后一个
+    await page.setViewportSize({ width: 360, height: 740 });
+    await page.goto(`http://127.0.0.1:${box.server.address().port}/raw/catbox/tabs/settings/index.html?lang=en`);
+    await page.click('#subtabs > :nth-child(2)');
+    await page.waitForSelector('#limit-modes .pill');
+    const cut = await page.$$eval('#limit-modes .pill', l => l.filter(b => { const r = b.getBoundingClientRect(), box = b.parentElement.getBoundingClientRect(); return r.right > Math.min(innerWidth, box.right) + 1; }).map(b => b.textContent));
+    assert.deepEqual(cut, [], '选项被切掉了');
+  } finally {
+    await page.close();
+    box.server.closeAllConnections?.(); box.server.close();
+    await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('设置页：Agent 和存储取得慢时，皮肤语言先出来，慢的那几块转圈，取到了换成内容', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-settings-'));
+  const home = path.join(top, 'home');
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(home, 'roots.json'), '[]');
+  const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), templatesDir: path.join(top, 'templates'), agentOptions: { models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const page = await browser.newPage({ viewport: { width: 700, height: 900 } });
+  let release;
+  const gate = new Promise(r => { release = r; });
+  try {
+    await page.route('**/api/agents/models', async r => { await gate; await r.continue(); });
+    await page.route('**/api/inventory?id=catbox', async r => { await gate; await r.fulfill({ contentType: 'application/json', body: JSON.stringify({ sections: [{ size: 1073741824 }] }) }); });
+    await page.goto(`http://127.0.0.1:${box.server.address().port}/raw/catbox/tabs/settings/index.html?lang=zh`);
+    await page.waitForSelector('#langs .pill[aria-checked="true"]', { timeout: 10000 });
+    const waiting = () => page.evaluate(() => ['storage-size', 'pane-agent', 'integrations', 'connections'].filter(id => document.getElementById(id).dataset.wait));
+    assert.deepEqual(await waiting(), ['storage-size', 'pane-agent', 'integrations', 'connections'], '慢的几块在转圈');
+    assert.ok(await page.$eval('#storage-size', e => e.getBoundingClientRect().width > 0 && getComputedStyle(e).backgroundImage.includes('loading')), '存储那里看得见转圈');
+    release();
+    await page.waitForFunction(() => document.getElementById('storage-size').textContent === '1.0 GB' && !document.getElementById('pane-agent').dataset.wait, null, { timeout: 10000 });
+    assert.deepEqual(await waiting(), [], '取到了都不转了');
+  } finally {
+    release();
+    await page.close();
+    box.server.closeAllConnections?.(); box.server.close();
+    await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('设置页：重新扫描完（inventory 事件）存储数字跟着变，不用重开页面', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-settings-'));
+  const home = path.join(top, 'home');
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(home, 'roots.json'), '[]');
+  const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), templatesDir: path.join(top, 'templates'), agentOptions: { models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${box.server.address().port}`;
+  const page = await browser.newPage({ viewport: { width: 700, height: 900 } });
+  let size = 1073741824;
+  try {
+    await page.route('**/api/inventory?id=catbox', r => r.fulfill({ contentType: 'application/json', body: JSON.stringify({ sections: [{ size }] }) }));
+    await page.goto(`${base}/raw/catbox/tabs/settings/index.html?lang=zh`);
+    await page.waitForFunction(() => document.getElementById('storage-size').textContent === '1.0 GB', null, { timeout: 10000 });
+    size = 3 * 1073741824;
+    await fetch(`${base}/api/inventory/scan`, { method: 'POST', headers: { 'X-Catbox': '1' } });
+    await page.waitForFunction(() => document.getElementById('storage-size').textContent === '3.0 GB', null, { timeout: 10000 });
+  } finally {
+    await page.close();
+    box.server.closeAllConnections?.(); box.server.close();
+    await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('设置 › 连接：配对的设备（https 进来的）上不放授权、登录、删除（接口只给本机，点了没反应）；本机照常有', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-settings-'));
+  const home = path.join(top, 'home');
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(home, 'roots.json'), '[]');
+  const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), templatesDir: path.join(top, 'templates'), agentOptions: { models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${box.server.address().port}`;
+  const ctx = await browser.newContext({ viewport: { width: 700, height: 900 }, ignoreHTTPSErrors: true });
+  try {
+    // 假装是从外面 https 进来的：同一套页面和接口，换成 https 的地址
+    await ctx.route('https://catbox.test/**', async r => { const u = new URL(r.request().url()); if (u.pathname === '/api/events') return r.abort().catch(() => {}); try { const res = await fetch(base + u.pathname + u.search, { method: r.request().method(), headers: r.request().headers(), body: r.request().postData() || undefined }); await r.fulfill({ status: res.status, headers: Object.fromEntries(res.headers), body: Buffer.from(await res.arrayBuffer()) }); } catch { await r.abort().catch(() => {}); } });
+    const acts = async url => {
+      const page = await ctx.newPage();
+      await page.goto(`${url}/raw/catbox/tabs/settings/index.html?lang=zh`);
+      await page.getByText('连接', { exact: true }).first().click();
+      await page.waitForFunction(() => document.querySelectorAll('#connections .int-row, #connections [class*=row]').length > 0, null, { timeout: 10000 });
+      const got = await page.$$eval('#connections button', b => b.map(x => x.textContent.trim()));
+      await page.close();
+      return got;
+    };
+    assert.ok((await acts(base)).includes('授权'), '本机有授权');
+    assert.deepEqual((await acts('https://catbox.test')).filter(t => /授权|登录|删除/.test(t)), [], '配对的设备上没有');
+  } finally {
+    await ctx.close();
+    box.server.closeAllConnections?.(); box.server.close();
+    await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('设置 › 连接：点了授权没成（比如还没有 OAuth 客户端），原因写在那一行下面，不是点了没反应', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-settings-'));
+  const home = path.join(top, 'home');
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(home, 'roots.json'), '[]');
+  const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), templatesDir: path.join(top, 'templates'), agentOptions: { models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const page = await browser.newPage({ viewport: { width: 700, height: 900 } });
+  try {
+    await page.route('**/api/connections/login', r => r.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: '缺少 Google OAuth 客户端' }) }));
+    await page.goto(`http://127.0.0.1:${box.server.address().port}/raw/catbox/tabs/settings/index.html?lang=zh`);
+    await page.getByText('连接', { exact: true }).first().click();
+    await page.locator('#connections button', { hasText: '授权' }).first().click();
+    await page.waitForSelector('#connections .int-err', { timeout: 5000 });
+    assert.equal(await page.textContent('#connections .int-err'), '缺少 Google OAuth 客户端');
+    await page.locator('#connections button', { hasText: '授权' }).first().click();
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator('#connections .int-err').count(), 1, '再点不叠一串');
+  } finally {
+    await page.close();
+    box.server.closeAllConnections?.(); box.server.close();
+    await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('存储页英文：磁盘、按种类两个环形图的读屏文字和悬停提示是英文（对话名照原样）', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-settings-'));
+  const home = path.join(top, 'home');
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(home, 'roots.json'), '[]');
+  const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), templatesDir: path.join(top, 'templates'), agentOptions: { models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const page = await browser.newPage({ viewport: { width: 700, height: 900 } });
+  try {
+    const G = 1073741824;
+    const body = { disk: { total: 500 * G, free: 120 * G }, sections: [
+      { owner: '猫窝', size: 6 * G, groups: [{ name: '模型', size: 4 * G, items: [] }, { name: '缓存', size: 2 * G, items: [] }] },
+      { owner: '我的小项目', size: 1 * G, groups: [{ name: '缓存', size: G, items: [{ name: 'Homebrew 下载缓存', size: G / 2, path: '/x/a', cache: true }, { name: 'Playwright 浏览器', size: G / 4, path: '/x/b', cache: true }, { name: 'npm 缓存', size: G / 4, path: '/x/c', cache: true }] }] },
+    ] };
+    await page.route('**/api/inventory?id=catbox', r => r.fulfill({ contentType: 'application/json', body: JSON.stringify(body) }));
+    await page.goto(`http://127.0.0.1:${box.server.address().port}/raw/catbox/tabs/inventory/storage.html?id=catbox&lang=en`);
+    await page.waitForSelector('.pie svg');
+    await page.waitForTimeout(300);
+    const got = await page.$$eval('.pie svg', l => l.map(s => [s.getAttribute('aria-label'), ...[...s.querySelectorAll('title')].map(t => t.textContent)]));
+    // 「按对话」那张全是对话名，照原样；别的两张不留中文
+    const byChat = got.find(l => /^By chat: /.test(l[0]));
+    assert.ok(byChat?.some(t => /我的小项目/.test(t)), `对话名照原样 ${JSON.stringify(got)}`);
+    for (const t of got.filter(l => l !== byChat).flat()) assert.doesNotMatch(t, /[㐀-鿿]/, JSON.stringify(got));
+    assert.match(got[0][0], /^Disk: /);
+    // 分组「模型」是复数标题（Models），跟选模型那里的 Model 分开译
+    assert.ok(got.some(l => /Models 4\.0 GB/.test(l[0])), JSON.stringify(got));
+    assert.equal(await page.$eval('.gname', d => d.firstChild.textContent), 'Models');
+    // 平台自己起的缓存名也换成英文
+    assert.deepEqual(await page.$$eval('.row .what b', l => l.map(b => b.textContent)), ['Homebrew download cache', 'Playwright browsers', 'npm cache']);
+  } finally {
+    await page.close();
+    box.server.closeAllConnections?.(); box.server.close();
+    await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+
+test('设置页：点皮肤、语言时没连上：说一声，按钮不卡在转圈，连上了再点照样能换', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-settings-'));
+  const home = path.join(top, 'home');
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(home, 'roots.json'), '[]');
+  await writeFile(path.join(home, 'theme.json'), JSON.stringify({ mode: 'light', lang: 'zh' }));
+  const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), templatesDir: path.join(top, 'templates'), agentOptions: { models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const page = await browser.newPage({ viewport: { width: 700, height: 900 } });
+  const said = [];
+  page.on('dialog', d => { said.push(d.message()); void d.dismiss(); });
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  let down = 'abort';
+  try {
+    await page.route('**/api/theme', r => (r.request().method() === 'POST' && down === 'abort' ? r.abort() : r.request().method() === 'POST' && down === '502json' ? r.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({ message: 'Bad Gateway' }) }) : r.fallback()));
+    await page.goto(`http://127.0.0.1:${box.server.address().port}/raw/catbox/tabs/settings/index.html?lang=zh`);
+    await page.waitForSelector('#langs .pill[aria-checked="true"]', { timeout: 10000 });
+    await page.click('#langs .pill:has-text("English")');
+    for (let i = 0; i < 30 && !said.length; i++) await page.waitForTimeout(100);
+    assert.equal(said.length, 1, '没连上要说一声');
+    assert.equal(await page.$eval('#langs .pill:has-text("English")', b => b.dataset.wait || ''), '', '按钮不卡在转圈');
+    await page.click('#modes .pill:nth-child(2)');
+    for (let i = 0; i < 30 && said.length < 2; i++) await page.waitForTimeout(100);
+    assert.equal(said.length, 2, '皮肤没存上也说一声');
+    down = '502json';
+    await page.click('#modes .pill:nth-child(2)');
+    for (let i = 0; i < 30 && said.length < 3; i++) await page.waitForTimeout(100);
+    assert.equal(said.length, 3, '502 返回无 error 字段的 JSON 也不静默当成功');
+    assert.equal(await page.$eval('#modes .pill:nth-child(2)', b => b.getAttribute('aria-checked')), 'false', '失败时不误切选中态');
+    assert.deepEqual(errors, [], '没有没接住的出错');
+    down = '';
+    await page.click('#langs .pill:has-text("English")');
+    await page.waitForFunction(() => document.documentElement.lang === 'en' || window.CATBOX_LANG === 'en', null, { timeout: 8000 });
+  } finally {
+    await page.close();
+    box.server.closeAllConnections?.(); box.server.close();
+    await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('设置页英文界面：Agent 名、模型名、生图档位、备份说明里夹的中文都换成英文（名字本身不乱翻）', { skip: browser ? false : '这台机器没装 Playwright' }, async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-settings-en-'));
+  const home = path.join(top, 'home');
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(home, 'roots.json'), '[]');
+  const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), templatesDir: path.join(top, 'templates'), agentOptions: { models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const page = await browser.newPage({ viewport: { width: 700, height: 900 } });
+  const json = body => r => r.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
+  try {
+    await page.route('**/api/agents/models', json({ hidden: [], models: [
+      { agent: 'goose', group: 'Goose (本地)', model: 'qwen', name: 'qwen', efforts: [], enabled: true },
+      { agent: 'codebuddy', group: 'CodeBuddy', model: 'hy', name: 'Hy4 flash', efforts: [], enabled: true },
+    ] }));
+    await page.route('**/api/agents', json({ agents: [{ id: 'codex', name: 'Codex' }], imageModels: { local: ['z-image-turbo'], codex: ['gpt-image-1.5'] }, imageTune: { codex: { model: 'gpt-image-1.5', effort: 'medium' } }, onLimit: { mode: 'wait', fallbacks: [] } }));
+    await page.route('**/api/dev/integrations', json({ backup: { kind: 'drive', configured: true }, git: { configured: false } }));
+    await page.goto(`http://127.0.0.1:${box.server.address().port}/raw/catbox/tabs/settings/index.html?lang=en`);
+    await page.waitForSelector('.int-val', { state: 'attached' });
+    await page.waitForSelector('#image-models .mchip', { state: 'attached' });
+    const han = await page.evaluate(() => [...document.querySelectorAll('#chat-models .ag-head b, #chat-models .mchip, #image-models .ag-head b, #image-models .mchip, .int-val')].map(e => e.textContent).join('\n').match(/[一-鿿]+/g));
+    assert.equal(han, null, `没有中文：${han}`);
+    const text = await page.evaluate(() => document.body.textContent);
+    for (const want of ['Goose (local)', 'Hy4 flash', 'gpt-image-1.5 · high', 'Local (Z-Image)', 'Hourly incremental snapshots', 'No remote repository set up']) assert.ok(text.includes(want), want);
+  } finally {
+    await page.close();
+    box.server.closeAllConnections?.(); box.server.close();
+    await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('设置 › 备份：没选时标红；选文件夹挂上猫窝的三条快照定时，路径不对当场说；改选整机备份就把定时关掉', { skip: browser ? false : '这台机器没装 Playwright' }, async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-settings-bk-'));
+  const home = path.join(top, 'home'), nest = path.join(top, 'nest'), dest = path.join(top, 'disk');
+  await mkdir(home, { recursive: true }); await mkdir(dest, { recursive: true }); await mkdir(path.join(nest, '.catbox'), { recursive: true });
+  await writeFile(path.join(home, 'roots.json'), '[]');
+  const box = createCatbox({ home, selfDir: plat, catboxDir: nest, templatesDir: path.join(top, 'templates'), agentOptions: { models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const page = await browser.newPage({ viewport: { width: 700, height: 900 } });
+  const tasks = async () => JSON.parse(await readFile(path.join(nest, '.catbox', 'schedules.json'), 'utf8').catch(() => '[]'));
+  const row = () => page.locator('#integrations .int-row').first();
+  try {
+    await page.goto(`http://127.0.0.1:${box.server.address().port}/raw/catbox/tabs/settings/index.html?lang=zh`);
+    await page.click('#subtabs > :nth-child(3)');
+    await page.waitForSelector('#integrations .int-row');
+    assert.match(await row().locator('.int-dot').getAttribute('class'), /\bbad\b/, '没备份标红');
+    assert.equal(await row().locator('.int-status').textContent(), '未配置');
+    await row().locator('.int-btn').click();
+    await page.click('.int-chip:has-text("文件夹")');
+    await page.fill('.int-folder input', 'relative/path');
+    await page.click('.int-folder .int-btn');
+    await page.waitForSelector('.int-pick .int-err');
+    assert.equal(await page.textContent('.int-pick .int-err'), '要写完整的文件夹路径');
+    assert.deepEqual(await tasks(), [], '没选好不挂定时');
+    await page.fill('.int-folder input', dest);
+    await page.click('.int-folder .int-btn');
+    await page.waitForSelector('.int-pick', { state: 'detached' });
+    assert.match(await row().locator('.int-val').textContent(), /catbox-snapshots/);
+    assert.match(await row().locator('.int-dot').getAttribute('class'), /\bon\b/);
+    assert.deepEqual(JSON.parse(await readFile(path.join(home, 'backup.json'), 'utf8')), { kind: 'folder', folder: dest });
+    let list = await tasks();
+    assert.deepEqual(list.map(t => [t.id, !!t.off]), [['hourly-snapshot', false], ['daily-snapshot-prune', false], ['monthly-restore-drill', false]]);
+    assert.match(list[0].command, /^node ".*platform\/bin\/snapshot\.mjs" backup$/);
+    await row().locator('.int-btn').click();
+    await page.click('.int-chip:has-text("整机备份")');
+    await page.waitForSelector('.int-pick', { state: 'detached' });
+    assert.equal(await row().locator('.int-status').textContent(), '自备份');
+    list = await tasks();
+    assert.equal(list.length, 3);
+    assert.ok(list.every(t => t.off), '整机备份不拍快照');
+  } finally {
+    await page.close();
+    box.server.closeAllConnections?.(); box.server.close();
+    await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('设置 › 通用：WebView 调试开关仅在安卓壳里显示，默认关、切换实时通知原生桥，英文界面无残留中文', { skip: browser ? false : '这台机器没装 Playwright' }, async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-settings-wd-'));
+  const home = path.join(top, 'home');
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(home, 'roots.json'), '[]');
+  const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), templatesDir: path.join(top, 'templates'), agentOptions: { models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${box.server.address().port}`;
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  try {
+    // 桌面/浏览器环境：不显示 WebView 调试开关
+    await page.goto(`${base}/raw/catbox/tabs/settings/index.html?lang=zh`);
+    await page.waitForSelector('#modes .pill');
+    assert.equal(await page.$eval('#sec-webdebug', e => e.hidden), true, '非安卓壳隐藏 WebView 调试');
+
+    // 安卓壳环境（带 CatboxAndroid.webDebug / setWebDebug）：显示开关、默认关、切换写入原生桥
+    await page.addInitScript(() => {
+      let on = false;
+      window.__wdCalls = [];
+      window.CatboxAndroid = {
+        webDebug: () => on,
+        setWebDebug: v => { on = !!v; window.__wdCalls.push(!!v); },
+      };
+    });
+    await page.goto(`${base}/raw/catbox/tabs/settings/index.html?lang=zh`);
+    await page.waitForSelector('#sec-webdebug:not([hidden])');
+    assert.equal(await page.$eval('#webdebug', e => e.checked), false, '默认关闭');
+    await page.click('#webdebug');
+    assert.deepEqual(await page.evaluate(() => window.__wdCalls), [true], '勾选后开启调试');
+    await page.click('#webdebug');
+    assert.deepEqual(await page.evaluate(() => window.__wdCalls), [true, false], '取消后关闭调试');
+
+    // 英文界面：无中文残留
+    await page.goto(`${base}/raw/catbox/tabs/settings/index.html?lang=en`);
+    await page.waitForSelector('#sec-webdebug:not([hidden])');
+    const txt = await page.textContent('#sec-webdebug');
+    assert.doesNotMatch(txt, /[\u4e00-\u9fa5]/, `英文界面有残留中文：${txt}`);
+    assert.match(txt, /WebView debugging/);
+  } finally {
+    await page.close();
+    box.server.closeAllConnections?.(); box.server.close();
+    await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('设置 › 连接 › 设备：移除不弹系统确认框，第一下变「确认移除」，再点才移除', { skip: browser ? false : '这台机器没装 Playwright' }, async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-settings-dev-'));
+  const home = path.join(top, 'home');
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(home, 'roots.json'), '[]');
+  const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), templatesDir: path.join(top, 'templates'), agentOptions: { models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const page = await browser.newPage({ viewport: { width: 700, height: 900 } });
+  const dialogs = [], removed = [];
+  page.on('dialog', d => { dialogs.push(d.message()); void d.dismiss(); });
+  let list = [{ id: 'd1', name: '测试平板', seen: Date.now(), online: true }];
+  try {
+    await page.route('**/api/devices', r => r.fulfill({ json: { devices: list } }));
+    await page.route('**/api/devices/remove', async r => { removed.push(JSON.parse(r.request().postData() || '{}').id); list = []; await r.fulfill({ json: { removed: true } }); });
+    await page.goto(`http://127.0.0.1:${box.server.address().port}/raw/catbox/tabs/settings/index.html?lang=zh`);
+    await page.getByText('连接', { exact: true }).first().click();
+    const btn = page.locator('#devices button', { hasText: '移除' });
+    await btn.waitFor({ timeout: 10000 });
+    await btn.click();
+    assert.equal(await page.locator('#devices button.sure').textContent(), '确认移除');
+    assert.deepEqual(removed, [], '第一下不移除');
+    await page.locator('#devices button.sure').click();
+    for (let i = 0; i < 30 && !removed.length; i++) await page.waitForTimeout(100);
+    assert.deepEqual(removed, ['d1'], '再点才移除');
+    assert.deepEqual(dialogs, [], '没有系统弹框');
+  } finally {
+    await page.close();
+    box.server.closeAllConnections?.(); box.server.close();
+    await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('皮肤命名与默认黑夜 + 桌面三栏与分割线零空隙', { skip: browser ? false : '这台机器没装 Playwright' }, async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-flush-theme-'));
+  const home = path.join(top, 'home');
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(home, 'roots.json'), '[]');
+  const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), templatesDir: path.join(top, 'templates'), agentOptions: { models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  try {
+    await page.goto(`http://127.0.0.1:${box.server.address().port}/`);
+    await page.waitForSelector('#mid .bar');
+    const gaps = await page.evaluate(() => {
+      const r = el => el.getBoundingClientRect();
+      const s1 = r(document.getElementById('split1')), s2 = r(document.getElementById('split2'));
+      const left = r(document.getElementById('left')), bar = r(document.querySelector('#mid .bar')), tabs = r(document.getElementById('tabs'));
+      return {
+        s1w: Math.round(s1.width), s2w: Math.round(s2.width),
+        g1: Math.abs(s1.left - left.right), g2: Math.abs(bar.left - s1.right),
+        g3: Math.abs(s2.left - bar.right), g4: Math.abs(tabs.left - s2.right),
+      };
+    });
+    assert.deepEqual([gaps.s1w, gaps.s2w], [1, 1], '分割线宽度为 1px');
+    assert.ok(gaps.g1 < 0.5 && gaps.g2 < 0.5 && gaps.g3 < 0.5 && gaps.g4 < 0.5, `各栏顶条紧贴分割线零空隙：${JSON.stringify(gaps)}`);
+    await page.goto(`http://127.0.0.1:${box.server.address().port}/raw/catbox/tabs/settings/index.html?lang=zh`);
+    await page.waitForSelector('#modes .pill');
+    const pills = await page.$$eval('#modes .pill', els => els.map(e => [e.textContent.trim(), e.getAttribute('aria-checked')]));
+    assert.deepEqual(pills, [['跟随系统', 'true'], ['黑夜', 'false'], ['光明', 'false']]);
+    await page.goto(`http://127.0.0.1:${box.server.address().port}/raw/catbox/tabs/settings/index.html?lang=en`);
+    await page.waitForSelector('#modes .pill');
+    const enPills = await page.$$eval('#modes .pill', els => els.map(e => e.textContent.trim()));
+    assert.deepEqual(enPills, ['System', 'Dark', 'Light']);
+  } finally {
+    await page.close();
+    box.server.closeAllConnections?.(); box.server.close();
+    await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});

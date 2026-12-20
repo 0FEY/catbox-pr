@@ -1,0 +1,299 @@
+// 背景任务（原名「集群」）：藏在幕后干活的东西（左栏看得见的项目对话本身不算）。三类：
+//   1. 对话派出去的子 Agent（Claude 的 Agent/Task 工具，记录在 ~/.claude/projects/<目录>/<会话>/subagents/agent-*.jsonl，旁边 meta.json 写了做什么、做完没）；
+//   2. 对话在后台起的别家命令行（codex exec、claude -p、agy……），从进程树找：对话服务起的 Agent 进程下面又起的 Agent 进程；
+//   3. 对话挂着的后台任务（后台命令、Monitor、Workflow）和定好的回来时间（ScheduleWakeup），从这段对话的 Claude 记录里读，
+//      只算 Claude 进程还活着的对话、进程起来以后开的（进程重开过，之前的就没了）。
+// GET /api/cluster?id=<项目> → { nodes: [{ id, name, parent, kind: 'talk' | 'agent' | 'job', phase, agent?, task?, step?, at? }] }：
+// talk 是派活的那段对话（图上的锚点，只列有背景任务的），agent 是幕后的 Agent，job 是后台任务，parent 指向派它的对话或上一层幕后 Agent。
+// 加 &talks=1（「开发 › 后台」用）：范围内正在跑或等你回答的项目对话本身也列上（talk 带 busy: 'run' | 'ask'），本项目和各下级都算。
+import { open, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { agyScanner, claudeScanner } from '../lib/agent/phase.mjs';
+import { toolLabel } from '../lib/agent/transcript.mjs';
+import { claudeTaskRoots, cwdTable, processTable } from '../lib/os.mjs';
+
+const AGENT_BIN = /(?:^|\/)(claude|codex|agy|goose|codebuddy|gemini|cursor-agent|copilot|kiro-cli|qoder)(?:\s|$)/;
+const BOOL_FLAGS = new Set(['--json', '--verbose', '--skip-git-repo-check', '--full-auto', '--dangerously-bypass-approvals-and-sandbox', '--dangerously-skip-permissions', '-p', '--print', '--ephemeral', '--yolo']);
+const RUN_FRESH_MS = 10 * 60e3;
+const cut = (s, n) => { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? `${s.slice(0, n - 1)}…` : s; };
+const encodeDir = d => d.replace(/[^A-Za-z0-9]/g, '-');
+// ps 的 etime：[[dd-]hh:]mm:ss → 毫秒
+const etimeMs = e => { const [d, rest] = e.includes('-') ? e.split('-') : ['0', e]; return (rest.split(':').map(Number).reduce((s, x) => s * 60 + x, 0) + Number(d) * 86400) * 1000; };
+const JOB_NAMES = { Bash: '后台命令', Monitor: '盯着', Workflow: '工作流' };
+
+// 命令行里交给它的那句话：跳过开关和开关的值，剩下的就是任务
+function taskOfCmd(cmd) {
+  const t = cmd.split(/\s+/).slice(1);
+  let i = 0, rest = [];
+  while (i < t.length) {
+    const x = t[i];
+    if (x === 'exec' || x === 'e' || x === 'run' || x === 'acp') { i++; continue; }
+    if (x.startsWith('-')) { i += BOOL_FLAGS.has(x) || x.includes('=') ? 1 : 2; rest = []; continue; }
+    rest.push(x); i++;
+  }
+  return cut(rest.join(' '), 80);
+}
+
+// 读 Antigravity 子 Agent 自己的 transcript.jsonl 末行判断它是否还在跑：
+// 异常报错停下（status=ERROR/FAILED/CANCELLED 或重试耗尽）、说完最后一轮回复进入 idle（无 tool_calls）、或超过 RUN_FRESH_MS 毫无写入，都算已结束，不再挂在后台条里
+const AGY_SUB_SETTLE_MS = 15e3;
+export function agySubAlive(tailText, mtimeMs, nowMs = Date.now()) {
+  if (nowMs - mtimeMs > RUN_FRESH_MS) return false;
+  let last = null;
+  const lines = String(tailText || '').trim().split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const s = lines[i].trim();
+    if (!s) continue;
+    try { last = JSON.parse(s); break; } catch { /* 忽略半行 */ }
+  }
+  if (!last || typeof last !== 'object') return true;
+  if (nowMs - mtimeMs <= AGY_SUB_SETTLE_MS) return true;
+  const st = String(last.status || '').toUpperCase();
+  if (st === 'ERROR' || st === 'FAILED' || st === 'CANCELLED') return false;
+  if (last.type === 'ERROR_MESSAGE' && /Retries remaining:\s*0\b/i.test(`${last.error || ''}\n${last.content || ''}`)) return false;
+  if (last.type === 'PLANNER_RESPONSE' && st === 'DONE' && (!Array.isArray(last.tool_calls) || !last.tool_calls.length)) return false;
+  return true;
+}
+
+// 读文件末尾一段（子 Agent 记录可能很大）
+async function tail(file, bytes = 96 * 1024) {
+  const fh = await open(file, 'r').catch(() => null);
+  if (!fh) return '';
+  try {
+    const { size } = await fh.stat();
+    const start = Math.max(0, size - bytes), buf = Buffer.alloc(size - start);
+    await fh.read(buf, 0, buf.length, start);
+    return buf.toString('utf8');
+  } finally { await fh.close(); }
+}
+// 后台任务跟着 Agent 进程走，所以从进程起来那一刻往后的记录都要看：记录里夹着整段请求快照这种一行上百 KB 的，
+// 只读末尾一段会把早先起的 Monitor、后台命令挤出去。头一回往回找到起点，之后每次只读新加的那段接着喂。
+const STEP = 4 << 20;
+async function startOffset(fh, size, since) {
+  let end = size;
+  while (end > 0) {
+    const start = Math.max(0, end - STEP), buf = Buffer.alloc(end - start);
+    await fh.read(buf, 0, buf.length, start);
+    const times = [...buf.toString('latin1').matchAll(/"(?:timestamp|created_at)":"([^"]+)"/g)].map(m => Date.parse(m[1])).filter(Number.isFinite);
+    // 这一块里已经有进程起来之前的行：从再往前一块开始读，起点落在半行里也不丢起来之后的第一行
+    if (times.some(t => t < since)) return Math.max(0, start - STEP);
+    end = start;
+  }
+  return 0;
+}
+function follow(cache, file, since, make) {
+  // 同一份记录同时来两回（几个页面一起取）排着读，不重复喂
+  const key = `lock:${file}`, prev = cache.get(key) || Promise.resolve();
+  const run = prev.catch(() => {}).then(() => followNow(cache, file, since, make));
+  cache.set(key, run);
+  run.finally(() => { if (cache.get(key) === run) cache.delete(key); }).catch(() => {});
+  // 好久没人看的扔掉，记录换了的跟着换
+  for (const [k, v] of cache) if (v?.used && Date.now() - v.used > 30 * 60e3) cache.delete(k);
+  return run;
+}
+async function followNow(cache, file, since, make) {
+  const fh = await open(file, 'r').catch(() => null);
+  if (!fh) return null;
+  try {
+    const { size } = await fh.stat();
+    let c = cache.get(file);
+    if (!c || size < c.pos) { c = { pos: await startOffset(fh, size, since), rest: null, sc: make() }; c.skipFirst = c.pos > 0; cache.set(file, c); }
+    while (c.pos < size) {
+      const n = Math.min(STEP, size - c.pos), chunk = Buffer.alloc(n);
+      await fh.read(chunk, 0, n, c.pos);
+      c.pos += n;
+      const buf = c.rest ? Buffer.concat([c.rest, chunk]) : chunk;
+      let from = 0;
+      for (let i = buf.indexOf(10); i >= 0; i = buf.indexOf(10, from)) {
+        if (c.skipFirst) c.skipFirst = false;
+        else if (i > from) c.sc.feed(buf.toString('utf8', from, i));
+        from = i + 1;
+      }
+      // 还没写完的半行留着下回接上；夹在中间的超大行（快照）不攒着，反正不解析
+      c.rest = from < buf.length ? buf.subarray(from) : null;
+      if (c.rest && c.rest.length > 64 << 20) { c.rest = null; c.skipFirst = true; }
+    }
+    c.used = Date.now();
+    return c.sc;
+  } finally { await fh.close(); }
+}
+function lastStep(text) {
+  const lines = text.split('\n').filter(Boolean).reverse();
+  for (const l of lines) {
+    let j; try { j = JSON.parse(l); } catch { continue; }
+    const c = j?.message?.content;
+    if (j?.type === 'assistant' && Array.isArray(c)) {
+      const t = [...c].reverse().find(b => b?.type === 'tool_use');
+      if (t) return cut(toolLabel(t.name, t.input || {}), 60);
+    }
+  }
+  return '';
+}
+
+// 后台命令、Monitor 是 Claude 底下真跑着的一个 shell（命令行里是 eval '<那条命令>'）：以进程为准，
+// 记录里的结束通知有好几种写法（带状态、不带状态的到期、中途接在别的返回后面），漏认一种就会一直显示在等。
+// 拿不到子进程（cmds 为空值）或没有命令（Monitor 的 ws）时只能信记录
+export function running(job, cmds) {
+  const cmd = job?.input?.command;
+  if (!Array.isArray(cmds) || typeof cmd !== 'string' || !['Bash', 'Monitor'].includes(job.name)) return true;
+  const first = cmd.split('\n').map(l => l.trim()).find(Boolean);
+  if (!first) return true;
+  const probe = first.slice(0, 80), quoted = first.replace(/'/g, "'\\''").slice(0, 80);
+  return cmds.some(c => c.includes(quoted) || c.includes(probe));
+}
+
+export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), '.claude', 'projects'), agyDir = path.join(homedir(), '.gemini', 'antigravity-cli', 'brain'), now = Date.now, ps = processTable, cwdOf = cwdTable, phases = async () => new Map(), sessions = null }) {
+  const chatServer = path.join(selfDir, 'chat-server.mjs');
+  const real = p => realpath(p).catch(() => path.resolve(p));
+  const followed = new Map();
+
+  async function processes(byDir) {
+    const rows = (await ps()).split('\n').map(l => /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(l)).filter(Boolean)
+      .map(m => ({ pid: +m[1], ppid: +m[2], etime: m[3], cmd: m[4] }));
+    const server = rows.find(r => r.cmd.includes(chatServer));
+    if (!server) return { agents: [], live: [] };
+    const kids = new Map();
+    for (const r of rows) { if (!kids.has(r.ppid)) kids.set(r.ppid, []); kids.get(r.ppid).push(r); }
+    const roots = (kids.get(server.pid) || []).filter(r => AGENT_BIN.test(r.cmd.split(/\s+/)[0]) || AGENT_BIN.test(r.cmd));
+    if (!roots.length) return { agents: [], live: [] };
+    // 对话进程是哪段对话：看它的工作目录
+    const talkOf = new Map();
+    let pid = 0;
+    for (const l of (await cwdOf(roots.map(r => r.pid))).split('\n')) {
+      if (l[0] === 'p') pid = +l.slice(1);
+      else if (l[0] === 'n' && pid) { const id = byDir.get(await real(l.slice(1))); if (id) talkOf.set(pid, id); }
+    }
+    const out = [];
+    const walk = (r, parent, talk) => {
+      for (const k of kids.get(r.pid) || []) {
+        const bin = AGENT_BIN.exec(k.cmd.split(/\s+/)[0]) || (/^(?:\S*\/)?(?:node|bun)\s+\S*(codex|claude|agy)\S*/.exec(k.cmd));
+        if (bin) {
+          const id = `p${k.pid}`;
+          out.push({ id, kind: 'agent', parent, talk, agent: bin[1], name: bin[1], task: taskOfCmd(k.cmd), phase: 'run', since: k.etime });
+          walk(k, id, talk);
+        } else walk(k, parent, talk);
+      }
+    };
+    const live = [];
+    for (const r of roots) {
+      const t = talkOf.get(r.pid);
+      if (!t) continue;
+      walk(r, t, t);
+      const sid = /--(?:resume|session-id)[= ]([0-9a-f-]{36})/.exec(r.cmd)?.[1];
+      // 它底下全部子孙进程的命令行：后台命令、Monitor 还在不在，看这里有没有它那条命令
+      const cmds = [], down = p => { for (const k of kids.get(p) || []) { cmds.push(k.cmd); down(k.pid); } };
+      down(r.pid);
+      if (sid) live.push({ talk: t, sid, startedAt: now() - etimeMs(r.etime), cmds });
+    }
+    return { agents: out, live };
+  }
+
+  // 活着的对话挂着的后台任务：读它那份 Claude 记录的尾部
+  async function jobs(live, nodes) {
+    const out = [];
+    for (const { talk, sid, startedAt, cmds = null } of live) {
+      const n = nodes.find(x => x.id === talk);
+      if (!n?.dir) continue;
+      let file = path.join(claudeDir, encodeDir(await real(n.dir)), `${sid}.jsonl`);
+      if (!(await stat(file).catch(() => null))) file = path.join(claudeDir, encodeDir(n.dir), `${sid}.jsonl`);
+      const sc = await follow(followed, file, startedAt - 60e3, claudeScanner).catch(() => null);
+      const { jobs: list, wake } = sc ? sc.background({ now: now(), startedAt: startedAt - 60e3 }) : { jobs: [], wake: 0 };
+      // 输出文件：回话里写了的照写；Monitor 这类没写的，到同一个任务目录里按编号找
+      const dirs = [...new Set([...list.filter(j => j.out).map(j => path.dirname(j.out)), ...claudeTaskRoots().map(r => path.join(r, encodeDir(n.dir), sid, 'tasks'))])];
+      const outOf = async j => { if (j.out) return j.out; for (const d of dirs) { const f = path.join(d, `${j.id}.output`); if (await stat(f).catch(() => null)) return f; } return ''; };
+      for (const j of list) {
+        if (j.name === 'Agent' || j.name === 'Task') continue; // 后台子 Agent 在上面按 subagents 记录列了
+        if (!running(j, cmds)) continue;
+        const i = j.input || {};
+        out.push({ id: `j${j.id}`, kind: 'job', parent: talk, talk, name: JOB_NAMES[j.name] || j.name, task: cut(i.description || i.command || toolLabel(j.name, i), 60), phase: 'run', at: j.at, out: await outOf(j) });
+      }
+      if (wake) { const t = new Date(wake); out.push({ id: `w${talk}`, kind: 'job', parent: talk, talk, name: '定时回来', task: `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')} 回来接着干`, phase: 'wait', at: wake }); }
+    }
+    return out;
+  }
+
+  async function subagents(nodes) {
+    const out = [];
+    for (const n of nodes) {
+      if (!n.dir) continue;
+      const base = path.join(claudeDir, encodeDir(n.dir));
+      for (const sess of await readdir(base).catch(() => [])) {
+        const dir = path.join(base, sess, 'subagents');
+        for (const f of (await readdir(dir).catch(() => [])).filter(x => x.endsWith('.jsonl'))) {
+          const file = path.join(dir, f), st = await stat(file).catch(() => null);
+          if (!st || now() - st.mtimeMs > RUN_FRESH_MS) continue;
+          let meta = {};
+          try { meta = JSON.parse(await readFile(file.replace(/\.jsonl$/, '.meta.json'), 'utf8').catch(() => '{}')) || {}; } catch { meta = {}; }
+          if (meta.finished) continue;
+          out.push({ id: `s${f.replace(/^agent-|\.jsonl$/g, '')}`, kind: 'agent', parent: n.id, talk: n.id, agent: 'claude', name: meta.agentType || '子 Agent', task: cut(meta.description, 60), step: lastStep(await tail(file)), model: meta.model || '', phase: 'run', at: st.mtimeMs, file });
+        }
+      }
+    }
+    return out;
+  }
+
+  // 活着的 Antigravity 对话挂着的后台任务与子 Agent：读 ~/.gemini/antigravity-cli/brain/<会话>/.system_generated/logs/transcript.jsonl
+  async function agyJobs(liveSessions, nodes) {
+    const out = [];
+    const allowed = new Set(nodes.map(n => n.id));
+    for (const s of liveSessions) {
+      if (s.agent !== 'antigravity' || !s.native || !allowed.has(s.id)) continue;
+      if (!/^[0-9a-f-]{36}$/i.test(s.native)) continue;
+      const file = path.join(agyDir, s.native, '.system_generated', 'logs', 'transcript.jsonl');
+      if (!(await stat(file).catch(() => null))) continue;
+      const since = (Number(s.startedAt) || 0) - 60e3;
+      const sc = await follow(followed, file, since, () => agyScanner({ brainDir: agyDir })).catch(() => null);
+      const { jobs: list, agents: subs, wake } = sc ? sc.background({ now: now(), startedAt: since }) : { jobs: [], agents: [], wake: 0 };
+      for (const j of list) {
+        const outFile = j.out && (await stat(j.out).catch(() => null)) ? j.out : '';
+        out.push({ id: `aj${j.id}`, kind: 'job', parent: s.id, talk: s.id, name: j.name || '后台命令', task: cut(j.task, 60), phase: 'run', at: j.at, out: outFile });
+      }
+      for (const a of subs) {
+        const subLog = path.join(agyDir, a.id, '.system_generated', 'logs', 'transcript.jsonl');
+        const subSt = await stat(subLog).catch(() => null);
+        if (subSt) {
+          const text = await tail(subLog, 16 * 1024);
+          if (!agySubAlive(text, subSt.mtimeMs, now())) continue;
+        } else if (now() - (Number(a.at) || 0) > RUN_FRESH_MS) {
+          continue;
+        }
+        const subFile = subSt ? subLog : '';
+        out.push({ id: `as${a.id.slice(0, 12)}`, kind: 'agent', parent: s.id, talk: s.id, agent: 'antigravity', name: cut(a.name || '子 Agent', 30), task: cut(a.task, 60), phase: 'run', at: a.at, ...(subFile ? { file: subFile } : {}) });
+      }
+      if (wake) {
+        const t = new Date(wake);
+        out.push({ id: `aw${s.id}`, kind: 'job', parent: s.id, talk: s.id, name: '定时回来', task: `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')} 回来接着干`, phase: 'wait', at: wake });
+      }
+    }
+    return out;
+  }
+
+  async function snapshot(scope = 'catbox', { talks = false } = {}) {
+    const all = (await tree.nodes()).filter(n => !n.missing);
+    const nodes = scope === 'catbox' ? all : all.filter(n => n.id === scope || n.id.startsWith(`${scope}.`));
+    const byDir = new Map();
+    for (const n of nodes) if (n.dir) byDir.set(await real(n.dir), n.id);
+    const [procRes, subs, liveSessions] = await Promise.all([
+      processes(byDir),
+      subagents(nodes),
+      sessions ? sessions().catch(() => []) : Promise.resolve([]),
+    ]);
+    const { agents: procs, live } = procRes;
+    const [claudeJobs, agyItems] = await Promise.all([jobs(live, nodes), agyJobs(liveSessions, nodes)]);
+    const agents = [...subs, ...procs, ...claudeJobs, ...agyItems];
+    const state = talks
+      ? (sessions ? new Map(liveSessions.map(x => [x.id, x.phase])) : await phases().catch(() => new Map()))
+      : new Map();
+    const busy = id => { const p = state.get(id); return p === 'run' || p === 'ask' ? p : ''; };
+    const ids = [...new Set([...agents.map(a => a.talk), ...nodes.filter(n => busy(n.id)).map(n => n.id)])];
+    const anchors = ids.map(id => { const n = nodes.find(x => x.id === id), b = busy(id); return { id, kind: 'talk', name: n?.name || id, parent: '', phase: b ? (b === 'ask' ? 'wait' : 'run') : 'anchor', ...(b ? { busy: b } : {}) }; });
+    return { nodes: [...anchors, ...agents.map(({ talk, ...a }) => a)] };
+  }
+
+  async function handle({ req, url, send }) {
+    if (req.method === 'GET' && url.pathname === '/api/cluster') { send(200, await snapshot(url.searchParams.get('id') || 'catbox', { talks: url.searchParams.get('talks') === '1' })); return true; }
+    return false;
+  }
+  return { snapshot, handle };
+}

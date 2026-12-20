@@ -1,0 +1,26 @@
+// 系统各页发请求连不上（主服务在重启、手机断网）时不露浏览器的原始报错（Failed to fetch、HTTP 502）：请求函数都把 TypeError 换成「没连上」
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const walk = d => readdirSync(d, { withFileTypes: true }).flatMap(e => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]));
+
+test('系统页的请求函数连不上时换成「没连上」', () => {
+  const bad = [];
+  for (const f of walk(path.join(plat, 'tabs')).filter(f => /\.(js|html)$/.test(f))) {
+    const text = readFileSync(f, 'utf8');
+    const lines = text.split('\n');
+    lines.forEach((line, i) => {
+      const m = /^const (post|api) = /.exec(line);
+      if (!m) return;
+      let body = line;
+      for (let j = i + 1; j < lines.length && /^(\s|[).}])/.test(lines[j]); j++) body += `\n${lines[j]}`;
+      if (!/fetch\(/.test(body)) return;
+      if (!/TypeError|\(\) => \(\{ error/.test(body) || /HTTP \$\{|\|\| r\.status\)/.test(body)) bad.push(`${path.relative(plat, f)} ${m[1]}`);
+    });
+  }
+  assert.deepEqual(bad, []);
+});

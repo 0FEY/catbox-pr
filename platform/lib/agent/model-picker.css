@@ -1,0 +1,62 @@
+@import url(/loading.css); /* 额度还没读到时的转圈 .cb-loading（各页共用这张卡，不用各自再引） */
+/* 选模型那张卡（Agent / 模型 / 思考强度三栏 + 额度圆环 + 额度条）：对话框选模型和设置里「选备用模型」共用（model-picker.js） */
+.logintag { display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: 9px; background: color-mix(in oklab, var(--honey) 18%, transparent); color: var(--honey); font: 600 11px/1 -apple-system, "PingFang SC", sans-serif; }
+.ring { position: relative; flex: none; display: inline-block; width: 18px; height: 18px; cursor: default; }
+.ring i { --c: #3fae5a; position: absolute; inset: 0; border-radius: 50%; background: conic-gradient(var(--c) var(--left, 0%), var(--line) 0); }
+.ring i.five { -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2.5px)); mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2.5px)); }
+.ring i.week { inset: 3px; }
+.ring.solo i { inset: 0; -webkit-mask: none; mask: none; }
+.mp-card { flex: none; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 10px; background: color-mix(in oklab, var(--wash) 45%, transparent); overflow: hidden; }
+.mp-cols { display: grid; grid-template-columns: 132px minmax(170px, 1fr) 128px; gap: 0; }
+.mp-col { display: flex; flex-direction: column; min-width: 0; border-right: 1px solid var(--line); overflow: hidden; }
+.mp-col:last-child { border-right: 0; }
+.mp-head { padding: 6px 10px; font: 600 11.5px/1.2 -apple-system, "PingFang SC", sans-serif; color: var(--mute); border-bottom: 1px solid var(--line); white-space: nowrap; }
+.mp-list { display: flex; flex-direction: column; gap: 2px; padding: 4px; height: var(--mp-list-h, 150px); overflow-y: auto; }
+.mp-opt { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; padding: 7px 9px; border: 0; border-radius: 7px; background: none; color: var(--ink); font: 13px/1.3 -apple-system, "PingFang SC", sans-serif; text-align: left; white-space: nowrap; cursor: pointer; }
+.mp-opt:hover { background: var(--wash); }
+.mp-opt[aria-selected="true"] { background: color-mix(in oklab, var(--honey) 18%, transparent); color: var(--ink); font-weight: 600; box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--honey) 55%, transparent); }
+.mp-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mp-quota { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-top: 1px solid var(--line); font: 12px/1.35 -apple-system, "PingFang SC", sans-serif; color: var(--ink); }
+.mp-qlines { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 8px 24px; flex: 1; min-width: 0; font-variant-numeric: tabular-nums; }
+.mp-qcell.five { grid-column: 1; }
+.mp-qcell.week, .mp-qcell.model { grid-column: 2; }
+.mp-qcell.image { grid-column: 1 / -1; }
+.mp-qitem { white-space: nowrap; }
+.mp-qcell { min-width: 0; display: flex; flex-direction: column; gap: 6px; padding: 2px 0 3px; }
+.mp-qcell .mp-qitem { overflow: hidden; text-overflow: ellipsis; }
+.mp-qbar { position: relative; display: block; height: 6px; border-radius: 99px; background: var(--line); }
+.mp-qbar i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 99px; }
+.mp-qbar .now { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; border-radius: 1px; background: var(--ink); }
+.mp-qitem b { font-weight: 600; }
+.mp-qwhen { color: var(--mute); font-size: 11.5px; }
+.mp-qtxt.mute { color: var(--mute); }
+.mp-img-row { display: flex; align-items: center; gap: 8px; padding: 6px 10px; }
+.mp-img-label { flex: none; font: 600 11.5px/1.2 -apple-system, "PingFang SC", sans-serif; color: var(--mute); white-space: nowrap; }
+.mp-img-opts { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; min-width: 0; }
+.mp-opt.compact { width: auto; flex: 0 0 auto; padding: 5px 10px; font-size: 12.5px; }
+.mp-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 2px; }
+.mp-hint { font-size: 12px; color: var(--mute); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mp-acts { display: flex; gap: 8px; flex: none; margin-left: auto; }
+.mp-btn { padding: 6px 14px; border: 1px solid var(--line); border-radius: 9px; background: none; color: var(--ink); font: 13px/1.2 -apple-system, "PingFang SC", sans-serif; white-space: nowrap; cursor: pointer; }
+.mp-btn:hover:not(:disabled) { background: var(--wash); }
+.mp-btn.main { border-color: var(--honey); background: var(--honey); color: var(--honey-ink); font-weight: 600; }
+.mp-btn.main:hover:not(:disabled) { background: var(--honey); filter: brightness(1.05); }
+.mp-btn:disabled { opacity: .45; cursor: default; }
+@media (max-width: 560px) {
+  .mp-cols { grid-template-columns: 1fr; gap: 0; }
+  .mp-col { border-right: 0; border-bottom: 1px solid var(--line); }
+  .mp-col:last-child { border-bottom: 0; }
+  .mp-list { height: auto; max-height: 120px; flex-direction: row; flex-wrap: wrap; }
+  .mp-card.img .mp-list { height: auto; max-height: 100px; }
+  .mp-col:nth-child(2) .mp-list { flex-direction: column; flex-wrap: nowrap; height: var(--mp-list-fit, 150px); max-height: var(--mp-list-fit, 150px); }
+  .mp-card.img .mp-col:nth-child(2) .mp-list { height: auto; max-height: 110px; }
+  .mp-col:nth-child(1) .mp-opt, .mp-col:nth-child(3) .mp-opt { width: auto; flex: 0 0 auto; }
+}
+.mp-card .irings { display: inline-flex; gap: 4px; }
+.mp-card .ring { width: 15px; height: 15px; }
+.mp-card .ring i.five { -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2.5px), #000 calc(100% - 2px)); mask: radial-gradient(farthest-side, transparent calc(100% - 2.5px), #000 calc(100% - 2px)); }
+.mp-tail { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.mp-no { flex: none; display: grid; place-items: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--honey); color: #2b1f00; font-size: 11px; font-weight: 700; }
+.qdot { flex: none; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin: 0 4px; cursor: default; background: #3fae5a; }
+.qdot.out { background: #e0523f; }
+.mp-qitem .qdot { margin: 0 6px 1px 0; vertical-align: middle; }

@@ -1,0 +1,117 @@
+// 本机项目服务的反向代理（/svc/<端口>/…）：手机和外网配对设备走主服务的 4502 就能打开各项目只听 127.0.0.1 的页面和接口（如剪辑、录像、直播、数据）。
+// 只放行项目树里登记过的端口，平台自己的端口（主服务、对外口、对话服务）永远不转：转过去的请求来自 127.0.0.1，会被当成本机，借道拿到只给本机的接口；不把 CatBox 的凭据（Cookie）传给上游服务；非 GET 请求校验同源。
+// HTML 页面重写根绝对路径并注入极简脚本给 fetch/XHR/EventSource 补上 /svc/<端口> 前缀；JS/CSS 动态加载的根路径靠同源 Referer 兜底。
+import http from 'node:http';
+
+const SVC_RE = /^\/svc\/(\d+)(\/.*)?$/;
+
+function parsePort(n) {
+  const p = Number(n);
+  return Number.isInteger(p) && p >= 1024 && p <= 65535 ? p : 0;
+}
+
+export function refererPort(req) {
+  const ref = req.headers.referer;
+  if (!ref) return 0;
+  try {
+    const u = new URL(ref);
+    if (req.headers.host && u.host !== req.headers.host) return 0;
+    const m = SVC_RE.exec(u.pathname);
+    return m ? parsePort(m[1]) : 0;
+  } catch { return 0; }
+}
+
+function rewriteHtml(html, port) {
+  const prefix = `/svc/${port}`;
+  const shim = `<script>(function(){var P=${JSON.stringify(prefix)};function rw(u){if(typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//')&&!u.startsWith('/svc/'))return P+u;return u;}var f=window.fetch;if(f)window.fetch=function(i,o){if(typeof i==='string')i=rw(i);else if(i&&typeof Request!=='undefined'&&i instanceof Request){var nu=rw(new URL(i.url).pathname+new URL(i.url).search);if(nu!==new URL(i.url).pathname+new URL(i.url).search)i=new Request(nu,i);}return f.call(this,i,o);};var ES=window.EventSource;if(ES)window.EventSource=function(u,o){return new ES(rw(u),o);};var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var a=[].slice.call(arguments);a[1]=rw(u);return xo.apply(this,a);};})();</script>`;
+  let out = html.replace(/(\b(?:src|href|action|poster)\s*=\s*)(["'])\/(?!\/|svc\/)/gi, `$1$2${prefix}/`);
+  if (/<head(?:\s[^>]*)?>/i.test(out)) out = out.replace(/<head(?:\s[^>]*)?>/i, m => m + shim);
+  else out = shim + out;
+  return out;
+}
+
+// onUse(端口)：有请求经过就记一下（服务按需起停，算在用）；wake(端口, 等多久)：服务睡着时叫醒它，等它听上
+export function createSvcProxy({ allowedPorts, ownPorts = async () => [], onUse = () => {}, wake = null }) {
+  async function handle(req, res, url) {
+    const origin = req.headers.origin;
+    if (req.method !== 'GET' && req.method !== 'HEAD' && origin && origin.replace(/^https?:\/\//, '') !== req.headers.host) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: '禁止跨站请求' }));
+    }
+    let port = 0, upPath = '';
+    const m = SVC_RE.exec(url.pathname);
+    if (m) {
+      port = parsePort(m[1]);
+      upPath = (m[2] || '/') + url.search;
+    } else {
+      port = refererPort(req);
+      upPath = url.pathname + url.search;
+    }
+    if (!port) { res.writeHead(404); return res.end(); }
+    if ((await ownPorts()).map(Number).includes(port)) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: '不转发到平台自己的端口' }));
+    }
+    const allowed = await allowedPorts();
+    if (!allowed || !allowed.has(port)) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: '端口没在任何对话里登记' }));
+    }
+    onUse(port);
+    const headers = { ...req.headers, host: `127.0.0.1:${port}` };
+    if (origin) headers.origin = `http://127.0.0.1:${port}`;
+    delete headers.cookie;
+    delete headers.referer;
+    delete headers['accept-encoding'];
+    const up = http.request({ host: '127.0.0.1', port, path: upPath, method: req.method, headers }, r => {
+      const out = { ...r.headers };
+      delete out['x-frame-options'];
+      delete out['set-cookie'];
+      out['referrer-policy'] = 'same-origin';
+      if (out['content-security-policy']) {
+        out['content-security-policy'] = String(out['content-security-policy'])
+          .replace(/frame-ancestors [^;]*/, "frame-ancestors 'self'");
+      }
+      if (out.location) {
+        const loc = String(out.location);
+        if (loc.startsWith('//')) delete out.location;
+        else if (loc.startsWith('/') && !loc.startsWith('/svc/')) out.location = `/svc/${port}${loc}`;
+        else if (loc.startsWith(`http://127.0.0.1:${port}/`)) out.location = `/svc/${port}${loc.slice(`http://127.0.0.1:${port}`.length)}`;
+      }
+      const ctype = String(out['content-type'] || '');
+      const status = r.statusCode || 502;
+      if (ctype.includes('text/html') && status >= 200 && status < 300 && req.method !== 'HEAD') {
+        const chunks = [];
+        r.on('data', c => chunks.push(c));
+        r.on('end', () => {
+          const buf = Buffer.from(rewriteHtml(Buffer.concat(chunks).toString('utf8'), port), 'utf8');
+          delete out['content-encoding'];
+          delete out['transfer-encoding'];
+          out['content-length'] = String(buf.length);
+          res.writeHead(status, out);
+          res.end(buf);
+        });
+        return;
+      }
+      res.writeHead(status, out);
+      r.pipe(res);
+    });
+    up.on('error', () => {
+      if (!res.headersSent) {
+        // 浏览器直接打开的页面：服务睡着就叫醒、等它听上再让浏览器重来一次；叫不起来换成平台等待页（服务起来自己换回）；接口请求照旧给 502
+        if (req.method === 'GET' && /text\/html/.test(req.headers.accept || '')) {
+          const wait = `/raw/catbox/tabs/wait/index.html?url=${encodeURIComponent(req.url)}`;
+          if (!wake) { res.writeHead(302, { Location: wait }); res.end(); return; }
+          void wake(port, 15000).catch(() => null).then(r => { res.writeHead(302, { Location: r?.up ? req.url : wait }); res.end(); });
+          return;
+        }
+        res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('服务没开或连不上');
+      } else res.end();
+    });
+    req.pipe(up);
+    res.on('close', () => up.destroy());
+  }
+  handle.match = (req, url) => SVC_RE.test(url.pathname) || !!refererPort(req);
+  return handle;
+}

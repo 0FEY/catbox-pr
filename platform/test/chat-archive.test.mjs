@@ -1,0 +1,186 @@
+// 对话档案：平台自己记的对话，按项目按月分块；没变的不重写、在跑的最后一条先不记、贴的文件一起存、过完的月份封包不再动。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { createArchive, monthOf } from '../lib/agent/archive.mjs';
+import { tarCommand } from '../lib/os.mjs';
+import { parseCodexLog } from '../lib/agent/transcript.mjs';
+
+const run = promisify(execFile);
+const rows = async f => (await readFile(f, 'utf8')).split('\n').filter(Boolean).map(l => JSON.parse(l));
+
+test('对话档案：按月追加、去重、贴的文件一起存、封包后不再改', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'arch-'));
+  try {
+    const dir = path.join(root, 'archive');
+    const pic = path.join(root, 'uploads', 'p1.png');
+    await mkdir(path.dirname(pic), { recursive: true });
+    await writeFile(pic, 'PNG');
+    const nov = Date.parse('2026-11-20T10:00:00'), dec = Date.parse('2026-12-02T10:00:00');
+    const a = createArchive({ dir });
+    const items = [
+      { k: 'me', text: `看这个（贴了一张图：${pic}）`, at: nov },
+      { k: 'ai', text: '好的', at: nov + 1 },
+      { k: 'me', text: '十二月了', at: dec },
+      { k: 'ai', text: '还在写', at: dec + 1 },
+    ];
+    assert.equal(await a.append('life/trip', items, { agent: 'claude', native: 'n1', running: true }), 3, '在跑的最后一条先不记');
+    const novFile = path.join(dir, 'life__trip', '2026-11', 'talk.jsonl');
+    const decFile = path.join(dir, 'life__trip', '2026-12', 'talk.jsonl');
+    const first = await rows(novFile);
+    assert.deepEqual(first.map(x => [x.k, x.seg, x.agent]), [['me', 'claude:n1', 'claude'], ['ai', 'claude:n1', 'claude']]);
+    assert.deepEqual(first[0].files, ['files/p1.png']);
+    assert.equal(await readFile(path.join(dir, 'life__trip', '2026-11', 'files', 'p1.png'), 'utf8'), 'PNG');
+    items[3].text = '写完了';
+    assert.equal(await a.append('life/trip', items, { agent: 'claude', native: 'n1' }), 1, '记过没变的跳过');
+    assert.equal(await createArchive({ dir }).append('life/trip', items, { agent: 'claude', native: 'n1' }), 0, '重开也认得记过的');
+    items[3].text = '写完了，改了一处';
+    assert.equal(await a.append('life/trip', items, {}), 1, '内容变了再记一行');
+    const decRows = await rows(decFile);
+    assert.deepEqual(decRows.map(x => x.text), ['十二月了', '写完了', '写完了，改了一处']);
+
+    assert.equal(await a.pack(dec), 1, '十一月封包');
+    assert.ok(existsSync(path.join(dir, 'life__trip', '2026-11.tar.gz')));
+    assert.ok(!existsSync(path.join(dir, 'life__trip', '2026-11')), '封完删散目录');
+    const { stdout } = await run(tarCommand(), ['-tzf', path.join(dir, 'life__trip', '2026-11.tar.gz')]);
+    assert.match(stdout, /2026-11\/talk\.jsonl/);
+    assert.match(stdout, /2026-11\/files\/p1\.png/);
+    assert.equal(await a.append('life/trip', [{ k: 'me', text: '迟到的', at: nov + 5 }]), 0, '封了的月份不再动');
+    assert.ok(!existsSync(path.join(dir, 'life__trip', '2026-11')));
+    assert.deepEqual((await a.months()).map(x => [x.id, x.month, !!x.pack]), [['life__trip', '2026-11', true], ['life__trip', '2026-12', false]]);
+    assert.equal(monthOf(dec), '2026-12');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('Codex 记录转成条目：去掉环境说明，工具连着的并一组', () => {
+  const l = (payload, t = '2026-12-01T00:00:00Z') => JSON.stringify({ timestamp: t, type: 'response_item', payload });
+  const items = parseCodexLog([
+    l({ type: 'message', role: 'developer', content: [{ text: '规则' }] }),
+    l({ type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context>cwd</environment_context>' }] }),
+    l({ type: 'message', role: 'user', content: [{ type: 'input_text', text: '帮我查一下' }] }),
+    l({ type: 'function_call', name: 'shell' }),
+    l({ type: 'custom_tool_call', name: 'apply_patch' }),
+    l({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '查好了' }] }),
+    'not json',
+  ]);
+  assert.deepEqual(items.map(x => [x.k, x.text || x.list.join(',')]), [['me', '帮我查一下'], ['tools', 'shell,apply_patch'], ['ai', '查好了']]);
+  assert.equal(items[0].at, Date.parse('2026-12-01T00:00:00Z'));
+});
+
+test('旧记录转进档案：chat-cache 和拷下来的 Claude 原始记录，转完可删原始记录', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'arch-imp-'));
+  try {
+    const home = path.join(root, 'runtime');
+    const raw = path.join(home, 'archive', 'p1', 'claude');
+    await mkdir(raw, { recursive: true });
+    await writeFile(path.join(raw, 'n0.jsonl'), [
+      JSON.stringify({ type: 'user', timestamp: '2026-10-03T00:00:00Z', message: { role: 'user', content: '十月的话' } }),
+      JSON.stringify({ type: 'assistant', timestamp: '2026-10-03T00:00:01Z', message: { role: 'assistant', content: [{ type: 'text', text: '十月的答' }] } }),
+    ].join('\n'));
+    await writeFile(path.join(home, 'archive', 'p1', 'index.json'), JSON.stringify([{ agent: 'claude', native: 'n0', files: ['n0.jsonl'] }, { agent: 'antigravity', native: 'g', files: ['g.db'] }]));
+    await mkdir(path.join(home, 'run', 'chat-cache'), { recursive: true });
+    await writeFile(path.join(home, 'run', 'chat-cache', 'p1.json'), JSON.stringify({ agent: 'goose', native: 'gs', items: [{ k: 'me', text: '本地模型', at: Date.parse('2026-12-05T00:00:00Z') }] }));
+    const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'archive-import.mjs');
+    const { stdout } = await run(process.execPath, [bin, home, '--drop-raw']);
+    assert.match(stdout, /2 段/);
+    const oct = await rows(path.join(home, 'archive', 'p1', '2026-10', 'talk.jsonl'));
+    assert.deepEqual(oct.map(x => [x.agent, x.k, x.text]), [['claude', 'me', '十月的话'], ['claude', 'ai', '十月的答']]);
+    const decRows = await rows(path.join(home, 'archive', 'p1', '2026-12', 'talk.jsonl'));
+    assert.deepEqual(decRows.map(x => [x.agent, x.text]), [['goose', '本地模型']]);
+    assert.ok(!existsSync(raw) && !existsSync(path.join(home, 'archive', 'p1', 'index.json')), '原始记录删掉');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('月包里带 MANIFEST.json：项目、名字、月份、条数和文件清单', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'arch-'));
+  try {
+    const a = createArchive({ dir: path.join(root, 'archive') });
+    const at = Date.UTC(2026, 10, 5);
+    await a.append('catbox', [{ k: 'me', at, text: '你好' }, { k: 'ai', at: at + 1, text: '在' }]);
+    const m = monthOf(at), to = path.join(root, 'x.tar.gz');
+    await a.tarMonth('catbox', m, to, { name: '猫窝' });
+    const { stdout } = await run(tarCommand(), ['-xzOf', to, `${m}/MANIFEST.json`]);
+    const man = JSON.parse(stdout);
+    assert.equal(man.kind, 'archive');
+    assert.equal(man.name, '猫窝');
+    assert.equal(man.month, m);
+    assert.equal(man.lines, 2);
+    assert.deepEqual(man.files.map(f => f.path), ['talk.jsonl']);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('对话档案跟着对话走：记在对话目录的 .catbox/history/，旧的从 runtime/archive 挪回来，没了的对话留在原处', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'arch-home-'));
+  try {
+    const dir = path.join(root, 'archive'), life = path.join(root, 'chats', 'life'), gone = path.join(dir, 'old');
+    await mkdir(life, { recursive: true });
+    const nov = Date.parse('2026-11-20T10:00:00'), dec = Date.parse('2026-12-02T10:00:00');
+    // 先按旧办法记在 runtime/archive 下（不知道目录）
+    const old = createArchive({ dir });
+    await old.append('life', [{ k: 'me', text: '十一月', at: nov }]);
+    await old.append('old', [{ k: 'me', text: '没了的对话', at: nov }]);
+    assert.ok(existsSync(path.join(dir, 'life', '2026-11', 'talk.jsonl')));
+    // 知道目录以后：新记的进对话目录，settle 把旧的挪过去，没了的不动
+    const a = createArchive({ dir, homes: async () => [{ id: 'life', dir: life }] });
+    await a.append('life', [{ k: 'me', text: '十二月', at: dec }], { home: life });
+    assert.ok(existsSync(path.join(life, '.catbox', 'history', monthOf(dec), 'talk.jsonl')));
+    assert.equal(await a.settle(), 1);
+    assert.ok(existsSync(path.join(life, '.catbox', 'history', '2026-11', 'talk.jsonl')));
+    assert.ok(!existsSync(path.join(dir, 'life')), '挪完旧目录收掉');
+    assert.ok(existsSync(path.join(gone, '2026-11', 'talk.jsonl')), '没了的对话留在 runtime/archive');
+    // 挪完以后旧的对话服务又往老地方记了同一个月：再 settle 一次接到后面
+    await old.append('life', [{ k: 'me', text: '十二月补一句', at: dec + 5 }]);
+    assert.equal(await a.settle(), 1);
+    assert.match(await readFile(path.join(life, '.catbox', 'history', monthOf(dec), 'talk.jsonl'), 'utf8'), /十二月补一句/);
+    assert.ok(!existsSync(path.join(dir, 'life')));
+    assert.deepEqual((await a.months()).map(x => [x.id, x.month]).sort(), [['life', '2026-11'], ['life', monthOf(dec)], ['old', '2026-11']].sort());
+    // 封包封在对话目录里
+    assert.ok((await a.pack(Date.parse('2027-02-01T00:00:00'))) >= 2);
+    assert.ok(existsSync(path.join(life, '.catbox', 'history', '2026-11.tar.gz')));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('对话档案：同一时刻的几条不互相顶掉、不越记越多，以前重复记的行打开时去掉', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'arch-same-'));
+  try {
+    const dir = path.join(root, 'archive'), at = Date.parse('2026-12-03T10:00:00');
+    const file = path.join(dir, 'x', '2026-12', 'talk.jsonl');
+    // 以前留下的：同一行记了三遍
+    const old = JSON.stringify({ key: 'me|1', h: 'h', seg: 'claude:n0', agent: 'claude', k: 'me', at: 1, text: '旧的' });
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, `${old}\n${old}\n${old}\n`);
+    const a = createArchive({ dir });
+    const items = [{ k: 'ai', text: '第一条', at }, { k: 'ai', text: '第二条', at }, { k: 'ai', text: '第三条', at }];
+    assert.equal(await a.append('x', items, { agent: 'claude', native: 'n1' }), 3);
+    for (let i = 0; i < 5; i++) assert.equal(await a.append('x', items, { agent: 'claude', native: 'n1' }), 0, '没变的不再记');
+    const got = await rows(file);
+    assert.deepEqual(got.map(x => x.text), ['旧的', '第一条', '第二条', '第三条'], '旧的重复行去掉，同一时刻的三条都在');
+    assert.equal(new Set(got.map(x => x.key)).size, 4, '各有各的编号');
+    // 换个进程重新读也一样
+    assert.equal(await createArchive({ dir }).append('x', items, { agent: 'claude', native: 'n1' }), 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('对话档案：贴文件只拷上传目录或本对话目录内的，不拷任意磁盘文件', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'arch-keep-'));
+  try {
+    const dir = path.join(root, 'archive'), home = path.join(root, 'chat'), uploads = path.join(root, 'uploads');
+    const secret = path.join(root, 'secret.txt'), okUp = path.join(uploads, 'a.txt'), okOwn = path.join(home, 'b.txt');
+    await mkdir(home, { recursive: true }); await mkdir(uploads, { recursive: true });
+    await writeFile(secret, 'TOPSECRET'); await writeFile(okUp, 'UP'); await writeFile(okOwn, 'OWN');
+    const a = createArchive({ dir }), at = Date.parse('2026-12-03T10:00:00');
+    await a.append('c1', [{ k: 'me', at, text: `看\n（贴了一个文件：${secret}）\n（贴了一个文件：${okUp}）\n（贴了一个文件：${okOwn}）` }], { home });
+    const filesDir = path.join(home, '.catbox', 'history', '2026-12', 'files');
+    assert.equal(existsSync(path.join(filesDir, 'secret.txt')), false, '目录外文件不得拷进归档');
+    assert.equal(existsSync(path.join(filesDir, 'a.txt')), true, 'uploads 里的文件正常归档');
+    assert.equal(existsSync(path.join(filesDir, 'b.txt')), true, '本对话目录里的文件正常归档');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

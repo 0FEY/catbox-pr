@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<script src="/i18n.js"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>文档</title>
+<link rel="stylesheet" href="context.css">
+<link rel="stylesheet" href="/loading.css">
+<link rel="stylesheet" href="/theme.css" id="theme">
+</head>
+<body>
+<main>
+  <nav id="subtabs" class="subtabs" role="tablist" aria-label="文档">
+    <button type="button" role="tab" data-tab="about" aria-selected="true">简介</button>
+    <button type="button" role="tab" data-tab="rules" aria-selected="false">规范</button>
+    <button type="button" role="tab" data-tab="files" aria-selected="false">文件</button>
+  </nav>
+  <div id="pane-about">
+    <div id="list">
+      <section id="readme-wrap" class="gh-wrap" hidden>
+        <div id="readme-bar" class="gh-bar">
+          <span id="readme-file" class="gh-file" translate="no"></span>
+          <div class="gh-acts">
+            <button id="readme-zh" type="button" class="btn sm" hidden translate="no">中文</button>
+            <button id="readme-en" type="button" class="btn sm" hidden translate="no">English</button>
+            <button id="readme-edit-btn" type="button" class="btn sm">编辑</button>
+          </div>
+        </div>
+        <article id="readme" class="gh-readme md" translate="no"></article>
+        <div id="readme-edit" class="gh-edit" hidden>
+          <textarea id="readme-ta" class="gh-ta" spellcheck="false" translate="no"></textarea>
+          <div class="gh-edit-foot">
+            <span id="readme-err" class="gh-err"></span>
+            <button id="readme-cancel" type="button" class="btn sm">取消</button>
+            <button id="readme-save" type="button" class="btn sm primary">保存</button>
+          </div>
+        </div>
+      </section>
+      <section id="head" class="about"><div class="cb-loading"></div></section>
+      <h2 class="sec">页面</h2>
+      <div id="tabs" class="rows"></div>
+      <h2 class="sec" id="subs-head" hidden>下级模板</h2>
+      <div id="subs" class="rows" hidden></div>
+      <h2 class="sec">文档</h2>
+      <div id="design-docs" class="ddocs" hidden></div>
+      <div id="levels"></div>
+      <h2 class="sec" id="compat-head" hidden>兼容</h2>
+      <div id="compat" hidden></div>
+    </div>
+    <section id="doc" class="doc" hidden>
+      <header class="doc-head"><button id="back" type="button" class="btn">返回</button><b id="doc-name" translate="no"></b></header>
+      <div id="doc-body" class="md" translate="no"></div>
+    </section>
+  </div>
+  <div id="pane-rules" class="rules-pane" hidden>
+    <input id="rules-q" class="rules-q" type="search" placeholder="搜规范" autocomplete="off">
+    <div id="rules-list"><div class="cb-loading"></div></div>
+  </div>
+  <div id="pane-files" class="files-pane" hidden>
+    <div class="fhead">
+      <div id="file-scopes" class="pills" role="tablist" aria-label="目录"></div>
+    </div>
+    <div id="file-crumbs" class="crumbs" translate="no"></div>
+    <div id="file-list" class="rows"><div class="cb-loading"></div></div>
+  </div>
+</main>
+<script type="module" src="context.js"></script>
+</body>
+</html>

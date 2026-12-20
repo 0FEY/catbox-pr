@@ -1,0 +1,57 @@
+// 待办点「执行」：勾的那几行当场变成执行中，不等发进对话（对话要先打开、在忙时要等一阵）；服务端标完执行中马上发 todos 事件
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createCatbox } from '../server.mjs';
+import { openBrowser } from './_browser.mjs';
+
+const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const browser = await openBrowser();
+test.after(() => browser?.close());
+
+test('待办点「执行」：勾的那几行当场显示执行中，发进对话前就是', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-todo-run-'));
+  const home = path.join(top, 'runtime'), nest = path.join(top, 'chats', '猫窝');
+  await mkdir(home, { recursive: true });
+  await mkdir(path.join(nest, '.catbox'), { recursive: true });
+  await writeFile(path.join(nest, '.catbox', 'todos.json'), JSON.stringify({ items: [
+    { id: 't_a', text: '把按钮调大', status: 'todo', at: Date.now() },
+    { id: 't_b', text: '换个图标', status: 'todo', at: Date.now() - 1000 },
+    { id: 't_c', text: '整理目录', status: 'doing', runBy: 'catbox', startedAt: Date.now() - 5000, at: Date.now() - 9000 },
+  ] }));
+  const box = createCatbox({ home, selfDir: plat, catboxDir: nest, agentOptions: { models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const page = await browser.newPage({ viewport: { width: 1000, height: 800 } });
+  let release;
+  const held = new Promise(r => { release = r; });
+  try {
+    // 发进对话那一步一直不回：页面不能等它
+    await page.route('**/api/dev/todos/run', async route => { await held; await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' }); });
+    await page.goto(`http://127.0.0.1:${box.server.address().port}/raw/catbox/tabs/dev/index.html?id=catbox&view=todo`);
+    await page.waitForSelector('.todo-row.selectable');
+    // 页面叫「任务」，分组：进行中、待办（定时在下面另一节）
+    assert.equal(await page.locator('.gname-left > span').first().textContent(), '任务');
+    assert.deepEqual(await page.$$eval('.todo-subhead', hs => hs.map(h => h.textContent)), ['进行中 (1)', '待办 (2)']);
+    assert.match(await page.locator('.gname-left').first().textContent(), /进行中 1.*待办 2/);
+    await page.waitForSelector('.sched-sec .gname');
+    assert.equal(await page.locator('.sched-sec .gname > span').first().textContent(), '定时');
+    // 执行中的待办放在那段对话的卡里：卡头写对话名
+    assert.equal(await page.locator('.run-card', { hasText: '整理目录' }).locator('.run-chat').textContent(), '猫窝');
+    // 卡头各样之间留着空，不粘在一起
+    const gap = await page.locator('.run-card', { hasText: '整理目录' }).evaluate(card => { const a = card.querySelector('.run-chat').getBoundingClientRect(), b = card.querySelector('.run-chat').nextElementSibling.getBoundingClientRect(); return b.left - a.right; });
+    assert.ok(gap >= 4, `对话名和后面那样之间要留空：${gap}`);
+    await page.locator('.todo-row.selectable', { hasText: '把按钮调大' }).click();
+    await page.click('button[data-act="run"]');
+    await page.waitForSelector('.todo-row.doing', { timeout: 3000 });
+    await page.locator('.todo-row.doing', { hasText: '把按钮调大' }).waitFor({ timeout: 3000 });
+    assert.equal(await page.locator('.run-card', { hasText: '把按钮调大' }).locator('.run-chat').textContent(), '猫窝', '刚点下去就放进那段对话的卡里');
+    assert.equal(await page.locator('.todo-row.selectable', { hasText: '换个图标' }).count(), 1, '没勾的照旧是可执行');
+  } finally {
+    release();
+    await page.close(); box.server.close();
+    await rm(top, { recursive: true, force: true });
+  }
+});

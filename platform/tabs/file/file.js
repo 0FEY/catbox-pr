@@ -1,0 +1,167 @@
+import { md, slug } from '../context/md.js';
+
+const $ = id => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const isDark = () => {
+  const cs = getComputedStyle(document.documentElement).colorScheme || '';
+  if (cs === 'dark') return true;
+  if (cs === 'light') return false;
+  return matchMedia('(prefers-color-scheme: dark)').matches;
+};
+function syncShots(root = document) {
+  const dark = isDark();
+  for (const img of root.querySelectorAll('img.gh-shot[data-light]')) {
+    const want = (dark && img.dataset.dark) ? img.dataset.dark : img.dataset.light;
+    if (want && img.getAttribute('src') !== want) img.setAttribute('src', want);
+  }
+}
+new BroadcastChannel('catbox-theme').onmessage = () => {
+  const link = $('theme');
+  link.onload = () => syncShots();
+  link.href = `/theme.css?t=${Date.now()}`;
+};
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => syncShots());
+
+const params = new URLSearchParams(location.search);
+let curPath = params.get('path') || '';
+
+function resolveRel(baseDir, href) {
+  if (!href) return '';
+  if (/^file:\/\//i.test(href)) {
+    const clean = href.replace(/^file:\/\//i, '').replace(/^\/([a-zA-Z]:\/)/, '$1');
+    try { return decodeURIComponent(clean); } catch { return clean; }
+  }
+  if (href.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(href)) return href;
+  const [rel, hash] = href.split('#');
+  const normBase = String(baseDir || '').replace(/\\/g, '/');
+  const winDrive = /^([a-zA-Z]:)\/?(.*)$/.exec(normBase);
+  const prefix = winDrive ? `${winDrive[1]}/` : '/';
+  const parts = (winDrive ? winDrive[2] : normBase).split('/').filter(Boolean);
+  for (const seg of rel.replace(/\\/g, '/').split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') parts.pop();
+    else parts.push(seg);
+  }
+  return prefix + parts.join('/') + (hash ? `#${hash}` : '');
+}
+
+function renderCode(text, ext, lines) {
+  let shown = text;
+  if (ext === '.json' && !lines) {
+    try { shown = JSON.stringify(JSON.parse(text), null, 2); } catch { /* keep raw */ }
+  }
+  const wrap = el('div', 'codewrap'); wrap.translate = false;
+  const table = el('table', 'codeview');
+  const tbody = document.createElement('tbody');
+  const rows = shown.split('\n');
+  let firstHi = null;
+  for (let i = 0; i < rows.length; i++) {
+    const num = i + 1;
+    const tr = document.createElement('tr');
+    if (lines && num >= lines[0] && num <= lines[1]) {
+      tr.className = 'hi';
+      if (!firstHi) firstHi = tr;
+    }
+    tr.append(el('td', 'ln', String(num)), el('td', 'src', rows[i]));
+    tbody.append(tr);
+  }
+  table.append(tbody);
+  wrap.append(table);
+  if (firstHi) requestAnimationFrame(() => firstHi.scrollIntoView({ block: 'center' }));
+  return wrap;
+}
+
+async function openFile(filePath) {
+  curPath = filePath;
+  const cleanDisplay = filePath.replace(/#.*$/, '');
+  $('path').textContent = cleanDisplay;
+  $('path').title = cleanDisplay;
+  const box = $('body');
+  box.className = '';
+  // 换文件：先转圈，不留着上一份或空白
+  box.replaceChildren(el('div', 'cb-loading'));
+  const j = await fetch(`/api/file/read?path=${encodeURIComponent(filePath)}`, { cache: 'no-store' })
+    .then(r => r.json())
+    .catch(() => null);
+  if (curPath !== filePath) return;
+  // 没读到（连不上）不算「没有这个文件」
+  if (!j) { box.replaceChildren(el('div', 'blank', '没连上，稍后再试')); return; }
+  if (!j.exists) {
+    box.replaceChildren(el('div', 'blank', '找不到这个文件'));
+    return;
+  }
+  $('path').textContent = j.path;
+  $('path').title = j.path;
+  if (j.kind === 'image') {
+    const wrap = el('div', 'picwrap');
+    const img = document.createElement('img');
+    img.src = j.rawUrl; img.alt = j.name;
+    wrap.append(img);
+    box.replaceChildren(wrap);
+    return;
+  }
+  if (j.kind === 'pdf') {
+    box.className = 'full';
+    const wrap = el('div', 'pdfwrap');
+    const f = document.createElement('iframe');
+    f.src = j.rawUrl; f.title = j.name;
+    wrap.append(f);
+    box.replaceChildren(wrap);
+    return;
+  }
+  if (j.kind === 'binary') {
+    box.replaceChildren(el('div', 'blank', '暂不支持预览此文件类型'));
+    return;
+  }
+  const nodes = [];
+  if (j.truncated) nodes.push(el('div', 'notice', '仅显示前 512 KB'));
+  if (j.kind === 'markdown') {
+    const m = el('div', 'md'); m.translate = false;
+    const outside = u => /^([a-z]+:|\/|#)/i.test(u);
+    const imgUrl = src => {
+      if (outside(src)) return src;
+      const abs = resolveRel(j.dir || '', src);
+      return abs ? `/api/file/read?raw=1&path=${encodeURIComponent(abs)}` : src;
+    };
+    m.innerHTML = md(j.text, imgUrl, { github: true });
+    syncShots(m);
+    for (const a of m.querySelectorAll('a[href]')) {
+      const h = a.getAttribute('href') || '';
+      if (/^(https?|mailto):/i.test(h)) {
+        a.target = '_blank'; a.rel = 'noopener';
+      } else if (h.startsWith('#')) {
+        // 页内目录：滚到那个标题（标题的锚点带 md- 前缀）
+        a.onclick = e => {
+          e.preventDefault();
+          let x = h.slice(1); try { x = decodeURIComponent(x); } catch { /* 原样 */ }
+          (document.getElementById(`md-${x}`) || document.getElementById(`md-${slug(x)}`))?.scrollIntoView({ block: 'start' });
+        };
+      } else {
+        a.onclick = e => {
+          e.preventDefault();
+          const next = resolveRel(j.dir || '', h);
+          if (next) void openFile(next);
+        };
+      }
+    }
+    nodes.push(m);
+  } else {
+    box.className = 'full';
+    nodes.push(renderCode(j.text, j.ext, j.lines));
+  }
+  box.replaceChildren(...nodes);
+}
+
+$('copy').onclick = async () => {
+  const txt = $('path').textContent || curPath;
+  if (!txt) return;
+  try {
+    await navigator.clipboard.writeText(txt);
+    const btn = $('copy'), old = btn.textContent;
+    btn.textContent = window.catboxT ? window.catboxT('已复制') : '已复制';
+    setTimeout(() => { btn.textContent = old; }, 1200);
+  } catch { /* ignore */ }
+};
+
+if (curPath) void openFile(curPath);
+else $('body').replaceChildren(el('div', 'blank', '找不到这个文件'));

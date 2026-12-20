@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>NSCameraUsageDescription</key><string>CatBox 里的项目要用摄像头时（比如录口播），画面只在这台电脑上处理。</string>
+  <key>NSMicrophoneUsageDescription</key><string>CatBox 里对着 Agent 说话、录音时用麦克风，声音只在这台电脑上处理。</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+</dict></plist>
