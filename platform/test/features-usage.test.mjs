@@ -12,6 +12,7 @@ import { createTokens } from '../core/tokens.mjs';
 import { DatabaseSync } from 'node:sqlite';
 
 const platRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const until = async (ok, what, ms = 10000) => { for (const end = Date.now() + ms; !(await ok());) { if (Date.now() > end) assert.fail(`等不到：${what}`); await new Promise(r => setTimeout(r, 5)); } };
 
 test('Token Meter 数据库（core/tokens.mjs）：三家日志增量统计、Claude 去重、树汇总、断 log 留存与在线快照', async () => {
   const top = await mkdtemp(path.join(tmpdir(), 'catbox-tokens-'));
@@ -141,7 +142,7 @@ test('Token Meter 数据库（core/tokens.mjs）：三家日志增量统计、Cl
     assert.equal(s1.monthly.reduce((a, b) => a + b.total, 0), s1.grandTotal.total, '按月汇总之和应等于总计');
 
     // 追加一行 Antigravity 日志 + 一行 CodeBuddy 日志 + 更新 Goose 会话，增量追读只加差值
-    await new Promise(r => setTimeout(r, 20));
+    // 追加让文件变长，增量追读按 (mtime, size) 认没变，size 一变就会读，不用等 mtime 走
     await writeFile(agFile, (await readFile(agFile, 'utf8')) + JSON.stringify({ step_index: 3, input_tokens: 100, cache_read_tokens: 900, output_tokens: 50 }) + '\n');
     await writeFile(cbFile, (await readFile(cbFile, 'utf8')) + JSON.stringify({
       type: 'message',
@@ -199,8 +200,7 @@ test('额度到了重置时间：按已重置显示并马上重拉，不等缓�
   clk = reset + 60000; // 过了重置时间，缓存还没到 3 分钟也算作废
   const after = await usage.forModel('claude', 'claude-opus');
   assert.deepEqual([after[0].left, after[0].resetAt], [100, 0], '旧数据先按已重置显示');
-  await new Promise(r => setTimeout(r, 10));
-  assert.equal(calls, 2, '后台马上重拉');
+  await until(() => calls === 2, '后台马上重拉');
   assert.equal((await usage.forModel('claude', 'claude-opus'))[0].left, 98);
   const chatJs = await readFile(path.join(platRoot, 'lib/agent/chat.js'), 'utf8');
   assert.match(chatJs, /const freshWins =/);
@@ -241,8 +241,7 @@ test('Antigravity 没登录不反复弹登录页：没用过 agy 不问，问了
   assert.equal(runs, 1, '半小时内不再起 agy（原来每次都重跑，每 45 秒开一页登录）');
   clk += 10 * 60e3;
   await usage.forModel('antigravity', 'gemini-3-pro');
-  await new Promise(r => setTimeout(r, 0));
-  assert.equal(runs, 2, '过了半小时再问一次');
+  await until(() => runs === 2, '过了半小时再问一次');
 });
 
 test('Antigravity 生图只显示能不能用：能用绿点、用完红点带几点恢复，不画百分比圈和条', async () => {
@@ -352,8 +351,7 @@ test('Agent 登录过期检测与一键登录入口（usage.mjs / switch.mjs / c
   clk += 1000; // 超过 TTL
   const stale = await swr.forModel('claude', 'claude-opus');
   assert.equal(stale[0].left, 90, '过期瞬间应立即返回旧缓存');
-  await new Promise(r => setTimeout(r, 20));
-  assert.equal(freshCount, 1, '后台刷新完成后应触发 onFresh 通知前端热更新');
+  await until(() => freshCount === 1, '后台刷新完成后触发 onFresh 通知前端热更新');
   const next = await swr.forModel('claude', 'claude-opus');
   assert.equal(next[0].left, 80, '刷新后应读到新值');
 });
@@ -417,7 +415,8 @@ test('本地 Agent（Goose + Ollama）与本地生图（mflux）接入及切走�
     assert.equal(snap.phase, 'idle', '无缝切换不应立刻空跑一轮读交接稿，应直接就绪等待用户发下一句');
   } finally {
     host.closeAll();
-    await new Promise(r => setTimeout(r, 30));
+    // 关掉时落的缓存是按对话排队的异步写，clearCache 排在同一条队尾：等它完，写盘就都完了，再删目录
+    await Promise.all(['p1', 'p2', 'seamless'].map(id => host.clearCache(id)));
     await rm(top, { recursive: true, force: true, maxRetries: 3 });
   }
 });

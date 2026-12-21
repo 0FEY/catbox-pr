@@ -255,7 +255,8 @@ test('按需起停的服务：开机不起；对话在跑、打开页就叫醒�
     await procs.stop('life', '小站');
     assert.ok(await up(false));
     busy = new Set(['life']); await procs.tick();
-    await new Promise(r => setTimeout(r, 300));
+    // tick 要叫醒是当场起进程（running 马上变真），不用等它听上再看
+    assert.equal((await svc()).running, false, '手动停的不自己叫醒');
     assert.equal((await svc()).up, false, '手动停的不自己叫醒');
     assert.equal((await svc()).asleep, false);
     assert.equal((await procs.wake({ port, wait: 10000 })).up, true, '打开页就再起');
@@ -394,8 +395,8 @@ test('试用版和测试另起的一套不起模板服务：端口跟正在用�
     assert.deepEqual([r.up, r.woke], [false, false], '打开页不叫醒');
     await procs.wakeFor('life'); await procs.tick();
     await assert.rejects(procs.start('life', '小站'), /试用版不起模板服务/);
-    await new Promise(r => setTimeout(r, 500));
-    assert.equal((await procs.list('life'))[0].up, false, '哪条路都没起');
+    // 起进程是当场的：几条路都走完了还没有进程，就是没起
+    assert.deepEqual([(await procs.list('life'))[0].running, (await procs.list('life'))[0].up], [false, false], '哪条路都没起');
   } finally { await procs.stop('life', '小站').catch(() => {}); }
   // 主服务按 CATBOX_STAGING 关掉（CATBOX_PROCS=1 才开）
   const was = process.env.CATBOX_STAGING; process.env.CATBOX_STAGING = '1';

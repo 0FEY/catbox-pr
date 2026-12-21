@@ -22,11 +22,10 @@ test('提问卡片「其他」框：输入法确认选字的回车不提交，�
     await page.waitForSelector('.qask input');
     await page.fill('.qask input', 'gu');
     await page.evaluate(() => document.querySelector('.qask input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, isComposing: false, bubbles: true, cancelable: true })));
-    await page.waitForTimeout(300);
-    assert.deepEqual(answers, [], '确认选字的回车不提交');
+    // 选字的回车要是提交了，会先于下面这次真回车发出去：等到真回车那次的回答，看前面没有别的
     await page.fill('.qask input', '古镇');
     await page.press('.qask input', 'Enter');
-    for (let i = 0; i < 30 && !answers.length; i++) await page.waitForTimeout(50);
-    assert.deepEqual(answers, [{ answers: [['古镇']] }]);
+    for (let i = 0; i < 100 && !answers.length; i++) await page.waitForTimeout(50);
+    assert.deepEqual(answers, [{ answers: [['古镇']] }], '确认选字的回车不提交，真回车提交一次');
   } finally { await page.close(); srv.close(); }
 });

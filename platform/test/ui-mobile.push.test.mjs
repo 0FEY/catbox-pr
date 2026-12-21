@@ -48,7 +48,11 @@ test('手机顶上三个主标签：窄屏（320、360）、英文也不压在�
       await page.waitForSelector('#mtop-full', { state: 'visible' });
       // 安卓壳里左边还有现在连的电脑名
       await page.evaluate(() => { const h = document.getElementById('hostbtn'); h.hidden = false; document.getElementById('hostname').textContent = '一台名字很长的工作电脑'; });
-      // 机器忙时量早了钮还没排好（位置是 0）：等排好、不再变了再比（最多 3 秒）
+      // 量之前：翻到「页面」那一栏翻完、字体载完、顶栏里没有还在走的过渡和动画，再过两帧（排版是读的时候同步算的）
+      await page.waitForFunction(() => Math.abs(document.getElementById('right').getBoundingClientRect().left - document.getElementById('cols').getBoundingClientRect().left) < 1
+        && document.fonts.status === 'loaded'
+        && document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getTiming().iterations === Infinity || !document.getElementById('mtop').contains(a.effect?.target)));
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
       const measure = () => page.evaluate(() => {
         const tabs = [...document.querySelectorAll('.mtop-tabs button')].map(b => b.getBoundingClientRect());
         const right = Math.min(...['#mtop-full', '#mtop-refresh'].map(s => document.querySelector(s).getBoundingClientRect().left));
@@ -56,8 +60,7 @@ test('手机顶上三个主标签：窄屏（320、360）、英文也不压在�
         const mid = (tabs[0].left + tabs.at(-1).right) / 2;
         return { right: Math.round(right - Math.max(...tabs.map(t => t.right))), left: Math.round(Math.min(...tabs.map(t => t.left)) - host), off: Math.round(Math.abs(mid - innerWidth / 2)) };
       });
-      let r = await measure();
-      for (let i = 0, was = ''; i < 60; i++) { await page.waitForTimeout(50); const n = await measure(); if (JSON.stringify(n) === was && n.right >= 4 && n.left >= 0) { r = n; break; } was = JSON.stringify(n); r = n; }
+      const r = await measure();
       assert.ok(r.right >= 4, `${lang} ${width}：标签压到右边的钮 ${JSON.stringify(r)}`);
       assert.ok(r.left >= 0, `${lang} ${width}：标签压到换电脑钮 ${JSON.stringify(r)}`);
       if (width >= 414) assert.ok(r.off <= 2, `${lang} ${width}：宽屏照样居中 ${JSON.stringify(r)}`);
@@ -85,11 +88,14 @@ test('手机：服务慢、还没起好就点了「页面」或「列表」：�
       await page.goto(base + '/');
       await page.waitForSelector(`#mtop [data-pane="${pane}"]`);
       await page.click(`#mtop [data-pane="${pane}"]`);
-      await page.waitForTimeout(300);
+      // 翻到点的那一栏、翻完了，再放左栏那份回来
+      await page.waitForFunction(p => Math.abs(document.getElementById(p).getBoundingClientRect().left - document.getElementById('cols').getBoundingClientRect().left) < 1, pane);
       const got = page.waitForResponse(r => r.url().includes('/api/tree'));
       hold();
-      await got;
-      await page.waitForTimeout(1200);
+      await (await got).finished();
+      // 外壳起好：左栏画出来了（没有对话时画的是「新对话」钮；画完紧跟着同步决定要不要翻回对话），再过两帧
+      await page.waitForSelector('#tree .node, #tree .addroot', { state: 'attached' });
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
       const at = await page.evaluate(() => { const c = document.getElementById('cols'), w = c.clientWidth; return c.scrollLeft < w * 0.5 ? 'left' : c.scrollLeft > w * 1.5 ? 'right' : 'mid'; });
       assert.equal(at, pane, `点了 ${pane}，起好后被挪到 ${at}`);
       await ctx.close();

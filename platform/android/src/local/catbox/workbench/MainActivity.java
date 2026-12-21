@@ -1,6 +1,8 @@
 package local.catbox.workbench;
 
 import android.Manifest;
+import android.provider.MediaStore;
+import android.provider.Settings;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
@@ -17,6 +19,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.net.http.SslError;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.view.MotionEvent;
@@ -66,6 +69,9 @@ public class MainActivity extends Activity {
   private static final int REQ_FILE = 101;
   private static final int REQ_MIC = 102;
   private static final int REQ_SPEECH = 103;
+  private static final int REQ_NOTIFY = 104;
+  // 浮窗提词等着用户去系统设置里开「显示在其他应用上层」：回来时开了就接着浮出来
+  private String pendingPrompter = null;
 
   private final ExecutorService pool = Executors.newCachedThreadPool();
   private final Handler main = new Handler(Looper.getMainLooper());
@@ -103,6 +109,10 @@ public class MainActivity extends Activity {
 
   @Override protected void onResume() {
     super.onResume();
+    // 猫窝回到前台：提词浮窗收起，不盖在猫窝上（页面上再点一下浮出来）；刚去开了浮窗权限的接着浮
+    if (pendingPrompter != null && Settings.canDrawOverlays(this)) { String p = pendingPrompter; pendingPrompter = null; startPrompter(p); return; }
+    pendingPrompter = null;
+    Prompter.hide(this);
     if (showingOffline && cur() != null) boot();
   }
 
@@ -656,6 +666,35 @@ public class MainActivity extends Activity {
     view.evaluateJavascript("window.__catboxKey=" + JSONObject.quote(bridgeKey) + ";window.dispatchEvent(new Event('catbox-key'));", null);
   }
 
+  // 浮窗提词：{ text, title }。没有浮窗权限先去系统设置开；开好了起浮窗服务，再打开相机直接进前置录像
+  private void startPrompter(String json) {
+    if (!Settings.canDrawOverlays(this)) {
+      pendingPrompter = json;
+      Toast.makeText(this, Saver.t("请允许「显示在其他应用上层」，提词才能浮在相机上面", "Allow \"Display over other apps\" so the prompter can float over the camera"), Toast.LENGTH_LONG).show();
+      try { startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))); }
+      catch (Exception e) { pendingPrompter = null; }
+      return;
+    }
+    if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED && !prefs.getBoolean("asked_notify", false)) {
+      prefs.edit().putBoolean("asked_notify", true).apply();
+      requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, REQ_NOTIFY);
+    }
+    String text = "", title = "";
+    try { JSONObject o = new JSONObject(json); text = o.optString("text"); title = o.optString("title"); } catch (Exception ignored) { /* 坏的当空稿 */ }
+    Prompter.show(this, text, title);
+    openCamera();
+  }
+  // 相机直接进录像，带上「用前置」的几种写法（不是正式接口，认不认看相机；不认的也会记住上次用的镜头）
+  private void openCamera() {
+    Intent cam = new Intent(MediaStore.INTENT_ACTION_VIDEO_CAMERA);
+    cam.putExtra("android.intent.extras.CAMERA_FACING", 1);
+    cam.putExtra("android.intent.extras.LENS_FACING_FRONT", 1);
+    cam.putExtra("android.intent.extra.USE_FRONT_CAMERA", true);
+    cam.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+    try { startActivity(cam); }
+    catch (Exception e) { Toast.makeText(this, Saver.t("没找到相机，提词浮窗已经开了", "No camera app found; the prompter is on"), Toast.LENGTH_SHORT).show(); moveTaskToBack(true); }
+  }
+
   private final class Bridge {
     // 页面靠它知道这一版要带钥匙
     @JavascriptInterface public boolean keyed() { return true; }
@@ -664,6 +703,12 @@ public class MainActivity extends Activity {
         boolean wantDark = "dark".equals(mode) || ("system".equals(mode) && (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES);
         applySystemBars(wantDark);
       });
+    }
+    // 视频项目「录音」页的「浮窗提词」（外壳转过来）：{ text, title }
+    @JavascriptInterface public boolean prompterReady() { return true; }
+    @JavascriptInterface public void prompter(final String json, final String k) {
+      if (!keyOk(k) || json == null || json.length() > 400000) return;
+      main.post(() -> startPrompter(json));
     }
     @JavascriptInterface public void haptic() {
       main.post(() -> { if (root != null) root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); });
@@ -1008,7 +1053,7 @@ public class MainActivity extends Activity {
   }
 
   @Override public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
-    if (code != REQ_MIC || pendingPerm == null) return;
+    if (code != REQ_MIC || pendingPerm == null) return;   // 通知权限（REQ_NOTIFY）给不给都照样浮
     PermissionRequest req = pendingPerm;
     pendingPerm = null;
     if (res.length > 0 && res[0] == PackageManager.PERMISSION_GRANTED) {

@@ -11,10 +11,12 @@ import path from 'node:path';
 import { createAlerts } from '../core/alerts.mjs';
 import { createRuns } from '../core/runs.mjs';
 import { createGoogleAuth, GOOGLE_SCOPES } from '../core/google-auth.mjs';
-import { alive, shellArgv } from '../lib/os.mjs';
+import { alive, killTree, shellArgv } from '../lib/os.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// 等条件成立（超时只做兜底，等不到就失败并说是在等什么）
+const until = async (ok, what, ms = 10000) => { for (const end = Date.now() + ms; !(await ok());) { if (Date.now() > end) assert.fail(`等不到：${what}`); await sleep(20); } };
 const fakeChat = (open = () => true) => {
   const sent = [];
   return { sent, ensure: async id => (open(id) ? { ok: true, kind: 'chat' } : { ok: false }), term: async (_p, { id, body }) => { sent.push([id, body.text]); return { ok: true }; } };
@@ -50,7 +52,7 @@ test('Google 授权：谷歌说钥匙不能用了才报，断网、服务器出�
     assert.equal(dead.length, 0);
     clock += 3600e3; reply = { ok: false, status: 400, json: async () => ({ error: 'invalid_grant', error_description: 'Token has been expired or revoked.' }) };
     await assert.rejects(g.access(['drive']), /invalid_grant/);
-    await sleep(10);
+    await until(() => dead.length > 0, '报钥匙不能用了');
     assert.deepEqual(dead, [{ error: 'Token has been expired or revoked.', groups: ['drive'] }]);
   } finally { await rm(d, { recursive: true, force: true }); }
 });
@@ -59,20 +61,26 @@ test('后台进程：自己出错退出的报给起它的对话，正常结束�
   const home = mkdtempSync(path.join(tmpdir(), 'runs-alert-'));
   const reports = [];
   const runs = createRuns({ home, tree: { nodes: async () => [{ id: 'life', name: '生活' }] }, rootDir: home, shell: shellArgv({ login: false }), rows: async () => [], cwds: async () => new Map(), listeners: async () => new Map(), alerts: { report: async r => { reports.push(r); return {}; } } });
+  const started = [], start = async o => { const r = await runs.start(o); started.push(r.pid); return r; };
   try {
-    const bad = await runs.start({ from: 'life', name: '上传', command: 'sleep 1.2; echo 传不上去; exit 3' });
-    await runs.start({ from: 'life', name: '跑完', command: 'exit 0' });
+    const bad = await start({ from: 'life', name: '上传', command: 'sleep 1.2; echo 传不上去; exit 3' });
+    await start({ from: 'life', name: '跑完', command: 'exit 0' });
     // 一秒内就退的：catbox-run 当场已经说了，不再报
-    await runs.start({ from: 'life', name: '写错了', command: 'exit 5' });
+    await start({ from: 'life', name: '写错了', command: 'exit 5' });
     // 收到 TERM 也以非 0 退出：只要是平台收的就不报
-    const kept = await runs.start({ from: 'life', name: '开发服务', command: "trap 'exit 7' TERM; while :; do sleep 0.05; done" });
-    await sleep(300);
+    const kept = await start({ from: 'life', name: '开发服务', command: "trap 'exit 7' TERM; echo 装好了; while :; do sleep 0.05; done" });
+    // 等它把 TERM 的处理装好（日志里出现那句）再收，不靠先睡一会
+    await until(() => { try { return readFileSync(kept.log, 'utf8').includes('装好了'); } catch { return false; } }, '开发服务装好 TERM 处理');
     await runs.stop({ id: kept.id }, '测试');
     for (let i = 0; i < 40 && alive(kept.pid); i++) await sleep(50);
-    for (let i = 0; i < 60 && !reports.length; i++) await sleep(50);
-    await sleep(100);
+    await until(() => reports.length > 0, '上传那个出错退出被报上来');
+    // 「上传」最后一个退（睡了 1.2 秒），子进程的退出按死的先后处理：它的报到了，前面几个的退出都已经处理过，不用再等
     assert.deepEqual(reports.map(r => r.to), ['life']);
     assert.match(reports[0].text, /^⚠️【后台进程「上传」自己出错退出了（退出码 3）】/);
     assert.ok(reports[0].text.includes(bad.log), '带日志路径');
-  } finally { rmSync(home, { recursive: true, force: true }); }
+  } finally {
+    // 整棵收：这里给的进程表是空的，平台只收得到外层；Windows 上 Git Bash 外层只是个启动器，真跑循环的子进程留着会一直空转
+    for (const p of started) killTree(p, 'SIGKILL');
+    rmSync(home, { recursive: true, force: true });
+  }
 });

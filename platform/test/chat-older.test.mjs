@@ -72,17 +72,29 @@ test('对话页只画最近一段：一打开只画最后 20 条，滑到顶先�
   });
   const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
   const texts = () => page.$$eval('#log .row', l => l.map(e => e.textContent));
+  // 画完一轮：等页面再过两帧（同一帧里排着的绘制都落了地），不靠睡一会
+  const frames = () => page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  // 滑到顶并等页面的滚动处理跑完（我们的监听排在页面自己的后面），回报这时有没有在取更早的
+  const toTop = () => page.$eval('#log', log => new Promise(r => {
+    const go = () => { log.addEventListener('scroll', () => r(!!log.querySelector('.olderspin')), { once: true }); log.scrollTop = 0; };
+    if (log.scrollTop > 0) go(); else { log.addEventListener('scroll', go, { once: true }); log.scrollTop = 5; }
+  }));
   try {
     await page.goto(`${srv.base}/term/chat?id=k`);
     await page.waitForFunction(() => document.querySelectorAll('#log .row').length >= 20);
-    await page.waitForTimeout(150);
+    await frames();
     let t0 = await texts();
     assert.equal(t0.length, 20, '一打开只画最后 20 条（手上有 50 条）');
     assert.ok(/第 100 句/.test(t0[0]) && /第 119 句/.test(t0.at(-1)));
     // 还没画出来的那几条有更新：不多画一行、不打乱
     sse.write(`data: ${JSON.stringify({ op: 'put', i: 3, item: { k: 'me', text: '第 73 句（改过）', at: recent[3].at } })}\n\n`);
-    await page.waitForTimeout(150);
-    assert.deepEqual(await texts(), t0, '上面没画的条目更新了不影响画出来的');
+    // 紧跟着改最后一条（画出来的）当记号：推送按顺序处理，记号画出来了，前面那条一定处理过了
+    sse.write(`data: ${JSON.stringify({ op: 'put', i: 49, item: { ...recent[49], text: `${recent[49].text}（记号）` } })}\n\n`);
+    await page.waitForFunction(() => /（记号）/.test([...document.querySelectorAll('#log .row')].at(-1)?.textContent));
+    const t1 = await texts();
+    assert.deepEqual(t1.slice(0, -1), t0.slice(0, -1), '上面没画的条目更新了不影响画出来的');
+    assert.equal(t1.length, t0.length, '不多画一行');
+    t0 = t1;
     // 滑到顶：先补手上的 30 条，不去取档案
     const a0 = await page.$eval('#log', log => { const r = [...log.querySelectorAll('.row')].find(e => /第 100 句/.test(e.textContent)); log.scrollTop = 0; return r.getBoundingClientRect().top; });
     await page.waitForFunction(() => document.querySelectorAll('#log .row').length === 50);
@@ -99,8 +111,7 @@ test('对话页只画最近一段：一打开只画最后 20 条，滑到顶先�
     const t = await texts();
     assert.ok(/第 0 句/.test(t[0]) && /第 119 句/.test(t.at(-1)), '最早的在最上面、最新的在最下面');
     assert.equal(t.length, 120);
-    await page.$eval('#log', log => { log.scrollTop = 0; });
-    await page.waitForTimeout(300);
+    assert.equal(await toTop(), false, '到头了不再取（滑到顶没转起来）');
     assert.equal(asked.length, 2, '到头了不再取');
 
     // 新来一条：画在最下面，序号不乱

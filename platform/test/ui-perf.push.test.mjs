@@ -60,7 +60,8 @@ test('省电：手机上左栏好几段在忙，CPU、样式重算、左栏取�
     const procCpu = async () => (await whole.send('SystemInfo.getProcessInfo')).processInfo.reduce((t, p) => t + p.cpuTime, 0);
     const metrics = async () => ({ ...Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map(m => [m.name, m.value])), all: await procCpu() });
     const measure = async () => {
-      await page.waitForTimeout(1000);   // 切栏的滑动、刚起的动画先过去
+      // 切栏的滑动翻完、刚起的一次性动画都走完（一直转的光带那种不算）再量
+      await page.waitForFunction(() => { const p = document.body.dataset.pane; return Math.abs(document.getElementById(p).getBoundingClientRect().left - document.getElementById('cols').getBoundingClientRect().left) < 1 && document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getTiming().iterations === Infinity); });
       const a = await metrics(), t0 = trees;
       await page.waitForTimeout(SECONDS * 1000);
       const b = await metrics();

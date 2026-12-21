@@ -27,10 +27,10 @@ test('外壳样式：Mac 外壳给红绿灯让位置，Windows 外壳（有系�
     try {
       const page = await ctx.newPage();
       await page.goto(base);
-      // 外壳页刚起来时还会换一次页，撞上就隔一会再取
+      // 外壳页刚起来时还会换一次页，撞上就等新页面载完再取
       for (let i = 0; ; i++) {
         try { return await page.evaluate(() => document.documentElement.classList.contains('app')); }
-        catch (e) { if (i > 20) throw e; await page.waitForTimeout(100); }
+        catch (e) { if (i > 20) throw e; await page.waitForLoadState('load'); }
       }
     } finally { await ctx.close(); }
   };

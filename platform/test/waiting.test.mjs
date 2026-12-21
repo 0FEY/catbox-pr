@@ -13,6 +13,7 @@ import { chatPageServer, openBrowser } from './_browser.mjs';
 
 const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const browser = await openBrowser();
+const until = async (ok, what, ms = 10000) => { for (const end = Date.now() + ms; !(await ok());) { if (Date.now() > end) assert.fail(`等不到：${what}`); await new Promise(r => setTimeout(r, 10)); } };
 test.after(() => browser?.close());
 
 test('waitingOf：只列这段对话自己的，顺着幕后 Agent 找到派它的对话', () => {
@@ -124,18 +125,22 @@ test('对话页：后台在等的写在输入框上面，等完了收掉', { ski
     await page.waitForFunction(() => document.getElementById('bgwait').hidden, null, { timeout: 5000 });
     assert.ok(asked > before, '一轮干完又看了一眼');
     // 一轮刚干完时 Monitor 还没记上，过一会儿才有：过一会儿再看能看到
+    // 一轮干完页面当场看一眼、再隔 200、600 各看一眼：等前两眼都看过（都是空的）再记上，只能靠最后那眼看到
+    let seen = asked;
     push({ op: 'phase', phase: 'run' });
     push({ op: 'phase', phase: 'idle' });
-    await new Promise(r => setTimeout(r, 500));
+    await until(() => asked >= seen + 2, '一轮干完当场看一眼、过一会儿又看一眼');
     items = [{ kind: 'job', name: '盯着', task: '等 Photos 新条目处理完' }];
     await page.waitForFunction(() => !document.getElementById('bgwait').hidden, null, { timeout: 5000 });
     assert.match(await page.$eval('#bgwait', e => e.textContent), /等 Photos 新条目处理完/);
     // 在别的对话时开始等的：切回这段对话（外壳发 active）就看一眼
     items = [];
+    seen = asked;
     push({ op: 'phase', phase: 'run' });
     push({ op: 'phase', phase: 'idle' });
     await page.waitForFunction(() => document.getElementById('bgwait').hidden, null, { timeout: 5000 });
-    await new Promise(r => setTimeout(r, 900));
+    // 三眼都看完了，后面不会自己再看：之后能看到只能是切回来那一眼
+    await until(() => asked >= seen + 3, '一轮干完的三眼都看完');
     items = [{ kind: 'job', name: '后台命令', task: '导出视频' }];
     await page.evaluate(() => window.postMessage({ catbox: 'active', on: true }, '*'));
     await page.waitForFunction(() => !document.getElementById('bgwait').hidden, null, { timeout: 1500 });

@@ -184,7 +184,10 @@ test('额度：整条链路——对话因额度停下，对话服务报给主�
     assert.match(heard[1], /额度应该恢复了/);
     const s = (await (await term('sessions')).json()).sessions.find(x => x.id === 'p1');
     assert.equal(s.limit, null, '接着做以后停下的记号清掉');
-    await sleep(800);
+    // 再催只会来自又对一遍时把这次停下当新的、重新定时：主动对一遍，落盘的到点时间还是 0（没再定），也没再报
+    await limits.check();
+    assert.equal(JSON.parse(await readFile(path.join(top, 'limit-waits.json'), 'utf8')).p1.due, 0, '同一次停下不再定时');
+    assert.equal(hits, 1);
     assert.equal(heard.length, 2, '同一次停下只催一回');
   } finally {
     limits?.stop();

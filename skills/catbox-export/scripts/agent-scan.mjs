@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { command as portableCommand } from './portable.mjs';
 
 const argv = process.argv.slice(2);
 const opt = { agent: 'claude', model: '', jobs: 6, cache: '', ignore: [], cmd: '' };
@@ -87,7 +88,8 @@ const command = () => {
 };
 const ask = prompt => new Promise(resolve => {
   const { cmd, args, shell } = command();
-  const c = spawn(cmd, args, { cwd: work, shell: shell || process.platform === 'win32', windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  const [file, argv2] = shell ? [cmd, args] : portableCommand(cmd, args);
+  const c = spawn(file, argv2, { cwd: work, shell: !!shell, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
   const out = [], err = [];
   const timer = setTimeout(() => c.kill(), 10 * 60_000);
   c.stdout.on('data', d => out.push(d)); c.stderr.on('data', d => err.push(d));

@@ -6,6 +6,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { command } from './portable.mjs';
 
 const top = path.resolve(process.argv[2] || '');
 if (!process.argv[2] || !existsSync(top)) { console.error('用法：node test-export.mjs <导出目录>'); process.exit(2); }
@@ -30,38 +31,62 @@ const pkgs = dirs.filter(d => existsSync(path.join(d, 'package.json')));
 const hasTests = d => existsSync(path.join(d, 'test')) && statSync(path.join(d, 'test')).isDirectory() && readdirSync(path.join(d, 'test')).some(f => /\.test\.[cm]?js$/.test(f));
 
 const suites = [];
+// 测试命令管着的包：它的 test/ 不再单独跑；没写测试命令的包的 test/ 照样跑
+const testedBy = new Set(pkgs);
 for (const dir of pkgs) {
   const pkg = JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8'));
+  // package.json 的 os 写了只支持哪些系统（npm 的写法：列出能用的，或 !系统 排除），这台不在里面就不测，照实列为跳过
+  const os = Array.isArray(pkg.os) ? pkg.os : [];
+  if (os.includes(`!${process.platform}`) || (os.some(o => !o.startsWith('!')) && !os.includes(process.platform))) {
+    suites.push({ name: `${path.relative(top, dir) || '.'}`, pass: 0, fail: 0, out: '', skips: [`只支持 ${os.join('、')}，这台是 ${process.platform}`] });
+    continue;
+  }
   const names = Object.keys(pkg.scripts || {}).filter(k => k === 'test' || (k.startsWith('test:') && !['test:all', 'test:push', 'test:release'].includes(k)));
-  if (!names.length) continue;
+  if (!names.length) { testedBy.delete(dir); continue; }
   const deps = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).length;
   if (deps && !existsSync(path.join(dir, 'node_modules'))) {
     const lock = existsSync(path.join(dir, 'package-lock.json'));
-    const r = spawnSync('npm', [lock ? 'ci' : 'install', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: dir, stdio: 'ignore' });
+    const r = spawnSync(...command('npm', [lock ? 'ci' : 'install', '--ignore-scripts', '--no-audit', '--no-fund']), { cwd: dir, stdio: 'ignore' });
     if (r.status !== 0) { suites.push({ name: `${path.relative(top, dir) || '.'} 装依赖`, fail: 1, pass: 0, skips: [], out: '' }); continue; }
   }
-  for (const n of names) suites.push({ dir, name: `${path.relative(top, dir) || '.'} npm run ${n}`, cmd: ['npm', ['run', n, '--silent']] });
+  for (const n of names) suites.push({ dir, name: `${path.relative(top, dir) || '.'} npm run ${n}`, cmd: command('npm', ['run', n, '--silent']) });
 }
 // 没有 package.json 管着的 test/ 目录（比如只有脚本的模板）
 for (const dir of dirs) {
-  if (!hasTests(dir) || pkgs.includes(dir)) continue;
-  suites.push({ dir, name: `${path.relative(top, dir) || '.'} node --test test/`, cmd: [process.execPath, ['--test', 'test/']] });
+  if (!hasTests(dir) || testedBy.has(dir)) continue;
+  // 文件逐个列给 node：Node 22 不认只给目录（test/）的写法
+  const files = readdirSync(path.join(dir, 'test')).filter(f => /\.test\.[cm]?js$/.test(f)).sort().map(f => path.join('test', f));
+  suites.push({ dir, name: `${path.relative(top, dir) || '.'} node --test test/`, cmd: [process.execPath, ['--test', ...files]] });
 }
 
 let failed = 0;
 for (const s of suites) {
   if (s.cmd) {
+    // 被信号杀掉、起不来、输出太多时 status 是 null：也算挂
     const r = spawnSync(s.cmd[0], s.cmd[1], { cwd: s.dir, encoding: 'utf8', maxBuffer: 256 << 20, env });
     const out = `${r.stdout || ''}${r.stderr || ''}`;
     // 默认的 spec 输出：最后的「ℹ pass N」等是汇总；跳过的那一行是「﹣ 名字 (耗时) # 原因」
-    const num = k => Number([...out.matchAll(new RegExp(`^ℹ ${k} (\\d+)$`, 'gm'))].at(-1)?.[1] || 0);
-    Object.assign(s, { pass: num('pass'), fail: num('fail') || (r.status ? 1 : 0), out,
-      skips: [...new Set([...out.matchAll(/^\s*﹣ (.*?) \([\d.]+m?s\) # (.*)$/gm)].map(m => `${m[1]}（${m[2]}）`))] });
+    // Node 22 往管道里打的是 TAP（「# pass N」「ok 1 - 名字 # SKIP 原因」「not ok 1 - 名字」），新版是 spec，两种都认；Windows 的行尾带 \r
+    const num = k => Number([...out.matchAll(new RegExp(`^(?:ℹ|#) ${k} (\\d+)\r?$`, 'gm'))].at(-1)?.[1] || 0);
+    Object.assign(s, { pass: num('pass'), fail: num('fail') || (r.status === 0 ? 0 : 1), out,
+      skips: [...new Set([...out.matchAll(/^\s*﹣ (.*?) \([\d.]+m?s\) # (.*?)\r?$/gm), ...out.matchAll(/^\s*ok \d+ - (.*?) # SKIP (.*?)\r?$/gm)].map(m => `${m[1]}（${m[2]}）`))] });
   }
   failed += s.fail;
   console.log(`${s.fail ? '✖' : '✔'} ${s.name}：过 ${s.pass}，挂 ${s.fail}，跳过 ${s.skips.length}`);
   for (const k of s.skips) console.log(`    跳过：${k}`);
-  if (s.fail) for (const m of new Set([...s.out.matchAll(/^\s*✖ (.*?) \([\d.]+m?s\)$/gm)].map(m => m[1]))) console.log(`    挂了：${m}`);
+  if (s.fail) {
+    const names = [...new Set([...s.out.matchAll(/^\s*✖ (.*?) \([\d.]+m?s\)\r?$/gm), ...s.out.matchAll(/^\s*not ok \d+ - (.*?)\r?$/gm)].map(m => m[1]))];
+    for (const m of names) console.log(`    挂了：${m}`);
+    // 原始输出里每条挂了的后面那几十行（断言、报错、退出码）一起打出来：在别的电脑上跑时看不到整份输出，只靠名字查不出原因
+    const lines = s.out.split(/\r?\n/);
+    for (const m of names.slice(0, 5)) {
+      // 认测试框架报这条挂了的那一行（带耗时，或 TAP 的 not ok），后面跟着报错；不认汇总里只列名字的那行
+      const at = lines.findLastIndex(l => l.includes(m) && (/✖ .*\([\d.]+m?s\)\s*$/.test(l) || /not ok \d+ - /.test(l)));
+      if (at < 0) continue;
+      console.log(`    ── ${m}`);
+      for (const l of lines.slice(at + 1, at + 26)) if (l.trim()) console.log(`      ${l.slice(0, 300)}`);
+    }
+  }
 }
 if (!suites.length) { console.log('没找到任何测试'); process.exit(1); }
 console.log(failed ? `\n有 ${failed} 处失败：回源码修好、重新导出再跑，不在导出目录里改。` : '\n全部通过。跳过的逐条看是不是这个仓库本来就该跳。');

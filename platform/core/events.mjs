@@ -4,7 +4,8 @@
 // 后面的合成每秒一次（最后那份数据照送），并记一条日志（每种一分钟最多一条），界面不被冲垮、也看得出是谁。
 export const STORM = 10;
 
-export function createEvents({ onStorm = (topic, n) => console.error(`事件风暴：「${topic}」1 秒发了 ${n} 次以上，已合成每秒一次；多半是只读接口也在发事件`), now = Date.now } = {}) {
+// later：排「一秒后送合成的那份」用的定时（测试换成手动触发，不真等一秒）
+export function createEvents({ onStorm = (topic, n) => console.error(`事件风暴：「${topic}」1 秒发了 ${n} 次以上，已合成每秒一次；多半是只读接口也在发事件`), now = Date.now, later = (fn, ms) => setTimeout(fn, ms) } = {}) {
   const clients = new Set();
   const rate = new Map();
   const watchers = [];
@@ -36,7 +37,7 @@ export function createEvents({ onStorm = (topic, n) => console.error(`事件风�
     if (r.times.length > STORM || r.timer) {
       r.held = data;
       if (t - r.warned > 60000) { r.warned = t; try { onStorm(topic, r.times.length); } catch { /* 记不下不管 */ } }
-      if (!r.timer) r.timer = setTimeout(() => { r.timer = null; const d = r.held; r.held = null; if (d) send(topic, d); }, 1000);
+      if (!r.timer) r.timer = later(() => { r.timer = null; const d = r.held; r.held = null; if (d) send(topic, d); }, 1000);
       r.timer.unref?.();
       return;
     }

@@ -39,9 +39,14 @@ test('待议点选项：点完留在可执行，整页数据是旧的也不画�
     });
     await page.goto(`${base}/raw/catbox/tabs/dev/index.html?id=catbox&view=todo`);
     await page.waitForSelector('.triage-opt[data-pick="A"]');
+    // 拍板发出去、回来以后页面会再取一次数据（拿到的是旧的那份）：等这次取完、画过两帧，再看有没有被画回待议
+    let replied = false;
+    page.on('response', r => { if (r.url().includes('/api/dev/todos/reply')) replied = true; });
+    const refetched = page.waitForResponse(r => replied && r.request().method() === 'GET' && /\/api\/dev(\/todos)?\?/.test(r.url()));
     await page.click('.triage-opt[data-pick="A"]');
     await page.waitForFunction(() => !document.querySelector('.triage-card'));
-    await new Promise(r => setTimeout(r, 800));
+    await (await refetched).finished();
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
     assert.equal(await page.$$eval('.triage-card', c => c.length), 0, '没被画回待议');
     assert.match(await page.$eval('.todo-row.selectable', r => r.textContent), /已定：A 暖色/);
   } finally { await page.close(); box.server.close(); await rm(top, { recursive: true, force: true }); }

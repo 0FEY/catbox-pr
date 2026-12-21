@@ -14,7 +14,7 @@ import { existsSync, mkdirSync, openSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { IS_WIN, killTree, portPids, processRows, withPath } from '../lib/os.mjs';
+import { IS_WIN, killTree, portPids, processRows, psArgs, withPath } from '../lib/os.mjs';
 import { homeTag } from '../lib/home-tag.mjs';
 import { busySessions, downRunning, markRestartBy, mustLeaveTree, serviceEnv, stale, staleHolders, underAny } from '../lib/start-plan.mjs';
 import { homeDir } from '../lib/home.mjs';
@@ -36,7 +36,7 @@ function run(script, log) {
     // 服务带一个看不见的控制台，下面所有进程都继承它；它是 PowerShell 起的（不在本进程的作业里），本脚本退出也不带走它。错误输出另记在 <名>.err.log
     const q = v => `'${String(v).replace(/'/g, "''")}'`;
     const ps = `Start-Process -WindowStyle Hidden -FilePath ${q(process.execPath)} -ArgumentList ${q(`"${path.join(plat, script)}"`)} -WorkingDirectory ${q(plat)} -RedirectStandardOutput ${q(path.join(home, 'logs', `${log}.log`))} -RedirectStandardError ${q(path.join(home, 'logs', `${log}.err.log`))}`;
-    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { env, stdio: 'ignore', windowsHide: true });
+    execFileSync('powershell.exe', psArgs(ps), { env, stdio: 'ignore', windowsHide: true });
     return;
   }
   const fd = openSync(path.join(home, 'logs', `${log}.log`), 'a');
@@ -55,7 +55,7 @@ async function leaveTree() {
   const out = path.join(home, 'logs', 'start.log');
   const args = [path.join(plat, 'bin', 'start.mjs'), ...process.argv.slice(2)].map(a => `"${a}"`).join(' ');
   const ps = `Start-Process -WindowStyle Hidden -FilePath ${q(process.execPath)} -ArgumentList ${q(args)} -WorkingDirectory ${q(plat)} -RedirectStandardOutput ${q(out)} -RedirectStandardError ${q(path.join(home, 'logs', 'start.err.log'))}`;
-  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { env: withPath({ ...process.env, CATBOX_HOME: home, CATBOX_START_OUT: '1' }), stdio: 'ignore', windowsHide: true });
+  execFileSync('powershell.exe', psArgs(ps), { env: withPath({ ...process.env, CATBOX_HOME: home, CATBOX_START_OUT: '1' }), stdio: 'ignore', windowsHide: true });
   console.log(`对话服务要停，这条命令会跟着被收掉：已挪到后台接着做，结果看 ${out}`);
   process.exit(0);
 }

@@ -12,6 +12,8 @@ import { createInventory } from '../core/inventory.mjs';
 import { createDev, parseTestOutput, recordE2eRun } from '../core/dev.mjs';
 
 const platRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+// 等条件成立（超时只做兜底，等不到就失败并说是在等什么）
+const until = async (ok, what, ms = 10000) => { for (const end = Date.now() + ms; !(await ok());) { if (Date.now() > end) assert.fail(`等不到：${what}`); await new Promise(r => setTimeout(r, 15)); } };
 
 test('开发数据：解析 Node 原生覆盖率、按端分类并记录 E2E 结果', async () => {
   const sample = [
@@ -765,11 +767,7 @@ test('待办选定执行/思考对话（target）：可执行按选定对话派�
     // 模拟选定对话思考完成（未定，带更新选项）
     snapItems = [...snapItems, { k: 'ai', text: '会有轻微延迟。\n```json\n{"decided":false,"reply":"1小时可能看到旧数据，建议5分钟。","options":[{"key":"A","label":"5分钟","rec":true},{"key":"B","label":"1小时"}]}\n```' }];
     phase = 'done';
-    for (let i = 0; i < 60; i++) {
-      const cur = await dev.readScopeTodos('catbox');
-      if (!cur.find(x => x.id === triIt.id)?.thinking) break;
-      await new Promise(r => setTimeout(r, 20));
-    }
+    await until(async () => !(await dev.readScopeTodos('catbox')).find(x => x.id === triIt.id)?.thinking, '选定的对话想完、卡片不再显示在想');
     const after1 = (await dev.readScopeTodos('catbox')).find(x => x.id === triIt.id);
     assert.equal(after1.kind, 'triage', '未拍板继续留在待议');
     assert.equal(after1.thread.length, 2);
@@ -781,11 +779,7 @@ test('待办选定执行/思考对话（target）：可执行按选定对话派�
     assert.equal(rep2.pending, true);
     snapItems = [...snapItems, { k: 'ai', text: '```json\n{"decided":true,"reply":"已转成可执行待办。","todoText":"缓存设5分钟并加主动失效"}\n```' }];
     phase = 'done';
-    for (let i = 0; i < 60; i++) {
-      const cur = await dev.readScopeTodos('catbox');
-      if (!cur.find(x => x.id === triIt.id)?.thinking) break;
-      await new Promise(r => setTimeout(r, 20));
-    }
+    await until(async () => !(await dev.readScopeTodos('catbox')).find(x => x.id === triIt.id)?.thinking, '选定的对话想完、卡片不再显示在想');
     const after2 = (await dev.readScopeTodos('catbox')).find(x => x.id === triIt.id);
     assert.equal(after2.kind, undefined, '拍板后自动转入可执行');
     assert.equal(after2.text, '缓存设5分钟并加主动失效');
@@ -833,17 +827,14 @@ test('待议选定对话边界加固：忙时先等上一轮结束不串回复�
     // 上一轮完成（吐出上一轮的无关回复）→ watcher 才真正发出本条待议，绝不把上一轮回复当成本条答案
     snapItems = [...snapItems, { k: 'ai', text: '这是上一轮的无关回复' }];
     phase = 'done';
-    for (let i = 0; i < 60 && sent.length === 0; i++) await new Promise(r => setTimeout(r, 15));
+    await until(() => sent.length > 0, '上一轮结束后把待议发出去');
     assert.equal(sent.length, 1, '上一轮结束后才把待议消息发给目标对话');
     assert.match(sent[0].text, /【待议讨论 #/);
 
     // 本轮真正答复完成
     snapItems = [...snapItems, { k: 'ai', text: '```json\n{"decided":false,"reply":"方案一延迟可忽略。"}\n```' }];
     phase = 'done';
-    for (let i = 0; i < 60; i++) {
-      if (!(await dev.readScopeTodos('catbox')).find(x => x.id === tri.id)?.thinking) break;
-      await new Promise(r => setTimeout(r, 15));
-    }
+    await until(async () => !(await dev.readScopeTodos('catbox')).find(x => x.id === tri.id)?.thinking, '选定的对话想完、卡片不再显示在想');
     const afterBusy = (await dev.readScopeTodos('catbox')).find(x => x.id === tri.id);
     assert.equal(afterBusy.thread.at(-1)?.text, '方案一延迟可忽略。', '拿到的必须是本轮回复，不能串成上一轮回复');
 
@@ -858,10 +849,7 @@ test('待议选定对话边界加固：忙时先等上一轮结束不串回复�
     const rErr = await dev.replyTriage({ id: 'proj', itemId: tri.id, text: '还有别的坑吗？' });
     assert.equal(rErr.status, 200);
     phase = 'error';
-    for (let i = 0; i < 60; i++) {
-      if (!(await dev.readScopeTodos('catbox')).find(x => x.id === tri.id)?.thinking) break;
-      await new Promise(r => setTimeout(r, 15));
-    }
+    await until(async () => !(await dev.readScopeTodos('catbox')).find(x => x.id === tri.id)?.thinking, '选定的对话想完、卡片不再显示在想');
     const afterErr = (await dev.readScopeTodos('catbox')).find(x => x.id === tri.id);
     assert.match(afterErr.thinkError || '', /出错或已关闭/, '后台出错应把原因露给卡片，不能静默消失');
   } finally {

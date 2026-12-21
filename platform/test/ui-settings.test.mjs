@@ -156,8 +156,11 @@ test('设置 › 连接：点了授权没成（比如还没有 OAuth 客户端�
     await page.locator('#connections button', { hasText: '授权' }).first().click();
     await page.waitForSelector('#connections .int-err', { timeout: 5000 });
     assert.equal(await page.textContent('#connections .int-err'), '缺少 Google OAuth 客户端');
+    // 再点：等这次的回话处理完（按钮放开就是处理完了，紧接着写错误），再数
+    const again = page.waitForResponse(r => r.url().includes('/api/connections/login'));
     await page.locator('#connections button', { hasText: '授权' }).first().click();
-    await page.waitForTimeout(300);
+    await again;
+    await page.waitForFunction(() => [...document.querySelectorAll('#connections button')].some(b => b.textContent === '授权' && !b.disabled));
     assert.equal(await page.locator('#connections .int-err').count(), 1, '再点不叠一串');
   } finally {
     await page.close();
@@ -183,7 +186,8 @@ test('存储页英文：磁盘、按种类两个环形图的读屏文字和悬�
     await page.route('**/api/inventory?id=catbox', r => r.fulfill({ contentType: 'application/json', body: JSON.stringify(body) }));
     await page.goto(`http://127.0.0.1:${box.server.address().port}/raw/catbox/tabs/inventory/storage.html?id=catbox&lang=en`);
     await page.waitForSelector('.pie svg');
-    await page.waitForTimeout(300);
+    // 饼图画出来后再翻成英文：等「按对话」以外的都没中文（等不到下面照实报）
+    await page.waitForFunction(() => { const l = [...document.querySelectorAll('.pie svg')].map(s => [s.getAttribute('aria-label') || '', ...[...s.querySelectorAll('title')].map(t => t.textContent)]); return l.length && l.filter(x => !/^By chat: /.test(x[0])).flat().every(t => !/[㐀-鿿]/.test(t)); }, null, { timeout: 5000 }).catch(() => {});
     const got = await page.$$eval('.pie svg', l => l.map(s => [s.getAttribute('aria-label'), ...[...s.querySelectorAll('title')].map(t => t.textContent)]));
     // 「按对话」那张全是对话名，照原样；别的两张不留中文
     const byChat = got.find(l => /^By chat: /.test(l[0]));

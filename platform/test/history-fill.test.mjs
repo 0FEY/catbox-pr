@@ -139,8 +139,12 @@ test('跨 Agent 对话重启/清缓存后仍保住完整历史；会话丢失与
     const beforeClose = persistedAfterClose;
     s2.close();
     const afterClose = persistedAfterClose;
-    lateEmit({ t: 'exit', error: '退出码 143' });
-    await new Promise(r => setTimeout(r, 450));
+    // 存盘是 400ms 防抖：换成手动时钟，迟到的 exit 之后把时钟拨过防抖，有排着的存盘就一定已经跑了
+    test.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+    try {
+      lateEmit({ t: 'exit', error: '退出码 143' });
+      test.mock.timers.tick(1000);
+    } finally { test.mock.timers.reset(); }
     assert.ok(!s2.snapshot().items.some(x => /退出码 143/.test(x.text || '')), '主动关闭后不把退出码 143 塞进条目');
     assert.equal(persistedAfterClose, afterClose, '主动关闭后迟到的 exit 不触发缓存覆写');
     assert.ok(afterClose >= beforeClose);
@@ -237,8 +241,8 @@ test('换模型后底下重起，却落到了新的一段（它自己的记录�
   const s = createSession({ id: 'sw', agent: 'claude', options: { cwd: '/tmp', earlier, resume: 'n1' }, drivers: { claude: driver }, log: () => {} });
   await s.start();
   s.retune({ model: 'sonnet', effort: 'low' });
-  for (let i = 0; i < 50 && boots < 2; i++) await new Promise(r => setTimeout(r, 10));
-  await new Promise(r => setTimeout(r, 30));
+  // 重起完（读完自己的记录、定好下一句附什么）会把「正在换」清掉
+  for (const end = Date.now() + 5000; !(boots === 2 && s.snapshot().switching === null);) { if (Date.now() > end) assert.fail('等不到：底下重起完'); await new Promise(r => setTimeout(r, 5)); }
   assert.equal(boots, 2, '底下重起了');
   s.send('接着做。');
   assert.match(got[0], /新开的一段/);

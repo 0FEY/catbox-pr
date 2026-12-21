@@ -11,6 +11,7 @@ import { createRelay } from '../core/relay.mjs';
 import { createAgents } from '../lib/agent/agents.mjs';
 
 const platRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const until = async (ok, what, ms = 10000) => { for (const end = Date.now() + ms; !(await ok());) { if (Date.now() > end) assert.fail(`等不到：${what}`); await new Promise(r => setTimeout(r, 10)); } };
 
 test('跨 Session 原生通信（relay.mjs）：按名寻址、休眠只读、同步等回复、异步回传与防循环保护', async () => {
   const top = await mkdtemp(path.join(tmpdir(), 'catbox-relay-'));
@@ -108,16 +109,13 @@ test('跨 Session 原生通信（relay.mjs）：按名寻址、休眠只读、�
 
     // 4. 默认异步派发 + 回传（不传 wait/callback 即默认异步、不阻塞发起方）；验证回传只取最后一条最终回答、忽略中途过渡提示
     state.set('catbox', { id: 'catbox', agent: 'antigravity', phase: 'run', items: [] });
-    setTimeout(() => { state.get('catbox').phase = 'done'; }, 80);
     const asyncRes = await relay.send({ from: 'catbox', to: '自媒体', text: '把最新视频剪出来' });
     assert.equal(asyncRes.ok, true);
     assert.equal(asyncRes.started, true);
     assert.equal(asyncRes.callback, true);
-    // 等待异步任务完成并回传到 catbox
-    for (let i = 0; i < 40; i++) {
-      if (state.get('catbox').items.some(x => x.k === 'me' && x.text.includes('剪辑完成'))) break;
-      await new Promise(r => setTimeout(r, 20));
-    }
+    // 发起方这一轮跑完，回传才送得进去；送到为止
+    state.get('catbox').phase = 'done';
+    await until(() => state.get('catbox').items.some(x => x.k === 'me' && x.text.includes('剪辑完成')), '异步完成后回传到发起方');
     const delivered = state.get('catbox').items.find(x => x.text.includes('【跨对话回复'));
     assert.ok(delivered && delivered.text.includes('剪辑完成'), '异步完成后应自动回传给发起方');
     assert.equal(delivered.text.includes('正在等后台任务完成'), false, '回传不应混入中途过渡提示');

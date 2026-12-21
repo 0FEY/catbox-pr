@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +12,7 @@ import { createSession } from '../lib/agent/session.mjs';
 import { createAgentHost } from '../lib/agent/host.mjs';
 
 const platRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const until = async (ok, what, ms = 10000) => { for (const end = Date.now() + ms; !(await ok());) { if (Date.now() > end) assert.fail(`等不到：${what}`); await new Promise(r => setTimeout(r, 5)); } };
 
 test('MCP/技能热插拔（session.reload 与 host.reloadAll）：空闲即刻无感续接、忙时延后到本轮结束', async () => {
   const boots = [];
@@ -48,7 +49,7 @@ test('MCP/技能热插拔（session.reload 与 host.reloadAll）：空闲即刻�
 
   const r1 = s.reload('browser MCP 同步');
   assert.deepEqual(r1, { ok: true, deferred: false, asleep: true });
-  await new Promise(r => setTimeout(r, 20));
+  // 没有后台要问（bgBusy 没给）：reload 当场就收掉、睡下，返回时已经定了
   assert.equal(boots[0].closed, true, '闲着的会话：旧驱动当场收掉');
   assert.equal(boots.length, 1, '闲着的会话不该马上起新驱动（没人用的 Agent 不提前起）');
   assert.equal(s.native(), 'sess-001');
@@ -63,7 +64,7 @@ test('MCP/技能热插拔（session.reload 与 host.reloadAll）：空闲即刻�
   // 2. 下次说话才起，接着原来那段，这句交给新驱动
   s.send('查一下票价');
   assert.equal(s.phase, 'run');
-  await new Promise(r => setTimeout(r, 20));
+  await until(() => sent.some(x => x.boot === 1), '新驱动起好、收到叫醒它的那句');
   assert.equal(boots.length, 2, '说话时才起新驱动');
   assert.equal(boots[1].opts.resume, 'sess-001', '新驱动应续接原 native ID');
   assert.equal(boots[1].opts.prompt, '', '重载不应重发初始 prompt');
@@ -77,7 +78,7 @@ test('MCP/技能热插拔（session.reload 与 host.reloadAll）：空闲即刻�
   s.send('顺便看下停车场');
   boots[1].emit({ t: 'ai', text: '票价 45 加元' });
   boots[1].emit({ t: 'turn', phase: 'done' });
-  await new Promise(r => setTimeout(r, 20));
+  await until(() => sent.some(x => x.boot === 2), '延后的重载起好新驱动、送出排着的那句');
   assert.equal(boots.length, 3, '本轮完成后应自动触发延后的重载');
   assert.equal(boots[1].closed, true);
   assert.equal(boots[2].opts.resume, 'sess-001');
@@ -98,12 +99,13 @@ test('MCP/技能热插拔（session.reload 与 host.reloadAll）：空闲即刻�
     await host.open('p2', { cwd: top, spec: { agent: 'codex' } });
     const resClaude = host.reloadAll({ agent: 'claude', reason: 'claude MCP 更新' });
     assert.deepEqual(resClaude, { count: 1, ids: ['p1'], deferred: [] });
-    await new Promise(r => setTimeout(r, 20));
+    // 平台的会话先问后台还等不等（异步），问完才收：等到收掉
+    await until(() => hostBoots.find(x => x.name === 'claude').closed, 'claude 会话的进程收掉');
     assert.equal(hostBoots.find(x => x.name === 'claude').closed, true, '闲着的 claude 会话：进程收掉');
     assert.equal(hostBoots.filter(x => x.name === 'claude').length, 1, '闲着的不提前起');
     assert.equal(hostBoots.find(x => x.name === 'codex').closed, false, '不应误重载 codex 会话');
     host.get('p1').send('醒醒');
-    await new Promise(r => setTimeout(r, 20));
+    await until(() => hostBoots.filter(x => x.name === 'claude').length === 2, '说话时再起 claude');
     assert.equal(hostBoots.filter(x => x.name === 'claude').length, 2, '说话时再起');
     host.closeAll();
   } finally {
@@ -150,6 +152,9 @@ test('MCP/技能热插拔监控（hotplug.mjs）：精准过滤无关写入、�
   };
   const skillEvents = [];
   const hp = createHotplug({ homeDir: fakeHome, skillsDir, chat, onSkillsChange: r => skillEvents.push(r), log: () => {} });
+  // 监控按 (mtime, size) 认文件动没动：每次写完把 mtime 往后拨一秒，保证认得出「动了」（不靠真等时间走）
+  let stamp = Math.floor(Date.now() / 1000);
+  const put = async (file, text) => { await writeFile(file, text); stamp += 1; await utimes(file, stamp, stamp); };
 
   try {
     // 1. 首次建立基线，不触发重载
@@ -157,29 +162,24 @@ test('MCP/技能热插拔监控（hotplug.mjs）：精准过滤无关写入、�
     assert.equal(calls.length, 0);
 
     // 2. ~/.claude.json 写入无关字段（如对话耗时/缓存）——零误触发
-    await new Promise(r => setTimeout(r, 15));
-    await writeFile(path.join(fakeHome, '.claude.json'), JSON.stringify({ mcpServers: {}, projects: { '/a': { lastCost: 99, history: ['hi'] } } }));
+    await put(path.join(fakeHome, '.claude.json'), JSON.stringify({ mcpServers: {}, projects: { '/a': { lastCost: 99, history: ['hi'] } } }));
     assert.deepEqual((await hp.tick()).changed, []);
     assert.equal(calls.length, 0, 'Claude 非 MCP 字段改动不应触发重载');
 
     // 3. ~/.claude.json 新增 mcpServers ——仅重载 claude
-    await new Promise(r => setTimeout(r, 15));
-    await writeFile(path.join(fakeHome, '.claude.json'), JSON.stringify({ mcpServers: { browser: { command: '/run.sh' } }, projects: { '/a': { lastCost: 99 } } }));
+    await put(path.join(fakeHome, '.claude.json'), JSON.stringify({ mcpServers: { browser: { command: '/run.sh' } }, projects: { '/a': { lastCost: 99 } } }));
     assert.deepEqual((await hp.tick()).changed, ['claude']);
     assert.equal(calls.at(-1).body.agent, 'claude');
 
     // 4. ~/.codex/config.toml 改非 MCP 字段不触发，新增 [mcp_servers.browser] 仅重载 codex
-    await new Promise(r => setTimeout(r, 15));
-    await writeFile(path.join(fakeHome, '.codex', 'config.toml'), 'model = "gpt-5.5"\n');
+    await put(path.join(fakeHome, '.codex', 'config.toml'), 'model = "gpt-5.5"\n');
     assert.deepEqual((await hp.tick()).changed, []);
-    await new Promise(r => setTimeout(r, 15));
-    await writeFile(path.join(fakeHome, '.codex', 'config.toml'), 'model = "gpt-5.5"\n[mcp_servers.browser]\ncommand = "/run.sh"\n');
+    await put(path.join(fakeHome, '.codex', 'config.toml'), 'model = "gpt-5.5"\n[mcp_servers.browser]\ncommand = "/run.sh"\n');
     assert.deepEqual((await hp.tick()).changed, ['codex']);
     assert.equal(calls.at(-1).body.agent, 'codex');
 
     // 5. ~/.gemini/config/mcp_config.json 改动 ——仅重载 antigravity
-    await new Promise(r => setTimeout(r, 15));
-    await writeFile(path.join(fakeHome, '.gemini', 'config', 'mcp_config.json'), JSON.stringify({ mcpServers: { browser: { command: '/run.sh' } } }));
+    await put(path.join(fakeHome, '.gemini', 'config', 'mcp_config.json'), JSON.stringify({ mcpServers: { browser: { command: '/run.sh' } } }));
     assert.deepEqual((await hp.tick()).changed, ['antigravity']);
     assert.equal(calls.at(-1).body.agent, 'antigravity');
 
@@ -250,6 +250,9 @@ test('项目静态界面与图标自动刷新（ui-watch.mjs）：产物与图�
   await writeFile(path.join(proj, 'icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>');
   await writeFile(path.join(proj, 'site', 'dist', 'index.html'), '<!doctype html><html><body>v1</body></html>');
   await writeFile(path.join(proj, 'site', 'dist', 'app.js'), 'console.log("v1");');
+  // 时间戳取文件 mtime：起头的几份拨回一小时前，后面一改 mtime 一定更新（不靠真等时间走）
+  const hourAgo = Date.now() / 1000 - 3600;
+  for (const f of ['icon.svg', 'site/dist/index.html', 'site/dist/app.js']) await utimes(path.join(proj, f), hourAgo, hourAgo);
   await writeFile(path.join(proj, 'catbox.json'), JSON.stringify({
     name: '海边测试',
     icon: 'icon.svg',
@@ -270,14 +273,12 @@ test('项目静态界面与图标自动刷新（ui-watch.mjs）：产物与图�
     assert.ok(n1.uiStamps['行程'] > 0, '静态 file 页签应返回产物时间戳');
 
     // 1. 仅修改静态产物同目录的 app.js（不改 index.html）→ 清理缓存后 uiStamps 自动递增
-    await new Promise(r => setTimeout(r, 25));
     await writeFile(path.join(proj, 'site', 'dist', 'app.js'), 'console.log("v2");');
     box.uiWatch.invalidate();
     const n2 = await getNode();
     assert.ok(n2.uiStamps['行程'] > n1.uiStamps['行程'], '产物资源变动应自动递增 uiStamps');
 
     // 2. 更新 icon.svg → iconStamp 自动递增
-    await new Promise(r => setTimeout(r, 25));
     await writeFile(path.join(proj, 'icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>');
     box.uiWatch.invalidate();
     const n3 = await getNode();

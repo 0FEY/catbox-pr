@@ -36,10 +36,10 @@ function taskOfCmd(cmd) {
 }
 
 // 读 Antigravity 子 Agent 自己的 transcript.jsonl 末行判断它是否还在跑：
-// 异常报错停下（status=ERROR/FAILED/CANCELLED 或重试耗尽）、说完最后一轮回复进入 idle（无 tool_calls）、或超过 RUN_FRESH_MS 毫无写入，都算已结束，不再挂在后台条里
+// 异常报错停下（status=ERROR/FAILED/CANCELLED 或重试耗尽）、说完最后一轮回复进入 idle（无 tool_calls）、或超过 RUN_FRESH_MS 毫无写入，都算已结束，不再挂在后台条里；
+// 末行是发出去还没回的工具调用、派它的 Antigravity 进程也还活着（parentAlive），就是工具在跑（长命令可以很久不写），不按多久没写算没了
 const AGY_SUB_SETTLE_MS = 15e3;
-export function agySubAlive(tailText, mtimeMs, nowMs = Date.now()) {
-  if (nowMs - mtimeMs > RUN_FRESH_MS) return false;
+export function agySubAlive(tailText, mtimeMs, nowMs = Date.now(), { parentAlive = false } = {}) {
   let last = null;
   const lines = String(tailText || '').trim().split('\n');
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -47,6 +47,9 @@ export function agySubAlive(tailText, mtimeMs, nowMs = Date.now()) {
     if (!s) continue;
     try { last = JSON.parse(s); break; } catch { /* 忽略半行 */ }
   }
+  const inTool = last && typeof last === 'object' && Array.isArray(last.tool_calls) && last.tool_calls.length && !/^(ERROR|FAILED|CANCELLED)$/i.test(String(last.status || ''));
+  if (parentAlive && inTool) return true;
+  if (nowMs - mtimeMs > RUN_FRESH_MS) return false;
   if (!last || typeof last !== 'object') return true;
   if (nowMs - mtimeMs <= AGY_SUB_SETTLE_MS) return true;
   const st = String(last.status || '').toUpperCase();
@@ -152,11 +155,11 @@ export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), 
     const rows = (await ps()).split('\n').map(l => /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(l)).filter(Boolean)
       .map(m => ({ pid: +m[1], ppid: +m[2], etime: m[3], cmd: m[4] }));
     const server = rows.find(r => r.cmd.includes(chatServer));
-    if (!server) return { agents: [], live: [] };
+    if (!server) return { agents: [], live: [], alive: new Set() };
     const kids = new Map();
     for (const r of rows) { if (!kids.has(r.ppid)) kids.set(r.ppid, []); kids.get(r.ppid).push(r); }
     const roots = (kids.get(server.pid) || []).filter(r => AGENT_BIN.test(r.cmd.split(/\s+/)[0]) || AGENT_BIN.test(r.cmd));
-    if (!roots.length) return { agents: [], live: [] };
+    if (!roots.length) return { agents: [], live: [], alive: new Set() };
     // 对话进程是哪段对话：看它的工作目录
     const talkOf = new Map();
     let pid = 0;
@@ -186,7 +189,8 @@ export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), 
       down(r.pid);
       if (sid) live.push({ talk: t, sid, startedAt: now() - etimeMs(r.etime), cmds });
     }
-    return { agents: out, live };
+    // alive：有 Agent 进程活着的对话（Antigravity 子 Agent 跑长工具时靠它判断）
+    return { agents: out, live, alive: new Set(talkOf.values()) };
   }
 
   // 活着的对话挂着的后台任务：读它那份 Claude 记录的尾部
@@ -213,8 +217,11 @@ export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), 
     return out;
   }
 
-  async function subagents(nodes) {
+  // 子 Agent 还在不在跑：派它的那份 Claude 进程还活着（live 里有这个会话、它是进程起来以后开的）就只认记录里写没写做完，
+  // 不看多久没动静（子 Agent 跑长命令、等它自己的后台任务时记录可以很久不写）；进程不归平台管的，才退回「十分钟没动静算没了」
+  async function subagents(nodes, live = []) {
     const out = [];
+    const since = new Map(live.map(l => [l.sid, l.startedAt]));
     for (const n of nodes) {
       if (!n.dir) continue;
       const base = path.join(claudeDir, encodeDir(n.dir));
@@ -222,7 +229,9 @@ export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), 
         const dir = path.join(base, sess, 'subagents');
         for (const f of (await readdir(dir).catch(() => [])).filter(x => x.endsWith('.jsonl'))) {
           const file = path.join(dir, f), st = await stat(file).catch(() => null);
-          if (!st || now() - st.mtimeMs > RUN_FRESH_MS) continue;
+          if (!st) continue;
+          const up = since.get(sess);
+          if (up !== undefined ? st.mtimeMs < up - 60e3 : now() - st.mtimeMs > RUN_FRESH_MS) continue;
           let meta = {};
           try { meta = JSON.parse(await readFile(file.replace(/\.jsonl$/, '.meta.json'), 'utf8').catch(() => '{}')) || {}; } catch { meta = {}; }
           if (meta.finished) continue;
@@ -234,7 +243,7 @@ export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), 
   }
 
   // 活着的 Antigravity 对话挂着的后台任务与子 Agent：读 ~/.gemini/antigravity-cli/brain/<会话>/.system_generated/logs/transcript.jsonl
-  async function agyJobs(liveSessions, nodes) {
+  async function agyJobs(liveSessions, nodes, alive = new Set()) {
     const out = [];
     const allowed = new Set(nodes.map(n => n.id));
     for (const s of liveSessions) {
@@ -254,7 +263,7 @@ export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), 
         const subSt = await stat(subLog).catch(() => null);
         if (subSt) {
           const text = await tail(subLog, 16 * 1024);
-          if (!agySubAlive(text, subSt.mtimeMs, now())) continue;
+          if (!agySubAlive(text, subSt.mtimeMs, now(), { parentAlive: alive.has(s.id) })) continue;
         } else if (now() - (Number(a.at) || 0) > RUN_FRESH_MS) {
           continue;
         }
@@ -274,13 +283,12 @@ export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), 
     const nodes = scope === 'catbox' ? all : all.filter(n => n.id === scope || n.id.startsWith(`${scope}.`));
     const byDir = new Map();
     for (const n of nodes) if (n.dir) byDir.set(await real(n.dir), n.id);
-    const [procRes, subs, liveSessions] = await Promise.all([
+    const [procRes, liveSessions] = await Promise.all([
       processes(byDir),
-      subagents(nodes),
       sessions ? sessions().catch(() => []) : Promise.resolve([]),
     ]);
-    const { agents: procs, live } = procRes;
-    const [claudeJobs, agyItems] = await Promise.all([jobs(live, nodes), agyJobs(liveSessions, nodes)]);
+    const { agents: procs, live, alive } = procRes;
+    const [subs, claudeJobs, agyItems] = await Promise.all([subagents(nodes, live), jobs(live, nodes), agyJobs(liveSessions, nodes, alive)]);
     const agents = [...subs, ...procs, ...claudeJobs, ...agyItems];
     const state = talks
       ? (sessions ? new Map(liveSessions.map(x => [x.id, x.phase])) : await phases().catch(() => new Map()))

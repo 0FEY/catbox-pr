@@ -51,7 +51,9 @@ test('对话页：发出去马上显示，确认、推回、失败都对', { ski
     put({ k: 'me', text: '第二句', at: Date.now() });
     await page.waitForFunction(() => !document.querySelector('.row.sending'));
     state.release();
-    await page.waitForTimeout(150);
+    // 服务器的回话处理完（没有正在发的了；输入框的焦点不算），再看还是只有一条
+    await page.evaluate(() => document.getElementById('text').blur());
+    await page.waitForFunction(() => window.catboxCanReload());
     assert.deepEqual(await rows(), ['它:你好', '我:第一句', '它:收到', '我:第二句']);
     // 5. 服务器没收下：这条撤掉，话放回输入框
     state.fail = true;

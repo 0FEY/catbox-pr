@@ -985,6 +985,8 @@ window.addEventListener('message', async e => {
   if (d?.catbox === 'popup' && typeof d.url === 'string' && /^\/(?![/\\])/.test(d.url)) { openPopup(String(d.title || ''), d.url); return; }
   if (d?.catbox === 'popup-close') { closePopup(); return; }
   if (d?.catbox === 'fullscreen') { setFull(d.on !== false); return; }
+  // 视频项目「录音」页点「浮窗提词」：同源的框（模板页经 /svc/ 嵌在里面，可能隔了几层）发 { catbox: 'prompter', text, title }，交给安卓 App 浮在相机上
+  if (d?.catbox === 'prompter' && e.origin === location.origin && typeof d.text === 'string') { droid('prompter', JSON.stringify({ text: d.text.slice(0, 200000), title: String(d.title || '').slice(0, 200) })); return; }
   // 开发 › 后台的背景任务图里点了某段对话：切过去
   if (d?.catbox === 'go' && d.id && byId(d.id)) { choose(d.id, true); revealPick(); return; }
   // 右栏页面把草稿填进聊天输入框：必要时切到对应对话，不自动发送
@@ -1665,6 +1667,19 @@ function frames() {
   if (now !== framesWas) { framesWas = now; window.catbox.frames(list); }
 }
 setInterval(frames, 250);
+// 告诉右栏每个页面自己露没露出来（{ catbox: 'shown', on }）：切走的页面只是藏起来（visibility），页面里自己看不出；变了才说，新载入的页面先说一次
+const shownWas = new WeakMap();
+function shownTell() {
+  for (const v of $('views').querySelectorAll('iframe')) {
+    const on = !v.closest('[data-off]') && v.offsetWidth > 40 && v.offsetHeight > 40 && document.visibilityState === 'visible';
+    if (shownWas.get(v) === on) continue;
+    shownWas.set(v, on);
+    v.contentWindow?.postMessage({ catbox: 'shown', on }, '*');
+  }
+}
+setInterval(shownTell, 250);
+document.addEventListener('visibilitychange', shownTell);
+$('views').addEventListener('load', e => { if (e.target.tagName === 'IFRAME') { shownWas.delete(e.target); shownTell(); } }, true);
 addEventListener('resize', frames);
 addEventListener('resize', () => glowChars());
 // Mac 外壳叫的：换到某个项目的某个页签（项目的外壳程序要把人带过去时用，比如直播记录「剪这条」带到那支视频）

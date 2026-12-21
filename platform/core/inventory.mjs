@@ -5,27 +5,43 @@
 // 补上只有它自己知道的（剪辑模型、视频项目……）；同一个路径项目写了的以项目那条为准。cache: true 的是删了下次自动再生成的，页上能挪进废纸篓。
 // 数大小要走一遍目录：数好存在数据目录 inventory.json，打开页面直接给存好的；太旧（6 小时）了在后台再数，点「重新数」当场数。
 // GET /api/inventory → { at, sections: [{ owner, size, groups: [{ name, size, items }] }], disk }；POST /api/inventory/scan；POST /api/inventory/trash { path }（只认 cache 的那几条）。
-import { execFile } from 'node:child_process';
 import { mkdir, readFile, readdir, rename, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { readJson, writeJson } from '../lib/agent/jsonfile.mjs';
-import { cacheDirs, desktopAppDir, dirSize, diskSpace, findCommand, shellArgv } from '../lib/os.mjs';
+import { cacheDirs, desktopAppDir, dirSize, diskSpace, findCommand, killTree, shellArgv, spawnCommand } from '../lib/os.mjs';
 import { tildify } from '../lib/home.mjs';
 
 const HOME = homedir(), h = p => path.join(HOME, p);
 // 跑不起来（没有、Windows 上直接跑 .cmd 会当场抛 EINVAL）一律当没输出，不让整次扫描跟着失败
-const run = (cmd, args, { cwd, timeout = 15000, shell = false } = {}) => new Promise(resolve => { try { execFile(shell ? shellArgv()[0] : cmd, shell ? [...shellArgv().slice(1), cmd] : args, { cwd, timeout, maxBuffer: 32 << 20, windowsHide: true }, (e, out) => resolve(e && !out ? '' : String(out || ''))); } catch { resolve(''); } });
+// signal：服务关掉时停下；超时或停下都整棵收（execFile 只杀它直接起的那个：shell 下面的命令、Windows 上 Git Bash 启动器下面真跑的 bash 都会留下）
+const runCmd = (cmd, args, { cwd, timeout = 15000, shell = false, signal } = {}) => new Promise(resolve => {
+  if (signal?.aborted) return resolve('');
+  let child, out = '', done = false, timer = null;
+  const finish = ok => { if (done) return; done = true; clearTimeout(timer); signal?.removeEventListener('abort', stop); resolve(ok || out ? out : ''); };
+  const stop = () => { if (child?.pid) killTree(child.pid, 'SIGKILL'); finish(false); };
+  try {
+    const [bin, argv] = shell ? [shellArgv()[0], [...shellArgv().slice(1), cmd]] : [cmd, args];
+    child = spawnCommand(bin, argv, { cwd, group: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch { return resolve(''); }
+  child.stdout.on('data', d => { if (out.length < (32 << 20)) out += d; });
+  child.on('error', () => finish(false));
+  child.on('close', code => finish(code === 0));
+  timer = setTimeout(stop, timeout);
+  signal?.addEventListener('abort', stop, { once: true });
+});
 const exists = p => stat(p).then(() => true, () => false);
 const list = p => readdir(p).then(n => n.filter(x => !x.startsWith('.')), () => []);
-// 占多少（软链不跟），数不出来当 0；sizeFollow 跟软链（Hugging Face 共享 blobs 用）
-const sizeOf = p => dirSize(p);
-const sizeFollow = p => dirSize(p, { follow: true });
 async function limited(jobs, n = 4) { const out = []; let i = 0; await Promise.all(Array.from({ length: n }, async () => { while (i < jobs.length) { const k = i++; out[k] = await jobs[k](); } })); return out; }
 
 const AGENTS = [['claude', 'Claude'], ['codex', 'Codex'], ['agy', 'Antigravity']];
 // 命令落到的文件常常只是个启动脚本（npm 包的 bin、Homebrew 的包装），算大小要算它所在的整个安装：
 // npm 包算到包目录（node_modules/<包> 或 node_modules/@域/<包>），Homebrew 算到版本目录（Cellar|Caskroom/<名字>/<版本>）
+// 对话最上层那一段：上级找不到或绕成环就停在走到的那一段
+export function topOf(nodes, n) {
+  for (const seen = new Set([n.id]); n.parent;) { const up = nodes.find(x => x.id === n.parent); if (!up || seen.has(up.id)) break; seen.add(up.id); n = up; }
+  return n;
+}
 export function installRoot(file) {
   // Windows 的路径 / 和 \ 都可能有，拼回去用它原来的
   const win = path.sep === '\\' || /^[A-Za-z]:\\/.test(file), sep = win && file.includes('\\') ? '\\' : '/';
@@ -37,7 +53,7 @@ export function installRoot(file) {
   return file;
 }
 // 命令落到的是 npm 生成的启动小脚本（Windows 的 .cmd、各系统的 sh 包装，不是软链）：从脚本里认出它启动的是哪个 node_modules 包，算那个包
-export { run as runQuiet };
+export { runCmd as runQuiet };
 export async function shimTarget(file) {
   try {
     if ((await stat(file)).size > 16384) return file;
@@ -81,6 +97,12 @@ export function kindByName(id) {
 export function createInventory({ home, tree, codeDir = '', toolsDir = h('CatBox/tools'), trash = h('.Trash'), every = 6 * 3600e3, now = Date.now, onChange = null }) {
   const file = path.join(home, 'inventory.json');
   let last = null, running = null;
+  // 服务关掉（close）就停下正在数的：du、brew、各项目的 inventory 命令、问 Hugging Face 一起收，不留残留进程
+  const halt = new AbortController(), signal = halt.signal;
+  const run = (cmd, args, opts = {}) => runCmd(cmd, args, { ...opts, signal });
+  // 占多少（软链不跟），数不出来当 0；sizeFollow 跟软链（Hugging Face 共享 blobs 用）
+  const sizeOf = p => (signal.aborted ? 0 : dirSize(p, { signal }));
+  const sizeFollow = p => (signal.aborted ? 0 : dirSize(p, { follow: true, signal }));
   // 本机缓存里的 Hugging Face 模型各是干什么的：问一次 Hugging Face 记在数据目录 model-kinds.json，问不到的按名字认、下回再问
   const kindsFile = path.join(home, 'model-kinds.json');
   async function modelKinds() {
@@ -89,7 +111,7 @@ export function createInventory({ home, tree, codeDir = '', toolsDir = h('CatBox
     let changed = false;
     await limited(ids.map(id => async () => {
       if (!(id in known)) {
-        const r = await fetch(`https://huggingface.co/api/models/${id}`, { signal: AbortSignal.timeout(8000) }).catch(() => null);
+        const r = await fetch(`https://huggingface.co/api/models/${id}`, { signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]) }).catch(() => null);
         if (r?.ok) { known[id] = kindOf(await r.json().catch(() => ({})), id); changed = true; }
         else if (r?.status === 404 || r?.status === 401) { known[id] = kindByName(id); changed = true; }
       }
@@ -155,7 +177,7 @@ export function createInventory({ home, tree, codeDir = '', toolsDir = h('CatBox
   }
   // 项目自己补的：catbox.json 的 inventory 命令；子项目写的算进它最上层那一段
   async function projects(nodes) {
-    const top = n => (n.parent ? top(nodes.find(x => x.id === n.parent) || n) : n);
+    const top = n => topOf(nodes, n);
     const out = new Map();
     for (const n of nodes) {
       if (!n.inventory) continue;
@@ -231,10 +253,11 @@ export function createInventory({ home, tree, codeDir = '', toolsDir = h('CatBox
       }
       const out = { at: now(), sections: sections.filter(s => s.groups.length) };
       out.disk = await diskSpace(home);
+      if (signal.aborted) return last;   // 半路关了：数了一半的不存，不覆盖上次数完的
       await writeJson(file, out);
       last = out;
       return out;
-    })().finally(() => { running = null; onChange?.(); });
+    })().finally(() => { running = null; if (!signal.aborted) onChange?.(); });
     return running;
   }
   async function get(id = '') {
@@ -246,8 +269,7 @@ export function createInventory({ home, tree, codeDir = '', toolsDir = h('CatBox
     if (!id || id === 'catbox') return base;
     const nodes = await tree.nodes(), node = nodes.find(n => n.id === id);
     if (!node) return { ...base, sections: [] };
-    const top = n => (n.parent ? top(nodes.find(x => x.id === n.parent) || n) : n);
-    const root = top(node);
+    const root = topOf(nodes, node);
     const hit = (last.sections || []).find(s => s.id === root.id || (!s.id && s.owner === root.name));
     if (!node.parent) return { ...base, sections: hit ? [hit] : [] };
     // 子项目：从上级那一段挑出落在这个子项目目录里的条目，再加上目录里其余按第一层算的
@@ -295,5 +317,6 @@ export function createInventory({ home, tree, codeDir = '', toolsDir = h('CatBox
     }
     return false;
   }
-  return { handle, count, get };
+  function close() { halt.abort(); }
+  return { handle, count, get, close };
 }

@@ -27,7 +27,9 @@ test('外壳：连不上不记错误，接口回错照记', { skip: browser ? fa
     let fail = 'abort';
     await page.route('**/api/tree*', r => (fail === 'abort' ? r.abort('connectionrefused') : fail === '500' ? r.fulfill({ status: 500, json: { error: '坏了' } }) : r.continue()));
     await page.goto(`http://127.0.0.1:${box.server.address().port}/`);
-    await page.waitForTimeout(800);
+    // 取不到左栏会写「没取到对话列表」；要记错是在那之前、同一拍里发出去的。再从页面发个探针，探针发出时前面要发的早该数到了
+    await page.waitForSelector('#tree .treefail');
+    await page.evaluate(() => fetch('/api/ping').then(r => r.text()));
     assert.deepEqual(reports.filter(r => r.source === '请求失败'), [], '连不上不记');
     // 接口真回错：照记
     fail = '500';

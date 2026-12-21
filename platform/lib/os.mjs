@@ -7,11 +7,10 @@ import { lstat, readdir, stat, statfs, symlink as fsSymlink } from 'node:fs/prom
 import { homedir, hostname, tmpdir } from 'node:os';
 import path from 'node:path';
 
-export const IS_WIN = process.platform === 'win32';
-export const IS_MAC = process.platform === 'darwin';
+// 是不是 Windows、PATH 叫什么、找命令、起 .cmd 命令、起 Python：跟模板共用的那一份在 portable.mjs（模板和技能拷一份走）
+import { IS_WIN, IS_MAC, pathKey, which, command, python, venvPython, psArgs, ps1File } from './portable.mjs';
+export { IS_WIN, IS_MAC, pathKey, command, python, venvPython, psArgs, ps1File };
 
-// 环境变量里 PATH 那一项的名字（Windows 上常是 Path，且不分大小写）
-export const pathKey = (env = process.env) => (IS_WIN ? Object.keys(env).find(k => k.toUpperCase() === 'PATH') || 'Path' : 'PATH');
 export const pathOf = (env = process.env) => String(env[pathKey(env)] || '');
 
 // 常见的命令安装位置：从图形程序或计划任务里起来时 PATH 往往不全
@@ -33,17 +32,8 @@ export function withPath(env = process.env, { home = homedir(), first = [] } = {
   return out;
 }
 
-// 按 PATH 找命令，找到给完整路径，没有给 ''（Windows 上照 PATHEXT 补 .exe / .cmd 等）
-export function findCommand(bin, env = process.env) {
-  if (!bin) return '';
-  // Windows 的 winget 等是「应用执行别名」（重解析点），stat 读不了，lstat 看得见
-  const isFile = f => { try { return statSync(f).isFile(); } catch { try { return IS_WIN && !lstatSync(f).isDirectory(); } catch { return false; } } };
-  const exts = IS_WIN ? (path.extname(bin) ? [''] : String(env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean).map(e => e.toLowerCase())) : [''];
-  const tries = dir => exts.map(e => path.join(dir, bin + e)).find(isFile);
-  if (bin.includes('/') || (IS_WIN && bin.includes('\\'))) return exts.map(e => bin + e).find(isFile) || '';
-  for (const dir of pathOf(env).split(path.delimiter).filter(Boolean)) { const hit = tries(dir); if (hit) return hit; }
-  return '';
-}
+// 按 PATH 找命令，找到给完整路径，没有给 ''（就是 portable.mjs 的 which）
+export const findCommand = which;
 
 // Windows 的 Git bash（不在 PATH 里也找得到）
 let bashCache;
@@ -148,13 +138,23 @@ export const etimeMs = s => {
   return m ? ((((+(m[1] || 0) * 24) + +(m[2] || 0)) * 60 + +m[3]) * 60 + +m[4]) * 1000 : -1;
 };
 // 进程是什么时候起的（毫秒时间戳）；查不到（不在、Windows）回 0
+// Windows 上要起一次 PowerShell 才查得到，按进程号记 10 秒（这么短的时间里号被别人复用的可能可以不管）
+const bornCache = new Map();
 export function startedAt(pid, now = Date.now()) {
-  if (IS_WIN) return 0;
+  if (IS_WIN) {
+    const n = Number(pid), hit = bornCache.get(n);
+    if (hit && Date.now() - hit.at < 10e3) return hit.born;
+    let born = 0;
+    try { born = Number(execFileSync('powershell', psArgs(`$p = Get-Process -Id ${n} -ErrorAction SilentlyContinue; if ($p) { [DateTimeOffset]::new($p.StartTime).ToUnixTimeMilliseconds() }`), { encoding: 'utf8', windowsHide: true, timeout: 8000 }).trim()) || 0; } catch { /* 查不到当不知道 */ }
+    if (bornCache.size > 500) bornCache.clear();
+    if (born) bornCache.set(n, { born, at: Date.now() });   // 查不到的不记：刚起的进程下一次就该查得到
+    return born;
+  }
   try { const e = etimeMs(execFileSync('ps', ['-o', 'etime=', '-p', String(Number(pid))], { encoding: 'utf8' })); return e < 0 ? 0 : now - e; } catch { return 0; }
 }
 export function commandOf(pid) {
   try {
-    if (IS_WIN) return execFileSync('powershell', ['-NoProfile', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}").CommandLine`], { encoding: 'utf8', windowsHide: true, timeout: 8000 }).trim();
+    if (IS_WIN) return execFileSync('powershell', psArgs(`(Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}").CommandLine`), { encoding: 'utf8', windowsHide: true, timeout: 8000 }).trim();
     return execFileSync('ps', ['-o', 'command=', '-p', String(Number(pid))], { encoding: 'utf8', env: utf8() }).trim();
   } catch { return ''; }
 }
@@ -165,18 +165,35 @@ export function processTable() {
   return new Promise(r => execFile('ps', ['-axo', 'pid=,ppid=,etime=,command='], { maxBuffer: 16 << 20, timeout: 5000, env: utf8() }, (e, out) => r(e && !out ? '' : String(out || ''))));
 }
 // 全部进程，拆好的：{ pid, ppid, pgid, uid, mb（常驻内存）, etime, cmd }；Windows 上经 PowerShell 问 Win32_Process（没有进程组和用户号，给 0）
-const WIN_PS_ROWS = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $n=Get-Date; Get-CimInstance Win32_Process | ForEach-Object { $s = if ($_.CreationDate) { [long]($n - $_.CreationDate).TotalSeconds } else { -1 }; $c = if ($_.CommandLine) { $_.CommandLine } else { $_.Name }; \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.WorkingSetSize)`t$s`t$($c -replace '[\\r\\n]+',' ')\" }";
+const WIN_PS_ROWS = "$n=Get-Date; Get-CimInstance Win32_Process | ForEach-Object { $s = if ($_.CreationDate) { [long]($n - $_.CreationDate).TotalSeconds } else { -1 }; $c = if ($_.CommandLine) { $_.CommandLine } else { $_.Name }; \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.WorkingSetSize)`t$s`t$($c -replace '[\\r\\n]+',' ')\" }";
 const two = n => String(n).padStart(2, '0');
 export const secsToEtime = s => { s = Math.max(0, Math.floor(s)); const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return `${d ? `${d}-` : ''}${d || h ? `${two(h)}:` : ''}${two(m)}:${two(s % 60)}`; };
 export function parseWinRows(text) {
   return String(text || '').split(/\r?\n/).map(l => l.split('\t')).filter(f => f.length >= 5 && /^\d+$/.test(f[0]))
     .map(f => ({ pid: +f[0], ppid: +f[1], pgid: 0, uid: 0, mb: Math.round(+f[2] / 1048576), etime: +f[3] < 0 ? '' : secsToEtime(+f[3]), cmd: f.slice(4).join('\t').trim() }));
 }
-export function processRows() {
-  if (IS_WIN) return new Promise(r => execFile('powershell', ['-NoProfile', '-Command', WIN_PS_ROWS], { windowsHide: true, maxBuffer: 32 << 20, timeout: 20000 }, (e, out) => r(parseWinRows(out))));
-  return new Promise(r => execFile('ps', ['-axo', 'pid=,ppid=,pgid=,uid=,rss=,etime=,command='], { maxBuffer: 16 << 20, timeout: 5000, env: utf8() }, (e, out) => r(String(out || '').split('\n')
+function rowsOnce(timeout) {
+  if (IS_WIN) return new Promise(r => execFile('powershell', psArgs(WIN_PS_ROWS), { windowsHide: true, maxBuffer: 32 << 20, timeout }, (e, out) => r(parseWinRows(out))));
+  return new Promise(r => execFile('ps', ['-axo', 'pid=,ppid=,pgid=,uid=,rss=,etime=,command='], { maxBuffer: 16 << 20, timeout, env: utf8() }, (e, out) => r(String(out || '').split('\n')
     .map(l => /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(l)).filter(Boolean)
     .map(m => ({ pid: +m[1], ppid: +m[2], pgid: +m[3], uid: +m[4], mb: Math.round(+m[5] / 1024), etime: m[6], cmd: m[7] })))));
+}
+// 空表就是没拿到（总有自己这个进程）：电脑忙时查进程表会超时，再拿一次、多等一会儿；还是空的交回 []，调用方当「不知道」，别当「都没了」
+export async function processRows({ once = rowsOnce } = {}) {
+  const first = await once(IS_WIN ? 20000 : 5000);
+  return first.length ? first : once(IS_WIN ? 45000 : 15000);
+}
+// 进程表里一路往上的上级、往下的子孙（都不含自己）。Windows 上进程号会复用，父进程号可能绕回来成环：走过的不再走
+export function ancestors(rows, pid) {
+  const by = new Map(rows.map(r => [r.pid, r])), seen = new Set([pid]), out = [];
+  for (let p = by.get(by.get(pid)?.ppid); p && p.pid > 1 && !seen.has(p.pid); p = by.get(p.ppid)) { seen.add(p.pid); out.push(p.pid); }
+  return out;
+}
+export function descendants(rows, pid) {
+  const kids = new Map(), seen = new Set([pid]), out = [];
+  for (const r of rows) { if (!kids.has(r.ppid)) kids.set(r.ppid, []); kids.get(r.ppid).push(r.pid); }
+  for (const todo = [pid]; todo.length;) for (const k of kids.get(todo.pop()) || []) if (!seen.has(k)) { seen.add(k); out.push(k); todo.push(k); }
+  return out;
 }
 // 本机 TCP 上在听的：Map<端口, [进程号…]>
 export function listeners() {
@@ -233,7 +250,7 @@ export function notify(title, text) {
   if (IS_MAC) { execFile('/usr/bin/osascript', ['-e', 'on run argv', '-e', 'display notification (item 2 of argv) with title (item 1 of argv)', '-e', 'end run', String(title), String(text)], () => {}); return; }
   if (IS_WIN) {
     const ps = `[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(2); $x = $t.GetElementsByTagName('text'); $x.Item(0).AppendChild($t.CreateTextNode($env:CB_T)) > $null; $x.Item(1).AppendChild($t.CreateTextNode($env:CB_X)) > $null; [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('CatBox').Show([Windows.UI.Notifications.ToastNotification]::new($t))`;
-    execFile('powershell', ['-NoProfile', '-Command', ps], { windowsHide: true, env: { ...process.env, CB_T: String(title), CB_X: String(text) } }, () => {});
+    execFile('powershell', psArgs(ps), { windowsHide: true, env: { ...process.env, CB_T: String(title), CB_X: String(text) } }, () => {});
     return;
   }
   execFile('notify-send', [String(title), String(text)], () => {});
@@ -258,14 +275,15 @@ const WIN_AWAKE = pid => [
   'Add-Type -AssemblyName System.Windows.Forms',
   `while (Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue) {`,
   "  if ([System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus -ne 'Offline') { [void][CatBox.Power]::SetThreadExecutionState(0x80000001) } else { [void][CatBox.Power]::SetThreadExecutionState(0x80000000) }",
-  '  Start-Sleep -Seconds 30',
+  // 等主服务退出（最多 30 秒醒一次续上）：它一退这里立刻跟着退，不用睡满 30 秒
+  `  Wait-Process -Id ${Number(pid)} -Timeout 30 -ErrorAction SilentlyContinue`,
   '}',
 ].join('\n');
 export function keepAwake(pid = process.pid, run = spawn, platform = process.platform) {
   try {
     let c = null;
     if (platform === 'darwin') c = run('/usr/bin/caffeinate', ['-s', '-w', String(pid)], { stdio: 'ignore' });
-    else if (platform === 'win32') c = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', WIN_AWAKE(pid)], { stdio: 'ignore', windowsHide: true });
+    else if (platform === 'win32') c = run('powershell.exe', psArgs(WIN_AWAKE(pid), ['-WindowStyle', 'Hidden']), { stdio: 'ignore', windowsHide: true });
     else return null;
     c?.on?.('error', () => {}); c?.unref?.();
     return c;
@@ -299,17 +317,19 @@ export function computerName() {
 
 // 一个文件或目录占多少字节，数不出来当 0。Mac / Linux 用 du（按占的磁盘块算）；Windows 没有 du，自己一层层数文件大小。
 // follow：跟着软链数（默认不跟，软链只算它自己）；数太久（timeout 毫秒）就停，返回已数到的
-export async function dirSize(p, { follow = false, timeout = 180000 } = {}) {
-  if (!IS_WIN) return new Promise(resolve => execFile('du', [follow ? '-skL' : '-sk', p], { timeout, maxBuffer: 1 << 20 }, (e, out) => resolve(Number(String(out || '').split('\t')[0]) * 1024 || 0)));
-  return walkSize(p, { follow, timeout });
+// signal：停下（du 子进程跟着收；Windows 那边不再往下数）
+export async function dirSize(p, { follow = false, timeout = 180000, signal } = {}) {
+  if (signal?.aborted) return 0;
+  if (!IS_WIN) return new Promise(resolve => execFile('du', [follow ? '-skL' : '-sk', p], { timeout, signal, maxBuffer: 1 << 20 }, (e, out) => resolve(Number(String(out || '').split('\t')[0]) * 1024 || 0)));
+  return walkSize(p, { follow, timeout, signal });
 }
 
 // 不靠 du 一层层把文件大小加起来（Windows 用；跟软链时同一个目录只数一次，绕圈的软链不会数不完）
-export async function walkSize(p, { follow = false, timeout = 180000 } = {}) {
+export async function walkSize(p, { follow = false, timeout = 180000, signal } = {}) {
   const until = Date.now() + timeout, seen = new Set();
   let total = 0;
   const walk = async at => {
-    if (Date.now() > until) return;
+    if (Date.now() > until || signal?.aborted) return;
     let st;
     try { st = follow ? await stat(at) : await lstat(at); } catch { return; }
     if (!st.isDirectory()) { total += st.size; return; }

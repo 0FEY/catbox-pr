@@ -39,7 +39,7 @@ test('左栏：点名字只打开，小箭头和菜单负责展开收起', { ski
     await page.click('.node[data-id="life"] .name');
     await page.waitForFunction(() => document.querySelector('.node[data-id="life"]')?.getAttribute('aria-current') === 'true');
     await page.click('.node[data-id="life"] .name');
-    await page.waitForTimeout(150);
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));   // 点下去那一拍要收早收了，过两帧再数
     assert.deepEqual(await rows(), ['catbox.sub', 'life', 'life.trip', 'life.trip.day', 'work'], '再点名字不收起');
     // 换到别的对话后点生活的箭头：收起，选中的还是原来那个
     await page.click('.node[data-id="work"] .name');
@@ -77,7 +77,8 @@ test('左栏：点名字只打开，小箭头和菜单负责展开收起', { ski
     await lined();
     // 手机上箭头够大，也对齐
     await page.setViewportSize({ width: 390, height: 800 });
-    await page.waitForTimeout(100);
+    await page.waitForFunction(() => innerWidth === 390);
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
     await lined();
     const w = await page.$eval('.node[data-id="life"] .caret', e => e.getBoundingClientRect().width);
     assert.ok(w >= 40, `手机上箭头至少 40px 宽，现在 ${w}`);

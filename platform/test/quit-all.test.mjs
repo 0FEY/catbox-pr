@@ -125,3 +125,35 @@ test('这一套自己的目录：根目录加模板的真实位置（软链进�
     assert.equal(runsFrom(dirs, { cmd: `node ${root}x/srv.mjs` }), false, '名字前缀一样的别的目录不算');
   } finally { await rm(top, { recursive: true, force: true }); }
 });
+
+test('进程表没拿到（空表）时不当「都没了」：登记过、还活着的照样认得、照样收，登记不划掉', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'quit-empty-'));
+  try {
+    const at = Date.now();
+    await writeFile(path.join(home, 'runs.json'), JSON.stringify({ me: { pid: process.pid, at } }));
+    const { bookedPids } = await import('../core/down-plan.mjs');
+    assert.deepEqual(await bookedPids({ home, file: 'runs.json', rows: [] }), [process.pid]);
+    assert.deepEqual(await pruneBook({ home, file: 'runs.json', rows: [] }), []);
+    assert.ok(JSON.parse(await readFile(path.join(home, 'runs.json'), 'utf8')).me);
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test('进程表拿空了（电脑忙、超时）再拿一次、多等一会儿；收工一轮共用一份，收过进程才重拿', async () => {
+  const { processRows } = await import('../lib/os.mjs');
+  const waits = [];
+  const got = await processRows({ once: async t => { waits.push(t); return waits.length < 2 ? [] : [{ pid: 1 }]; } });
+  assert.deepEqual(got, [{ pid: 1 }]);
+  assert.equal(waits.length, 2);
+  assert.ok(waits[1] > waits[0], '第二次多等一会儿');
+  const src = await readFile(path.join(path.dirname(fileURLToPath(import.meta.url)), '../bin/down.mjs'), 'utf8');
+  assert.equal(src.match(/processRows\(\)/g).length, 1, 'down.mjs 只在 rowsNow 里拿进程表');
+  assert.match(src, /killTree\(p, 'SIGKILL'\);\n\s*table = null;/, '收过进程后重拿');
+});
+
+test('对话最上层那一段：上级找不到、上下级绕成环都停得下来', async () => {
+  const { topOf } = await import('../core/inventory.mjs');
+  const nodes = [{ id: 'a' }, { id: 'b', parent: 'a' }, { id: 'c', parent: 'b' }, { id: 'x', parent: 'gone' }, { id: 'p', parent: 'q' }, { id: 'q', parent: 'p' }];
+  assert.equal(topOf(nodes, nodes[2]).id, 'a');
+  assert.equal(topOf(nodes, nodes[3]).id, 'x');
+  assert.ok(['p', 'q'].includes(topOf(nodes, nodes[4]).id));
+});

@@ -24,5 +24,6 @@
 
 - 密钥、Cookie、私钥、数据库、大模型绝不进 Git；账号授权统一放平台「设置 › 连接」。
 - 每段对话的规矩和长期上下文写在它的 `AGENTS.md`（`chats/` 下的放对话目录根上；在外面或自己是 Git 仓库的放 `.catbox/AGENTS.md`），逐级继承，每次对话自动读；固定三段：规范、现状、资料。
+- Mac 和 Windows 都要能用：系统差别只写在兼容层（平台用 `platform/lib/os.mjs`，模板和技能用同步进自己目录的 `portable.mjs`，源头 `platform/lib/portable.mjs`，改了跑 `node platform/bin/portable-sync.mjs`），别处不直接判断 `win32`、不直接起 `npm` 和 Python（`platform/test/portable.test.mjs` 拦）；细则见 `platform/AGENTS.md`「跨系统」。
 - 自动化测试不弹窗、不抢焦点：无头浏览器用 `chrome-headless-shell`，Electron 测试传 `CATBOX_HEADLESS=1`。
 - 界面中英双语：外壳给每个页签 iframe 带 `?lang=zh|en` 并 `postMessage({ catbox: 'lang', lang })`；按钮与页签 `white-space: nowrap`，用户数据标 `translate="no"`。

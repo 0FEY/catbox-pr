@@ -27,8 +27,11 @@ test('外壳收消息看来源：直接嵌的框能开弹窗，框里再嵌的�
   try {
     await page.goto(base);
     await page.waitForSelector('#home');
-    const add = src => page.evaluate(s => new Promise(r => { const f = document.createElement('iframe'); f.src = s; f.onload = () => setTimeout(r, 300); document.body.append(f); }), src);
+    const add = src => page.evaluate(s => new Promise(r => { const f = document.createElement('iframe'); f.src = s; f.onload = r; document.body.append(f); }), src);
+    // 探针：外壳自己发一条消息，等它到了，说明框里早先发来的消息都已经交给外壳处理过（同一队列、按先后送）
+    const probe = () => page.evaluate(() => new Promise(r => { addEventListener('message', function h(e) { if (e.data?.probe) { removeEventListener('message', h); r(); } }); postMessage({ probe: 1 }, '*'); }));
     await add('/outer.html');
+    await probe();
     assert.equal(await page.$('#popup[open]'), null, '框里再嵌的框发来的不开弹窗');
     await add('/direct.html');
     await page.waitForSelector('#popup[open]');

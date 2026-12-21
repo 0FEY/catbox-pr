@@ -66,7 +66,9 @@ test('左栏：前台在干活底色流光，后台有活名字黄色轻轻起�
     await page.$eval('.node[data-id="a.c"]', e => e.setAttribute('data-phase', 'run'));
     const vp = page.viewportSize();
     await page.setViewportSize({ width: vp.width + 1, height: vp.height });   // 窗口一变就重新按字的位置排流光（手标的 data-phase 没经过重画）
-    await page.waitForTimeout(150);
+    // 等页面看到新窗口宽度、再画过两帧（窗口变化的处理跑完、样式算好）
+    await page.waitForFunction(w => innerWidth === w, vp.width + 1);
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
     const look = sel => page.$eval(sel, e => {
       const label = e.querySelector('.label'), cs = getComputedStyle(label), before = getComputedStyle(e, '::before');
       return {

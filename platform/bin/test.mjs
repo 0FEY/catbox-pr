@@ -45,7 +45,7 @@ function nodeTest(files, { env = {}, quiet = false } = {}) {
   return new Promise(resolve => {
     const durFile = path.join(scratch, `dur-${Math.random().toString(36).slice(2)}.json`);
     const conc = Math.min(testConcurrency, Math.max(1, files.length));
-    const args = ['--test', `--test-concurrency=${conc}`, `--test-timeout=${TEST_TIMEOUT_MS}`, '--test-force-exit', '--test-reporter=spec', '--test-reporter-destination=stdout', `--test-reporter=${pathToFileURL(path.join(plat, 'test', '_dur-reporter.mjs')).href}`, `--test-reporter-destination=${durFile}`, ...files.map(f => (f.includes('/') ? f : `test/${f}`))];
+    const args = ['--test', `--test-concurrency=${conc}`, `--test-timeout=${TEST_TIMEOUT_MS}`, '--test-force-exit', '--test-reporter=spec', '--test-reporter-destination=stdout', `--test-reporter=${pathToFileURL(path.join(plat, 'test', '_dur-reporter.mjs')).href}`, `--test-reporter-destination=${durFile}`, ...files.map(f => (path.isAbsolute(f) || /[\\/]/.test(f) ? f : `test/${f}`))];
     const t0 = Date.now(), chunks = [];
     const child = spawn(process.execPath, args, { cwd: plat, env: { ...baseEnv, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
     const out = d => { if (!quiet) process.stdout.write(d); chunks.push(d); };

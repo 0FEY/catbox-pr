@@ -153,7 +153,11 @@ test('2/9/11 服务端接口守卫：Origin: null 403、/api/talk/* 旧名兼容
   await mkdir(home, { recursive: true });
   await writeFile(path.join(dir, '.catbox', 'chat.json'), JSON.stringify({ id: 'x', name: '测试对话' }));
   await writeFile(path.join(dir, '.catbox', 'todos.json'), JSON.stringify({ items: [{ id: 't1', text: '一件事', status: 'open' }] }));
-  await writeFile(path.join(home, 'roots.json'), JSON.stringify([{ id: 'x', dir }]));
+  // m：只用来在事件流里打记号的那段对话
+  const mark = path.join(top, 'mark');
+  await mkdir(path.join(mark, '.catbox'), { recursive: true });
+  await writeFile(path.join(mark, '.catbox', 'chat.json'), JSON.stringify({ id: 'm', name: '记号' }));
+  await writeFile(path.join(home, 'roots.json'), JSON.stringify([{ id: 'x', dir }, { id: 'm', dir: mark }]));
   const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), agentOptions: { models: async () => ({}) } });
   await new Promise(r => box.server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${box.server.address().port}`;
@@ -206,15 +210,22 @@ test('2/9/11 服务端接口守卫：Origin: null 403、/api/talk/* 旧名兼容
     // --- 11. events-storm 只读 GET 接口补全 ---
     const ac = new AbortController(), seen = [];
     const es = await fetch(`${base}/api/events`, { signal: ac.signal });
+    let opened; const ready = new Promise(r => { opened = r; });
+    let marked = false;
     void (async () => {
       const dec = new TextDecoder();
       try {
         for await (const c of es.body) {
-          for (const m of dec.decode(c).matchAll(/event: (\S+)/g)) if (m[1] !== 'commits') seen.push(m[1]);
+          opened();
+          for (const m of dec.decode(c).matchAll(/event: (\S+)\ndata: (.*)/g)) {
+            if (marked) break;
+            if (m[1] === 'todos' && JSON.parse(m[2]).id === 'm') marked = true;
+            else if (m[1] !== 'commits') seen.push(m[1]);
+          }
         }
       } catch { /* 关闭 */ }
     })();
-    await new Promise(r => setTimeout(r, 80));
+    await ready;   // 连上了（服务先回一句 ": ok"）
     const extraReads = [
       '/api/chat/icon?id=x', '/api/chat/resolve?id=x',
       '/api/chat/read?id=x&limit=5', '/api/chat/older?id=x',
@@ -225,7 +236,9 @@ test('2/9/11 服务端接口守卫：Origin: null 403、/api/talk/* 旧名兼容
       '/api/skills/about?id=x',
     ];
     for (const u of extraReads) await fetch(base + u).then(r => r.arrayBuffer()).catch(() => null);
-    await new Promise(r => setTimeout(r, 180));
+    // 记号：给记号对话加一条待办（发 todos { id: 'm' }，之后加待办自己的 tree 不算）。事件按顺序送，记号到了，读接口要是发了事件一定已在它前头
+    await fetch(`${base}/api/dev/todos`, { method: 'POST', headers: { 'X-Catbox': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ id: 'm', from: 'm', action: 'add', text: '记号' }) });
+    for (const end = Date.now() + 10000; !marked;) { if (Date.now() > end) assert.fail('等不到记号事件'); await new Promise(r => setTimeout(r, 20)); }
     ac.abort();
     assert.deepEqual(seen, [], `补全的只读 GET 接口发了 SSE 事件：${seen.join('、')}`);
   } finally {

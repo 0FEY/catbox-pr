@@ -44,7 +44,8 @@ test('对话页代码更新：空下来自动换新，忙着先不换，藏着�
     await until(() => loads.aa >= 1);
     await page.click('.node[data-id="bb"] button.name');
     await until(() => loads.bb >= 1);
-    await page.waitForTimeout(500);
+    // 两段对话页都载完了再记起点
+    assert.ok(await until(async () => { for (const id of ['aa', 'bb']) if (!(await frame(id)?.evaluate(() => document.readyState === 'complete').catch(() => false))) return false; return true; }), '两段对话页没载完');
     const start = { ...loads };
     // 1. 对话页代码变了：露着的 bb 自动换新，藏着的 aa 不动；刷新钮不亮
     bump.chat = 1000; await poke();
@@ -70,7 +71,8 @@ test('对话页代码更新：空下来自动换新，忙着先不换，藏着�
     };
     await setBusy(true);
     bump.chat = 2000; await poke();
-    await page.waitForTimeout(2500);
+    // 外壳取到新版本号、把 aa 标成过期（标的同时就问过它忙不忙）：标上了还没换，就是忙着不换
+    assert.ok(await until(() => page.evaluate(() => [...document.querySelectorAll('iframe')].some(f => f.src.includes('/term/chat?') && f.src.includes('id=aa') && f.dataset.stale === '1'))), '外壳没看到对话页有新版');
     assert.equal(loads.aa, start.aa + 1, '忙着不换');
     await setBusy(false);
     assert.ok(await until(() => loads.aa === start.aa + 2), '空下来就换');

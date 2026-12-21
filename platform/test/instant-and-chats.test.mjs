@@ -14,6 +14,7 @@ import { createSwitch } from '../lib/agent/switch.mjs';
 import { createAgents } from '../lib/agent/agents.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const until = async (ok, what, ms = 10000) => { for (const end = Date.now() + ms; !(await ok());) { if (Date.now() > end) assert.fail(`等不到：${what}`); await sleep(10); } };
 
 // 读 SSE 流前 n 条 data 消息
 async function readSse(url, headers, count = 1, timeoutMs = 2000) {
@@ -105,7 +106,7 @@ test('秒开缓存：重开带缓存对话在驱动冷启动前毫秒级返回�
     assert.equal(rSend.status, 200);
     assert.deepEqual(sent, [], '驱动还没起完时先排队');
 
-    await sleep(450);
+    await until(() => sent.length > 0, '驱动起完后送出排队的那句');
     assert.deepEqual(sent, ['趁热打铁'], '驱动起完后自动送达排队消息');
     const snap = await (await fetch(`${base}/api/agent/snapshot?id=catbox`, { headers: { Authorization: `Bearer ${svc.token}` } })).json();
     assert.ok(snap.items.some(x => x.k === 'me' && x.text === '趁热打铁'));
@@ -213,7 +214,8 @@ test('交接过来还没说过话：热重载不去接不存在的编号，接�
   await s.start();
   s.reload('技能目录更新');
   s.send('第一句');
-  await new Promise(r => setTimeout(r, 20));
+  // 重起完才把排着的那句送下去（送下去驱动就报在干活）
+  await until(() => boots.length >= 2 && s.phase === 'run', '重载后重起完、送出第一句');
   assert.equal(boots[1].resume || '', '', '没在这个 Agent 底下说过话，不该拿预分配的编号去 --resume');
   assert.equal(boots[1].sessionId, 'pre-9444b0b9');
 
@@ -222,7 +224,7 @@ test('交接过来还没说过话：热重载不去接不存在的编号，接�
   await s2.start();
   s2.reload('技能目录更新');
   s2.send('接着说');
-  await new Promise(r => setTimeout(r, 20));
+  await until(() => s2.phase === 'run', '重载后重起完、送出那句');
   const notes = s2.snapshot().items.filter(x => x.k === 'note').map(x => x.text);
   assert.ok(!notes.some(t => /error_during_execution|出错/.test(t)), notes.join(' / '));
   assert.notEqual(s2.phase, 'gone');
@@ -376,12 +378,15 @@ test('换 Agent 交接（switch.mjs）：Claude → Codex 写交接稿并停放�
   assert.equal((await talks.resolve('proj')).spec.resume, 'cccccccc-1111');
 });
 
-test('在跑的这一轮记下开始时间（刷新页面计时接着数）；停下时再按一次直接收掉', async () => {
+test('在跑的这一轮记下开始时间（刷新页面计时接着数）；停下时再按一次直接收掉', async t => {
   let stops = 0;
   const driver = (opts, emit) => ({
     kind: 'claude', id: () => 'sid-1', async start() {}, async history() { return []; },
     send() { emit({ t: 'turn', phase: 'run' }); }, interrupt() { stops++; }, close() {},
   });
+  // 「隔一会儿再按」按 Date.now() 算：换成手动的钟，拨过去代替真等
+  test.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.after(() => test.mock.timers.reset());
   const s = createSession({ id: 'stopper', agent: 'claude', options: { cwd: '/tmp' }, drivers: { claude: driver }, log: () => {} });
   await s.start();
   assert.equal(s.snapshot().runAt, 0);
@@ -396,12 +401,15 @@ test('在跑的这一轮记下开始时间（刷新页面计时接着数）；�
   assert.equal(s.snapshot().runAt, snap.runAt, '在停时开始时间不变');
   s.interrupt();
   assert.notEqual(s.phase, 'gone', '紧接着连点不算第二次');
-  await sleep(1600);
+  test.mock.timers.tick(1600);
   s.interrupt();
   assert.equal(s.phase, 'gone', '隔一会儿再按：当场收掉');
 });
 
-test('在等一步本来就跑很久的命令：不算没动静；没在等的照常提示', async () => {
+test('在等一步本来就跑很久的命令：不算没动静；没在等的照常提示', async t => {
+  // 看有没有动静靠定时器隔一会儿看一眼、按 Date.now() 累计：换成手动的钟和定时器，拨 700ms 代替真等
+  test.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
+  t.after(() => test.mock.timers.reset());
   const mk = wait => (opts, emit) => ({
     kind: 'claude', id: () => 'sid-w', async start() {}, async history() { return []; },
     send() { emit({ t: 'turn', phase: 'run' }); emit({ t: 'tool', label: '跑命令 sleep' }); if (wait) emit({ t: 'wait', ms: wait }); }, interrupt() {}, close() {},
@@ -410,7 +418,7 @@ test('在等一步本来就跑很久的命令：不算没动静；没在等的�
   const plain = createSession({ id: 'w2', agent: 'claude', options: { cwd: '/tmp' }, drivers: { claude: mk(0) }, stillMs: 200, log: () => {} });
   await waiting.start(); await plain.start();
   waiting.send('等'); plain.send('等');
-  await sleep(700);
+  for (let i = 0; i < 14; i++) test.mock.timers.tick(50);   // 一格一格拨（每 50ms 看一眼）
   try {
     assert.equal(waiting.snapshot().stuck, false, '长命令的期限之内不算卡住');
     assert.equal(plain.snapshot().stuck, true, '没在等的照常提示');

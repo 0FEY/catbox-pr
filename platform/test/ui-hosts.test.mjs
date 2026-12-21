@@ -57,7 +57,7 @@ test('换电脑：安卓 App 里顶栏左边显示电脑名，刷新钮在顶栏
     const seen = await page.evaluate(async () => {
       const got = new Set();
       document.querySelector('#mtop [data-pane="mid"]').click();
-      await new Promise(r => setTimeout(r, 300));
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));   // 翻页已经开始动（过了两帧），还没翻完
       document.querySelector('#mtop [data-pane="right"]').click();
       const t0 = performance.now();
       await new Promise(r => { const tick = () => { got.add(document.body.dataset.pane); if (performance.now() - t0 < 400) requestAnimationFrame(tick); else r(); }; tick(); });
@@ -140,9 +140,13 @@ test('换电脑：新版安卓 App 的敏感方法要带钥匙；钥匙没到前
         hostName: () => {},
       };
     });
+    // 外壳起好（左栏那份取回来处理完——拿到电脑名会再画一次电脑名、问 App），再看钥匙没到时有没有乱调
+    const tree = page.waitForResponse(r => new URL(r.url()).pathname === '/api/tree');
     await page.goto(`http://127.0.0.1:${box.server.address().port}/`);
     await page.waitForFunction(() => document.getElementById('hostbtn'));
-    await page.waitForTimeout(500);
+    await (await tree).finished();
+    await page.waitForSelector('#tree .node, #tree .addroot', { state: 'attached' });   // 没有对话时左栏画的是「新对话」钮
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
     assert.equal(await page.evaluate(() => document.getElementById('hostbtn').hidden), true, '钥匙没到：不显示');
     assert.deepEqual(await page.evaluate(() => window.__calls), [], '钥匙没到：一个敏感方法都不调');
     await page.evaluate(() => { window.__catboxKey = 'k123'; window.dispatchEvent(new Event('catbox-key')); });

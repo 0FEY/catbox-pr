@@ -127,7 +127,7 @@ test('临时进程：进程号被系统复用给了别的程序就不收它，�
     // 同时起两个、再清扫：登记一个不丢
     const [a, b] = await Promise.all([runs.start({ name: '甲', command: 'exec sleep 30', idle: 0 }), runs.start({ name: '乙', command: 'exec sleep 30', idle: 0 }), runs.sweep()]);
     try { assert.deepEqual((await runs.list()).map(r => r.name).sort(), ['乙', '甲']); }
-    finally { for (const p of [a.pid, b.pid]) { try { process.kill(p, 'SIGKILL'); } catch { /* 已经没了 */ } } }
+    finally { for (const p of [a.pid, b.pid]) killTree(p, 'SIGKILL'); }
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 

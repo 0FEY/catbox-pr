@@ -250,6 +250,10 @@ test('Antigravity 子 Agent：异常报错停下、说完回复静默 idle、超
   assert.equal(agySubAlive(line({ type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command' }] }), ago(30e3), now), true, '带 tool_calls 说明工具在跑');
   assert.equal(agySubAlive(line({ type: 'GENERIC', status: 'DONE', content: 'tool out' }), ago(30e3), now), true, '刚拿到工具结果模型正在思考');
   assert.equal(agySubAlive(line({ type: 'GENERIC', status: 'ERROR' }), ago(3e3), now), true, '刚出错 3 秒内留缓冲不误判');
+  const longTool = line({ type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command' }] });
+  assert.equal(agySubAlive(longTool, ago(2 * 3600e3), now, { parentAlive: true }), true, '派它的进程活着、工具还在跑：两小时没写也算在跑');
+  assert.equal(agySubAlive(longTool, ago(2 * 3600e3), now), false, '派它的进程没了：工具没回的也不算');
+  assert.equal(agySubAlive(line({ type: 'GENERIC', status: 'DONE', content: 'ok' }), ago(11 * 60e3), now, { parentAlive: true }), false, '没在跑工具、10 分钟没写：进程活着也算僵尸');
 
   // 截断的 manage_subagents list 输出仍能清理可见的非 running 子 Agent
   const subTrunc = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
@@ -305,4 +309,32 @@ test('后台任务怎么认：前台跑超时挪到后台的命令、不写 run_
   ];
   const ids = backgroundOf(lines, { startedAt: 0 }).jobs.map(j => j.id).sort();
   assert.deepEqual(ids, ['ag1', 'mv2']);
+});
+
+test('背景任务：派它的对话进程还活着时，子 Agent 只看记录里写没写做完，很久没动静（跑长命令、等它自己的后台任务）照样算在跑；进程重开前开的不算', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-quietsub-'));
+  const self = path.join(top, 'platform'), projA = path.join(top, 'proj-a'), claudeDir = path.join(top, 'claude');
+  await mkdir(self, { recursive: true }); await mkdir(projA, { recursive: true });
+  const enc = d => d.replace(/[^A-Za-z0-9]/g, '-');
+  const sid = '11111111-2222-3333-4444-555555555555';
+  const subDir = path.join(claudeDir, enc(projA), sid, 'subagents');
+  await mkdir(subDir, { recursive: true });
+  const now = Date.now();
+  const sub = async (name, meta, ago) => {
+    const f = path.join(subDir, `agent-${name}.jsonl`);
+    await writeFile(f, '{}\n'); await writeFile(f.replace(/\.jsonl$/, '.meta.json'), JSON.stringify(meta));
+    const t = new Date(now - ago); await utimes(f, t, t);
+  };
+  await sub('quiet', { description: '跑一整套长测试' }, 2 * 3600e3);       // 进程起来以后开的，两小时没写记录
+  await sub('done', { description: '做完了', finished: true }, 3600e3);
+  await sub('stale', { description: '进程重开前开的' }, 5 * 3600e3);       // 进程三小时前才起来
+  await writeFile(path.join(claudeDir, enc(projA), `${sid}.jsonl`), '');
+  const ps = async () => [`100 1 05:00:00 node ${path.join(self, 'chat-server.mjs')}`, `200 100 03:00:00 claude -p --verbose --resume ${sid}`].join('\n');
+  const cwdOf = async () => `p200\nfcwd\nn${projA}\n`;
+  const tree = { nodes: async () => [{ id: 'a', name: '项目甲', dir: projA, parent: '' }] };
+  try {
+    const { nodes } = await createCluster({ tree, selfDir: self, claudeDir, ps, cwdOf, now: () => now }).snapshot();
+    assert.deepEqual(nodes.filter(n => n.kind === 'agent').map(n => n.id), ['squiet']);
+    assert.deepEqual(waitingOf(nodes, [], 'a').map(x => x.task), ['跑一整套长测试'], '左栏照样算后台忙');
+  } finally { await rm(top, { recursive: true, force: true }); }
 });

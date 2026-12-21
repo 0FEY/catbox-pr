@@ -48,8 +48,8 @@ test('安卓长按找图：按手指位置找到外壳里嵌两层同源框里�
     assert.equal(await at(50, 50), '', '外壳上的字不算');
     assert.equal(await at(480, 680), '', '空白不算');
     // 跨源的框：进不去，就算没有（不拿框后面的东西充数）
-    await p.evaluate(port => { document.querySelector('iframe').src = `http://localhost:${port}/note`; }, srv.address().port);
-    await p.waitForTimeout(300);
+    // 换成跨源的框，等它真载完（load 事件）再试
+    await p.evaluate(port => new Promise(r => { const f = document.querySelector('iframe'); f.addEventListener('load', r, { once: true }); f.src = `http://localhost:${port}/note`; }), srv.address().port);
     assert.equal(await at(22 + 50, 102 + 50), '');
   } finally { await p.close(); srv.close(); }
 });

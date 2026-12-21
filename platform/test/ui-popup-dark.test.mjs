@@ -38,6 +38,8 @@ test('深色：弹窗页面还没载完时不露白底', { skip: browser ? false
   let release;
   const gate = new Promise(r => { release = r; });
   await page.route('**/slow-page.html*', async r => { await gate; await r.fulfill({ contentType: 'text/html', body: '<!doctype html><link rel="stylesheet" href="/theme.css"><body style="background:var(--paper)">ok' }); });
+  // 弹窗打开的动画走完（弹窗里没有还在跑的动画，加载转圈那种一直转的不算）再截图
+  const settled = () => page.waitForFunction(() => document.getAnimations().every(a => a.playState !== 'running' || !document.getElementById('popup').contains(a.effect?.target) || a.effect.getTiming().iterations === Infinity));
   try {
     const css = await fetch(`${base}/loading.css`);
     assert.equal(css.status, 200, '共用的加载动画样式各页都取得到');
@@ -46,7 +48,7 @@ test('深色：弹窗页面还没载完时不露白底', { skip: browser ? false
     await page.waitForSelector('#home');
     await page.evaluate(() => window.postMessage({ catbox: 'popup', title: '提交详情', url: '/slow-page.html' }, '*'));
     await page.waitForSelector('#popup[open]');
-    await page.waitForTimeout(300);
+    await settled();
     const box1 = await page.$eval('#popup-frame', f => { const r = f.getBoundingClientRect(); return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)]; });
     const shot = await page.screenshot();
     const lum = await brightness(page, shot, ...box1);
@@ -63,7 +65,7 @@ test('深色：弹窗页面还没载完时不露白底', { skip: browser ? false
     await page.route('**/slow-page.html*', async r => { await gate2; await r.fulfill({ contentType: 'text/html', body: 'ok' }); });
     await page.evaluate(() => window.postMessage({ catbox: 'popup', title: '提交详情', url: '/slow-page.html?2' }, '*'));
     await page.waitForSelector('#popup[open]');
-    await page.waitForTimeout(300);
+    await settled();
     const lum2 = await brightness(page, await page.screenshot(), ...box1);
     release2();
     assert.ok(lum2 < 80, `第二次开、页面没载完时也该是深色底，现在亮度 ${lum2}`);

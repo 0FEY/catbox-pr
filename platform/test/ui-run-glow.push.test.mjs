@@ -28,17 +28,20 @@ test('左栏光波：先后亮起、宽窄不同的几行，光带相位一致�
     await page.goto(`http://127.0.0.1:${box.server.address().port}/`);
     await page.waitForSelector('.node[data-id="a.c"]');
     await page.click('.node[data-id="a.b"] .name');
-    // 一行一行隔开亮起（隔的不是一圈的整数倍），选中那行走 runsel、别的走 runmove
+    // 一行一行先后亮起：等上一行的光带真的流起来了再亮下一行（选中那行走 runsel、别的走 runmove）。
+    // 先后差多少不重要：外壳在每行流起来时把它拨到同一个起点（startTime = 0），下面直接看起点
     for (const sel of ['.home', '.node[data-id="a"]', '.node[data-id="a.b"]', '.node[data-id="a.c"]']) {
       await page.$eval(sel, e => e.setAttribute('data-phase', 'run'));
-      await page.waitForTimeout(370);
+      await page.waitForFunction(sel => { const e = document.querySelector(sel); return document.getAnimations().some(a => a.effect?.target === e && ['runmove', 'runsel'].includes(a.animationName) && a.playState === 'running'); }, sel);
     }
-    await page.waitForTimeout(200);
+    // 最后一行亮起后外壳下一帧按位置拨光带（glowChars）：过两帧再量
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
     const got = await page.evaluate(() => {
       const anims = document.getAnimations().filter(x => ['runmove', 'runsel'].includes(x.animationName));
       const cycle = anims[0]?.effect.getTiming().duration || 1;
       // 光带在窗口里的位置：每行把动画停在同一刻，看第一层背景格子的起点和格子宽。
       // 选中那行挪背景（fixed 按窗口算）；别的行是伸出去的 ::before 整块平移，起点 = 行左边 + ::before 的 left（几行平移的量相同）
+      const starts = anims.map(x => x.startTime);   // 停之前记起点（停了就没有起点了）
       for (const x of anims) x.pause();
       // 平移的量读 ::before 当下真正的 transform（光带一步一步跳，拿连续的时间去算，跨一步就差 3px）
       const shift = x => { const m = new DOMMatrixReadOnly(getComputedStyle(x, '::before').transform); return m.m41; };
@@ -54,9 +57,10 @@ test('左栏光波：先后亮起、宽窄不同的几行，光带相位一致�
         const at = moving ? r.left + parseFloat(cs.left) + shift(e) : fixed ? x0 : r.left + x0;
         return { w, at: Math.round((at % w + w) % w) };
       });
-      return { names: anims.map(x => x.animationName).sort(), phases: anims.map(x => x.currentTime % cycle), cycle, bands };
+      return { starts, names: anims.map(x => x.animationName).sort(), phases: anims.map(x => x.currentTime % cycle), cycle, bands };
     });
     assert.deepEqual(got.names, ['runmove', 'runmove', 'runmove', 'runsel'], '四行都在流光，选中那行用 runsel');
+    assert.deepEqual(got.starts, got.starts.map(() => 0), `几行光带拨到同一个起点（${got.starts.join(' / ')}）`);
     const spread = Math.max(...got.phases) - Math.min(...got.phases);
     assert.ok(spread < 20 || spread > got.cycle - 20, `几行光带相位一致（差 ${Math.round(spread)}ms）`);
     const ws = got.bands.map(b => b.w), ats = got.bands.map(b => b.at);

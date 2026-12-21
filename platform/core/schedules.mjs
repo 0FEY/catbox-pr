@@ -13,7 +13,8 @@ import path from 'node:path';
 import { readJson, writeJson } from '../lib/agent/jsonfile.mjs';
 import { slug } from './tree.mjs';
 import { createAlerts } from './alerts.mjs';
-import { alive, killTree, notify as osNotify, shellArgv, spawnCommand, withPath, openLog } from '../lib/os.mjs';
+import { alive, killTree, notify as osNotify, shellArgv, spawnCommand, startedAt, withPath, openLog } from '../lib/os.mjs';
+import { sameProc } from './proc-id.mjs';
 
 const KEEP_LOGS = 30, KEEP_HISTORY = 20, LATE = 12 * 3600e3, LONGEST = 90 * 60e3, LOG_MAX = 100 * 1024 ** 2;
 const ONCE = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/;
@@ -99,6 +100,8 @@ export function failLine(out) {
 // alerts：按时跑出错时报进对话（core/alerts.mjs）；不给就照 chat、notify 自己造一个
 // logMax：一次的输出最多多大，超了收掉（卡在循环里一直打印的命令不把硬盘写满）
 export function createSchedules({ home, tree, chat, wake = async () => {}, shell = shellArgv(), notify = osNotify, now = Date.now, onChange = null, alerts = null, logMax = LOG_MAX }) {
+  // 记下的进程号还是不是当初起的那个：进程死了没写退出码、号又被别的程序拿去，不能把别人当成还在跑的定时任务收掉（born 是真时钟，now 在测试里可能是假的）
+  const ours = r => (r.born ? sameProc({ pid: r.pid, at: r.born }, { alive, startedAt }) : alive(r.pid));
   alerts ||= createAlerts({ chat, notify, now });
   const root = path.join(home, 'schedules'), stateFile = path.join(root, 'state.json');
   const fileOf = dir => path.join(dir, '.catbox', 'schedules.json');
@@ -249,7 +252,7 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
     const name = stamp(at), log = path.join(dir, `${name}.log`), code = path.join(dir, `${name}.code`);
     return change(async st => {
       const s = (st[key] ||= {});
-      if (s.run && (s.run.talk || alive(s.run.pid))) return { running: true };
+      if (s.run && (s.run.talk || ours(s.run))) return { running: true };
       await writeFile(log, '');
       // 同一秒里又跑一次：上一次留下的退出码不能算这一次的
       await rm(code, { force: true });
@@ -266,7 +269,7 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
       }
       child.on('error', () => {});
       child.unref();
-      s.run = { pid: child.pid, at, log: name, ...(timer ? { timer: true } : {}) };
+      s.run = { pid: child.pid, at, born: Date.now(), log: name, ...(timer ? { timer: true } : {}) };
       return { started: true };
     });
   }
@@ -288,7 +291,7 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
   async function stop(owner, id) {
     const st0 = (await readJson(stateFile, {})) || {}, r0 = st0[keyOf(owner, id)]?.run;
     if (r0?.talk) { await chat?.term('agent/stop', { method: 'POST', id: owner, body: {} }).catch(() => {}); await change(st => { const r = st[keyOf(owner, id)]?.run; if (r) r.stopped = true; }); }
-    await change(st => { const r = st[keyOf(owner, id)]?.run; if (r && alive(r.pid)) { killTree(r.pid, 'SIGTERM'); r.stopped = true; } });
+    await change(st => { const r = st[keyOf(owner, id)]?.run; if (r && ours(r)) { killTree(r.pid, 'SIGTERM'); r.stopped = true; } });
     await check();
   }
 
@@ -310,7 +313,7 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
           continue;
         }
         const dir = dirOf(key), codeText = await readFile(path.join(dir, `${r.log}.code`), 'utf8').catch(() => null);
-        if (codeText == null && alive(r.pid)) {
+        if (codeText == null && ours(r)) {
           if (now() - r.at > LONGEST) { killTree(r.pid, 'SIGTERM'); r.stopped = true; r.late = true; }
           else if (((await stat(path.join(dir, `${r.log}.log`)).catch(() => null))?.size || 0) > logMax) { killTree(r.pid, 'SIGTERM'); r.stopped = true; r.huge = true; }
           continue;

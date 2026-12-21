@@ -61,7 +61,8 @@ test('离线：开过行程页，电脑关了照样打开，没点开过的登�
     await page.tap('.mtop-tabs button[data-pane="left"]');
     await page.waitForSelector('.node[data-id="trip"] button.name');
     await page.tap('.node[data-id="trip"] button.name');
-    await page.waitForTimeout(300);
+    // 点了对话自动翻到对话那一栏，翻完再点「页面」
+    await page.waitForFunction(() => document.body.dataset.pane === 'mid' && Math.abs(document.getElementById('mid').getBoundingClientRect().left - document.getElementById('cols').getBoundingClientRect().left) < 1);
     await page.tap('.mtop-tabs button[data-pane="right"]');
     for (let i = 0; i < 100 && !(await tabFrame()?.evaluate(() => document.body?.dataset.days).catch(() => null)); i++) await page.waitForTimeout(100);
   };
@@ -145,8 +146,15 @@ test('离线：开过行程页，电脑关了照样打开，没点开过的登�
     const realEmit = box.server.emit.bind(box.server);
     let slow = 1;
     box.server.emit = (ev, req, res) => (ev === 'request' && slow > 0 && req.url === '/i18n.js' ? (slow--, setTimeout(() => realEmit(ev, req, res), 6000), true) : realEmit(ev, req, res));
+    // 离线那层等 4 秒拿了存货，提醒外壳马上问一次心跳（net-hint）；那次心跳回来、外壳处理完，慢请求能带来的反应就都有了
+    await page.evaluate(() => {
+      window.__hintAt = 0; window.__pinged = 0;
+      navigator.serviceWorker.addEventListener('message', e => { if (e.data?.catbox === 'net-hint' && !window.__hintAt) window.__hintAt = performance.now(); });
+      new PerformanceObserver(l => { for (const e of l.getEntries()) if (window.__hintAt && e.name.includes('/api/ping?probe=1') && e.responseEnd >= window.__hintAt) window.__pinged++; }).observe({ type: 'resource' });
+    });
     await page.evaluate(() => fetch('/i18n.js'));
-    await page.waitForTimeout(7000);
+    await page.waitForFunction(() => window.__pinged > 0);
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
     assert.equal(slow, 0, '慢过一次');
     assert.equal(await page.evaluate(() => window.__flips), 0, '慢一点不算离线');
   } finally { await ctx.close(); await stop(box).catch(() => {}); await rm(s.top, { recursive: true, force: true }); }

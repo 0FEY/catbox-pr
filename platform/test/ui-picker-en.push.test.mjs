@@ -43,8 +43,11 @@ test('额度圈英文：模型自己的周额度、生图那一行的悬停提�
       const ring = P.ringsOf([{ key: 'five', label: '5 小时', left: 23, resetAt: now + 3600e3 }, { key: 'week', label: '每周', left: 91, resetAt: now + 150 * 3600e3 }, { key: 'model', label: 'Fable 每周', left: 100, resetAt: now + 150 * 3600e3 }])[0];
       const dot = P.dotOf({ key: 'image', label: '生图', left: 50 });
       document.body.append(ring, dot);
-      await new Promise(r => setTimeout(r, 300));
-      return [ring.getAttribute('aria-label'), ring.dataset.tip, dot.getAttribute('aria-label')];
+      window.__got = () => [ring.getAttribute('aria-label'), ring.dataset.tip, dot.getAttribute('aria-label')];
+    }).then(async () => {
+      // 放进页面后由翻译换成英文：等到三处都没中文（等不到下面照实报）
+      await page.waitForFunction(() => window.__got().every(t => !/[㐀-鿿]/.test(t || '')), null, { timeout: 5000 }).catch(() => {});
+      return page.evaluate(() => window.__got());
     });
     for (const t of got) assert.doesNotMatch(t, /[㐀-鿿]/, JSON.stringify(got));
     assert.match(got[0], /Fable weekly: 100% left/);

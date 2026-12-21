@@ -21,7 +21,7 @@ export function latestVersion(tags) {
   const vs = (tags || []).map(t => [t, parseVersion(t)]).filter(([, v]) => v).sort((a, b) => cmp(b[1], a[1]));
   return vs[0]?.[0] || '';
 }
-// 下一版：所有仓库里最大的那个加 0.0.1；一个都没有就是 v0.0.1
+// 下一版：给的这些标签里最大的那个加 0.0.1；一个都没有就是 v0.0.1。每个仓库只拿自己的标签算，没改动的仓库不发、不涨号
 export function nextVersion(tags) {
   const top = parseVersion(latestVersion(tags));
   return top ? `v${top[0]}.${top[1]}.${top[2] + 1}` : 'v0.0.1';
@@ -87,7 +87,9 @@ export async function releaseStatus({ root, home, repos, clones = path.join(main
       else if (remote.head === local.head) sync = 'same';
       else sync = (await git(local.dir, 'merge-base', '--is-ancestor', remote.head, 'HEAD')) != null ? 'ahead' : 'behind';
     }
-    return { name, local, remote, sync };
+    // 这个仓库有要发的改动才有下一版，按它自己的标签加 0.0.1
+    const next = sync === 'pending' || sync === 'ahead' ? nextVersion([...(remote.tags || []), local.version || ''].filter(Boolean)) : '';
+    return { name, local, remote, sync, next };
   }));
   const state = readJson(path.join(home, 'release', 'state.json'), {});
   const runs = readJson(path.join(home, 'export-tests.json'), { runs: [] }).runs || [];
@@ -98,13 +100,11 @@ export async function releaseStatus({ root, home, repos, clones = path.join(main
     const [subject, ahead] = await Promise.all([git(root, 'log', '-1', '--format=%s', state.commit), git(root, 'rev-list', '--count', `${state.commit}..main`)]);
     frozen = { commit: state.commit, at: state.at || 0, ok: state.ok ?? null, subject: subject || '', mainAhead: Number(ahead) || 0 };
   }
-  const tags = list.flatMap(r => [...(r.remote.tags || []), r.local.version || ''].filter(Boolean));
   return {
     at: Date.now(),
     repos: list,
     export: { live: live ? { doing: live.doing || [], since: live.at || 0, steps: live.steps || [] } : null, last, frozen },
     published: state.published || null,
-    next: nextVersion(tags),
   };
 }
 

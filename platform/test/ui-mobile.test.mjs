@@ -98,15 +98,17 @@ test('宽屏拉窄（窗口拉窄、平板转竖）、手机转向：停在对�
     await page.waitForSelector('.node[data-id="aa"] button.name');
     await page.click('.node[data-id="aa"] button.name');
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.waitForTimeout(600);
+    // 拉窄了、翻到对话那一栏停稳（等不到下面照实报）
+    const at = (w, pane) => page.waitForFunction(([w, pane]) => innerWidth === w && Math.abs(document.getElementById(pane).getBoundingClientRect().left - document.getElementById('cols').getBoundingClientRect().left) < 2, [w, pane], { timeout: 5000 }).catch(() => {});
+    await at(390, 'mid');
     assert.ok(await midAt() < 2, `拉窄后停在对话那一栏（离左边 ${await midAt()}px）`);
     assert.equal(await tabOn(), 'mid');
     // 窄屏里换去页面那一栏，再转向（宽度变了还是窄屏）：仍停在页面那一栏
     await page.click('.mtop-tabs button[data-pane="right"]');
     await page.waitForFunction(() => document.querySelector('.mtop-tabs button[data-pane="right"]')?.getAttribute('aria-selected') === 'true');
-    await page.waitForTimeout(400);
+    await at(390, 'right');   // 翻页翻完
     await page.setViewportSize({ width: 700, height: 390 });
-    await page.waitForTimeout(600);
+    await at(700, 'right');
     const rightAt = await page.evaluate(() => Math.abs(document.getElementById('right').getBoundingClientRect().left - document.getElementById('cols').getBoundingClientRect().left));
     assert.ok(rightAt < 2, `转向后还停在页面那一栏（离左边 ${rightAt}px）`);
     assert.equal(await tabOn(), 'right');
@@ -173,7 +175,9 @@ test('右栏两页同名：各开各的，不一起亮', ui, async () => {
     const shown = async i => {
       await page.evaluate(i => [...document.querySelectorAll('#tabs button')].filter(b => b.textContent.trim() === '报告')[i].click(), i);
       for (let k = 0; k < 100; k++) { const st = await state(); if (st.on[i] === 'true' && st.src.length) break; await page.waitForTimeout(100); }
-      await page.waitForTimeout(300);
+      // 两页的框都载完（迟到的载完事件不会再把别的页翻出来），再过两帧看有没有别的页露出来
+      await page.waitForFunction(() => { const fs = [...document.querySelectorAll('#views iframe')].filter(f => /\/raw\/r\//.test(f.src)); return fs.length && fs.every(f => { try { return f.contentDocument?.readyState === 'complete' && f.contentDocument.location.href !== 'about:blank'; } catch { return false; } }); });
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
       return state();
     };
     assert.deepEqual(await shown(1), { on: ['false', 'true'], src: ['/raw/r/b.html'] }, '点第二页开的是乙页，只亮它');
@@ -222,7 +226,8 @@ test('对话页：样式没加载好只显示加载点；加载失败自动重�
   const p2 = await phonePage(browser);
   try {
     await p2.goto(`${dead.base}/term/chat?id=x&phone=1`);
-    await p2.waitForTimeout(1500);
+    // 等页面脚本跑起来、样式表已经失败重取过两轮（每轮都失败）：这时候还该是加载点
+    for (const end = Date.now() + 15000; !((dead.hits['/term/chat.css'] || 0) >= 3 && await p2.evaluate(() => !!window.catboxCss && document.readyState === 'complete')); await p2.waitForTimeout(50)) if (Date.now() > end) assert.fail('等不到样式表重取两轮');
     const st = await p2.evaluate(() => ({ booted: document.documentElement.classList.contains('booted'), boot: getComputedStyle(document.getElementById('boot')).display, say: getComputedStyle(document.getElementById('say')).visibility }));
     assert.deepEqual(st, { booted: false, boot: 'grid', say: 'hidden' }, '一直取不到样式就一直是加载点，不露出白底输入框');
   } finally {
@@ -246,7 +251,8 @@ test('电脑上左栏、中栏拖宽过再把窗口缩窄：右栏不被挤没�
     await page.evaluate(() => { document.documentElement.style.setProperty('--left', '420px'); document.documentElement.style.setProperty('--midw', '900px'); });
     for (const w of [1400, 1100, 780]) {
       await page.setViewportSize({ width: w, height: 820 });
-      await page.waitForTimeout(150);
+      await page.waitForFunction(w => innerWidth === w, w);
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
       const got = await page.evaluate(() => ({ right: document.getElementById('right').getBoundingClientRect().width, mid: document.getElementById('mid').getBoundingClientRect().width, page: document.documentElement.scrollWidth }));
       assert.ok(got.right >= 259 && got.mid >= 319 && got.page === w, `${w}：${JSON.stringify(got)}`);
     }

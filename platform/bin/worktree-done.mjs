@@ -9,7 +9,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { alive, cwdMap, listeners, processRows, shellArgv } from '../lib/os.mjs';
+import { alive, ancestors, cwdMap, listeners, processRows, shellArgv } from '../lib/os.mjs';
 import { codeStamp, recordTestRun, testHome } from '../core/dev.mjs';
 import { COMMIT_GOAL_MS, COMMIT_LIMIT_MS, calmMedian, consumePendingRun, findPendingRun, patchStamp, templateTests } from '../core/test-plan.mjs';
 
@@ -95,8 +95,7 @@ if (stagingPids.some(p => inside(cwd0.get(p)) || inside(rows.find(r => r.pid ===
 }
 
 // 3. 还在工作树里的进程（工作目录或命令行在里面）：自己和一路上级（跑这个脚本的 shell）不算
-const self = new Set();
-for (let p = rows.find(r => r.pid === process.pid); p && p.pid > 1; p = rows.find(r => r.pid === p.ppid)) self.add(p.pid);
+const self = new Set([process.pid, ...ancestors(rows, process.pid)]);
 // 和自己同一进程组的（同一条管道里的 grep、tail 这些）也不算：收了它们，这个脚本自己的输出就断了
 const myGroup = rows.find(r => r.pid === process.pid)?.pgid;
 const cand = rows.filter(r => !self.has(r.pid) && !(myGroup && r.pgid === myGroup));

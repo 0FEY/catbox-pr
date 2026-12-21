@@ -49,50 +49,53 @@ test('猫窝直属子对话定时按子对话名分组 + 后台页并发重画�
     assert.ok(!groups.includes('猫窝'), `不应把直属子对话折叠到「猫窝」分组，实际：${groups.join(', ')}`);
 
     // 2. 待办删除按钮慢网防重入：连点 3 次只发 1 次 POST
+    // 三下点在同一拍里，要是没防住，三个 POST 都在第一个回来之前发出；删完会再取一遍待办（GET），等到那次 GET 时该发的 POST 都已经数到了
     let todoPosts = 0;
     await page.route('**/api/dev/todos', async route => {
-      if (route.request().method() === 'POST') {
-        todoPosts++;
-        await new Promise(r => setTimeout(r, 350));
-      }
+      if (route.request().method() === 'POST') todoPosts++;
       await route.continue();
     });
+    const todoRefetch = page.waitForRequest(r => r.method() === 'GET' && r.url().includes('/api/dev/todos?'));
     const delBtn = page.locator('.todo-row .todo-del').first();
     await delBtn.waitFor({ state: 'visible' });
     await page.evaluate(() => {
       const b = document.querySelector('.todo-row .todo-del');
       b.click(); b.click(); b.click();
     });
-    await new Promise(r => setTimeout(r, 600));
+    await todoRefetch;
     assert.equal(todoPosts, 1, `慢网连点待办删除应只发 1 次 POST，实际 ${todoPosts}`);
     await page.unroute('**/api/dev/todos');
 
     // 3. 后台页并发重画不叠出双份服务列表
-    await page.route('**/api/procs*', async route => {
-      await new Promise(r => setTimeout(r, 200));
-      await route.continue();
-    });
-    await page.goto(`${base}/raw/catbox/tabs/dev/index.html?id=catbox&view=procs`);
-    await page.waitForSelector('.svc');
-    const beforeCount = await page.locator('.svc').count();
+    // 开发页只有套在外壳的框里才听 BroadcastChannel 的推送，所以照外壳的样子把它套进同源的一层框
+    await page.route(`${base}/__wrap.html`, route => route.fulfill({ contentType: 'text/html', body: `<iframe src="/raw/catbox/tabs/dev/index.html?id=catbox&view=procs" style="width:880px;height:760px"></iframe>` }));
+    let procsAsked = 0;
+    page.on('request', r => { if (new URL(r.url()).pathname === '/api/procs') procsAsked++; });
+    await page.goto(`${base}/__wrap.html`);
+    const dev = page.frames().find(f => f !== page.mainFrame());
+    await dev.waitForSelector('.svc');
+    const beforeCount = await dev.locator('.svc').count();
+    // 两条推送连着到：第一条重画，第二条记成「画完再画一遍」，一共再取两次；第二次取回来画完再数
+    const asked = procsAsked;
+    const second = page.waitForResponse(r => new URL(r.url()).pathname === '/api/procs' && procsAsked >= asked + 2);
     await page.evaluate(() => {
       const bc = new BroadcastChannel('catbox-events');
       bc.postMessage({ topic: 'procs', data: {} });
       bc.postMessage({ topic: 'procs', data: {} });
       bc.close();
     });
-    await new Promise(r => setTimeout(r, 700));
-    const afterCount = await page.locator('.svc').count();
+    await (await second).finished();
+    await dev.waitForSelector('.svc');
+    await dev.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    assert.equal(procsAsked, asked + 2, `两条推送应合成两次重画（${procsAsked - asked} 次）`);
+    const afterCount = await dev.locator('.svc').count();
     assert.equal(afterCount, beforeCount, `并发 SSE procs 重画不应叠出重复服务行（${beforeCount} -> ${afterCount}）`);
-    await page.unroute('**/api/procs*');
 
     // 4. 设置 › 连接 › 数据备份切换按钮慢网防重入：连点 3 次只发 1 次 POST
+    // 三下点在同一拍里；存完会再取一遍连接（integrations），等到那次时该发的 POST 都已经数到了
     let backupPosts = 0;
     await page.route('**/api/dev/backup-target', async route => {
-      if (route.request().method() === 'POST') {
-        backupPosts++;
-        await new Promise(r => setTimeout(r, 350));
-      }
+      if (route.request().method() === 'POST') backupPosts++;
       await route.continue();
     });
     await page.goto(`${base}/raw/catbox/tabs/settings/index.html?id=catbox`);
@@ -100,12 +103,13 @@ test('猫窝直属子对话定时按子对话名分组 + 后台页并发重画�
     await page.waitForSelector('#integrations .int-row');
     await page.locator('#integrations .int-row').first().locator('button').click();
     await page.waitForSelector('.int-pick .int-chip');
+    const backupRefetch = page.waitForRequest(r => r.method() === 'GET' && new URL(r.url()).pathname === '/api/dev/integrations');
     await page.evaluate(() => {
       const chips = [...document.querySelectorAll('.int-pick .int-chip')];
       const tm = chips.find(b => b.textContent.includes('整机备份'));
       tm.click(); tm.click(); tm.click();
     });
-    await new Promise(r => setTimeout(r, 600));
+    await backupRefetch;
     assert.equal(backupPosts, 1, `慢网连点备份切换应只发 1 次 POST，实际 ${backupPosts}`);
   } finally {
     await page.close();

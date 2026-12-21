@@ -31,7 +31,8 @@ test('新的待议：系统页签和「待办」挂黄点，看过就灭，下�
     await page.click('.node[data-id="life"] .name');
     // 没挂模板的对话只有「系统」一页，默认停在「待办」：看着待办，就不亮
     await page.waitForFunction(() => [...document.querySelectorAll('.setnav')].some(n => n.offsetParent));
-    await new Promise(r => setTimeout(r, 300));
+    // 外壳取到这段的待议、算过黄点：看着待办时会把「看过」记到这台设备上
+    await page.waitForFunction(() => localStorage.getItem('catbox.todoSeen.life'));
     assert.equal(await sysDot(), false, '正看着待办，不亮');
     // 切到「开发」，下级对话来了新的待议：亮
     await page.locator('.setnav [data-skey="dev"]:visible').click();

@@ -41,31 +41,38 @@ test('返回先关浮层：模板页面和它里面嵌的页面的弹窗、外�
   const tab = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   try {
     await tab.goto(base);
+    const paneIs = v => tab.waitForFunction(x => document.body.dataset.pane === x, v);
     await tab.tap('.mtop-tabs button[data-pane="left"]');
-    await tab.waitForTimeout(400);
+    await paneIs('left');
     await tab.tap('.node[data-id="demo"] button.name');
-    await tab.waitForTimeout(400);
+    await tab.waitForFunction(() => document.querySelector('.node[data-id="demo"][aria-current="true"]'));
     await tab.tap('.mtop-tabs button[data-pane="right"]');
+    await paneIs('right');
     const outer = async () => { for (let i = 0; i < 100; i++) { const f = tab.frames().find(x => x.url().startsWith(`http://127.0.0.1:${app.address().port}/`) && !x.url().includes('/inner')); if (f && await f.evaluate(() => document.readyState === 'complete').catch(() => false)) return f; await tab.waitForTimeout(50); } throw new Error('页面没出来'); };
     const f = await outer();
     const inner = f.childFrames()[0];
     await inner.waitForLoadState();
-    await tab.waitForTimeout(400);
     const pane = () => tab.evaluate(() => document.body.dataset.pane);
     assert.equal(await pane(), 'right');
     const back = () => tab.evaluate(() => window.catboxBack());
+    // 页面开了浮层要发消息报给外壳：从那一框再发一条探针给外壳，探针到了，前面那条报告一定已经处理过（同一来源的消息按先后送到）
+    const reported = async fr => {
+      await tab.evaluate(() => { window.__probe = 0; addEventListener('message', function h(e) { if (e.data?.probe) { window.__probe = 1; removeEventListener('message', h); } }); });
+      await fr.evaluate(() => new Promise(r => setTimeout(() => { window.top.postMessage({ probe: 1 }, '*'); r(); })));
+      await tab.waitForFunction(() => window.__probe === 1);
+    };
     const until = async (fn, msg) => { for (let i = 0; i < 60; i++) { if (await fn()) return; await tab.waitForTimeout(50); } assert.fail(msg); };
 
     // 别的端口的页面开着弹窗：返回先关它，不翻栏
     await f.evaluate(() => document.getElementById('dl').showModal());
-    await tab.waitForTimeout(200);
+    await reported(f);
     assert.equal(await back(), true);
     await until(() => f.evaluate(() => !document.getElementById('dl').open), '页面里的弹窗该关了');
     assert.equal(await pane(), 'right', '关弹窗不翻栏');
 
     // 页面里再嵌的页面开着 popover：同样先关
     await inner.evaluate(() => document.getElementById('pp').showPopover());
-    await tab.waitForTimeout(200);
+    await reported(inner);
     assert.equal(await back(), true);
     await until(() => inner.evaluate(() => !document.getElementById('pp').matches(':popover-open')), '嵌着的页面里的 popover 该关了');
     assert.equal(await pane(), 'right');

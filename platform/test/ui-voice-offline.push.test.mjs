@@ -31,10 +31,12 @@ test('离线录音：连上了再转文字，不丢；离线时发送钮暗着',
     assert.ok(Number(await page.$eval('#go', e => getComputedStyle(e).opacity)) < 0.5, '离线时发送钮暗着');
     await page.click('#mic');
     await page.waitForFunction(() => document.getElementById('mic').dataset.rec === '1');
-    await page.waitForTimeout(1200);
+    // 录到够长（太短的不送去转）：隔一会儿让录音机先交出录到的（rec、recChunks 是对话页的顶层变量），攒够 200 字节再停
+    await page.waitForFunction(() => { if (rec?.state === 'recording') rec.requestData(); return recChunks.reduce((n, b) => n + b.size, 0) >= 200; }, null, { polling: 100 });
     await page.click('#mic');
     await page.waitForFunction(() => document.getElementById('mic').dataset.wait === '1');
-    await page.waitForTimeout(800);
+    // 转文字那次连不上，录音收进 heldVoice 留着等连上：到这一步就是不会再自己放弃了
+    await page.waitForFunction(() => heldVoice);
     assert.equal(await page.$eval('#mic', e => e.dataset.wait), '1', '连不上：一直在「识别中」，录音没扔');
     assert.equal(await page.inputValue('#text'), '');
     cut = false;
@@ -59,6 +61,8 @@ test('离线加附件：没传上去的连上了自动再传；按发送时有�
   page.setDefaultTimeout(8000);
   let cut = true, tries = 0;
   await page.route('**/term/api/file**', r => { tries++; return cut ? r.abort('internetdisconnected') : r.fulfill({ contentType: 'application/json', body: JSON.stringify({ file: '/tmp/up/票.pdf', kind: 'pdf' }) }); });
+  const asked = [];
+  page.on('request', r => { if (r.url().includes('/term/api/agent/send')) asked.push(r.url()); });
   try {
     await page.goto(`${srv.base}/term/chat?id=x`);
     await page.waitForSelector('#filein', { state: 'attached' });
@@ -69,8 +73,13 @@ test('离线加附件：没传上去的连上了自动再传；按发送时有�
     await page.evaluate(() => window.postMessage({ catbox: 'offline', on: false }, '*'));
     await page.waitForFunction(() => !document.querySelector('#pics .pic[data-wait]'));
     await page.fill('#text', '这是票');
+    // 按发送：先再传一次附件（这次也没传上），发字的请求要发也是同一拍里发；等再传那次失败、卡片又标成没传上，再发个探针把前面要发的都数到
+    const retried = page.waitForEvent('requestfailed', r => r.url().includes('/term/api/file'));
     await page.click('#go');   // 手机上回车是换行，点发送钮
-    await page.waitForTimeout(600);
+    await retried;
+    await page.waitForSelector('#pics .pic[data-bad]');
+    await page.evaluate(() => fetch('/term/api/probe').then(r => r.text()));
+    assert.deepEqual(asked, [], '附件没传上去：不只发字');
     assert.deepEqual(sent, [], '附件没传上去：不只发字');
     assert.equal(await page.$$eval('#pics .pic', l => l.length), 1, '附件还挂着');
     cut = false;
@@ -101,6 +110,8 @@ test('附件服务器明说不收（太大）：说出原因、不再重传；�
   page.setDefaultTimeout(8000);
   const dialogs = []; page.on('dialog', d => { dialogs.push(d.message()); void d.dismiss(); });
   let tries = 0;
+  const uploads = [];
+  page.on('request', r => { if (r.url().includes('/term/api/file')) uploads.push(r.url()); });
   await page.route('**/term/api/file**', r => { tries++; return r.fulfill({ status: 413, contentType: 'application/json', body: JSON.stringify({ error: '文件太大（最多 2 GB）' }) }); });
   try {
     await page.goto(`${srv.base}/term/chat?id=x`);
@@ -111,7 +122,9 @@ test('附件服务器明说不收（太大）：说出原因、不再重传；�
     assert.deepEqual(dialogs, ['文件太大（最多 2 GB）'], '说出原因');
     await page.fill('#text', '看看这个');
     await page.click('#go');   // 手机上回车是换行，点发送钮
-    await page.waitForTimeout(500);
+    // 要重传也是按发送那一拍里发出去的；再从页面发个探针，探针发出时前面要发的早该数到了
+    await page.evaluate(() => fetch('/term/api/probe').then(r => r.text()));
+    assert.equal(uploads.length, 1, '服务器明说不收的不再重传');
     assert.equal(tries, 1, '服务器明说不收的不再重传');
   } finally { await page.close(); srv.close(); }
 });
@@ -276,12 +289,17 @@ test('手机上左右滑着看一张宽表：滚到头也不顺带切栏；表�
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
       for (let i = 1; i <= 10; i++) await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x - i * 25, y }] });
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-      await page.waitForTimeout(300);
+      // 要切栏是松手那一下发的消息；同一个框发上来的消息按先后到，框里再发个探针，探针到了前面的就都到了
+      await page.evaluate(() => { window.__probe = 0; addEventListener('message', function h(e) { if (e.data?.probe) { window.__probe = 1; removeEventListener('message', h); } }); });
+      await fr.evaluate(() => new Promise(r => setTimeout(() => { window.top.postMessage({ probe: 1 }, '*'); r(); })));
+      await page.waitForFunction(() => window.__probe === 1);
       return page.evaluate(() => window.__sw.splice(0));
     };
     const t = await fr.$eval('.ai table', e => { const r = e.getBoundingClientRect(); return { x: r.x + r.width - 20, y: r.y + r.height / 2, room: e.scrollWidth - e.clientWidth }; });
     assert.ok(t.room > 20, '表比屏幕宽');
     assert.deepEqual(await swipe(t.x, t.y), [], '这一滑在滚表，滚到头也不切栏');
+    // 松手后表还会顺势滑一段：等它滚到头（下一滑要从头上开始）
+    await fr.waitForFunction(() => { const e = document.querySelector('.ai table'); return e.scrollLeft + e.clientWidth >= e.scrollWidth - 2; });
     assert.ok(await fr.$eval('.ai table', e => e.scrollLeft > 20), '表滚过去了');
     assert.deepEqual(await swipe(t.x, t.y), ['next'], '表已经在头上，再滑才切栏');
     const p = await fr.$eval('.ai p', e => { const r = e.getBoundingClientRect(); return { x: r.x + r.width - 20, y: r.y + r.height / 2 }; });

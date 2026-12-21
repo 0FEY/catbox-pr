@@ -75,8 +75,9 @@ test('平台页：文件、上下文、设置、缺工具、等服务各页等�
     th.release();
     await page.waitForFunction(() => document.querySelector('#modes .pill'));
     assert.equal(await spin(page, '#modes'), false);
+    const asked = page.waitForRequest('**/api/devices');
     await page.click('nav [data-tab="conn"]');
-    await page.waitForTimeout(100);
+    await asked;   // 切到连接、去取设备了：这时设备那块该在转圈
     assert.equal(await spin(page, '#devices'), true, '设备列表等着时转圈');
     dv.release({ abort: true });
     await page.waitForFunction(() => !document.querySelector('#devices .cb-loading'));
@@ -94,8 +95,9 @@ test('平台页：文件、上下文、设置、缺工具、等服务各页等�
     // 等服务页：第一次探完之前只转圈，不先写「页面暂时打不开」
     const pr = hold(page, '**/api/procs*');
     await pr.ready;
-    await page.goto(`${base}/raw/catbox/tabs/wait/index.html?id=work&url=${encodeURIComponent('http://127.0.0.1:1/')}`, { waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(200);
+    const probing = page.waitForRequest('**/api/procs*');
+    await page.goto(`${base}/raw/catbox/tabs/wait/index.html?id=work&url=${encodeURIComponent('http://127.0.0.1:1/')}`, { waitUntil: 'load' });
+    await probing;   // 页面载完、第一次探已经发出去（还压着没回）
     assert.equal(await page.isVisible('#wait'), true, '先转圈');
     assert.equal(await page.isVisible('h1'), false, '还没探完不写打不开');
     pr.release({ body: { services: [] } });

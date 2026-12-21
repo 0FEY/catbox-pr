@@ -1,0 +1,50 @@
+// 浮窗提词（视频项目录音页 → 外壳 → 安卓 App）：外壳只转同源框发来的稿子、带钥匙调 App；App 声明了浮窗权限和前台服务，桥上的入口要钥匙
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { openBrowser } from './_browser.mjs';
+
+const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const read = p => readFile(path.join(plat, p), 'utf8');
+const browser = await openBrowser();
+test.after(() => browser?.close());
+
+test('安卓 App：声明浮窗权限、前台服务（特殊用途）和通知权限；桥的 prompter 要钥匙；猫窝回到前台浮窗收起', async () => {
+  const manifest = await read('android/AndroidManifest.xml');
+  for (const p of ['SYSTEM_ALERT_WINDOW', 'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_SPECIAL_USE', 'POST_NOTIFICATIONS']) assert.match(manifest, new RegExp(`android.permission.${p}"`), `缺 ${p}`);
+  assert.match(manifest, /<service android:name="\.Prompter"[^>]*android:foregroundServiceType="specialUse"/);
+  assert.match(manifest, /PROPERTY_SPECIAL_USE_FGS_SUBTYPE/, '目标 34 的特殊用途前台服务要写用途');
+  const main = await read('android/src/local/catbox/workbench/MainActivity.java');
+  assert.match(main, /public void prompter\(final String json, final String k\) \{\s*if \(!keyOk\(k\)/, '桥的 prompter 先验钥匙');
+  assert.match(main, /onResume\(\) \{[\s\S]{0,600}Prompter\.hide\(this\)/, '回到猫窝就收起浮窗');
+  assert.match(main, /INTENT_ACTION_VIDEO_CAMERA/, '打开相机直接进录像');
+  const svc = await read('android/src/local/catbox/workbench/Prompter.java');
+  assert.match(svc, /TYPE_APPLICATION_OVERLAY/);
+  assert.match(svc, /FLAG_NOT_FOCUSABLE/, '浮窗不抢输入，相机照常能点');
+  assert.match(svc, /box\.setBackgroundColor\(Color\.TRANSPARENT\)/, '浮窗背景全透明');
+  assert.match(svc, /INK = Color\.argb\(204, 255, 255, 255\)/, '字 80% 不透明');
+  assert.match(svc, /m\.heightPixels \* 0\.6f/, '竖屏占屏幕高 60%');
+  assert.doesNotMatch(svc, /Choreographer|播放|setSpeed/, '没有自动滚');
+  assert.deepEqual([...svc.matchAll(/bar\.addView\(button\(([^,]+),/g)].map(m => m[1]), ['"A−"', '"A+"', 'Saver.t("关闭"'], '底下只有字号和关闭');
+});
+
+test('外壳转浮窗提词：同源框发来的才转给 App（带钥匙），别的来源、不是字的不理', { skip: !browser && '没有无头浏览器' }, async () => {
+  const shell = await read('web/shell.js');
+  // 只抽出转发那一行，放进页面里跟真外壳一样的 droid() 一起跑
+  const line = /^\s*if \(d\?\.catbox === 'prompter'[^\n]*$/m.exec(shell)?.[0];
+  assert.ok(line, 'shell.js 里要有转发 prompter 的那一行');
+  const droid = /function droid\(name, \.\.\.args\) \{[\s\S]*?\n\}/.exec(shell)[0];
+  const page = await browser.newPage();
+  try {
+    await page.setContent('<p>x</p>');
+    await page.evaluate(`window.calls = []; window.CatboxAndroid = { keyed: () => true, prompter: (j, k) => calls.push([JSON.parse(j), k]) }; window.__catboxKey = 'K';
+      ${droid}
+      window.handle = (e) => { const d = e.data; ${line} };`);
+    const origin = await page.evaluate(() => location.origin);
+    await page.evaluate(o => { handle({ data: { catbox: 'prompter', text: '稿子', title: '某个视频' }, origin: o }); }, origin);
+    await page.evaluate(() => { handle({ data: { catbox: 'prompter', text: '外站的' }, origin: 'https://evil.example' }); handle({ data: { catbox: 'prompter', text: 5 }, origin: location.origin }); });
+    assert.deepEqual(await page.evaluate(() => calls), [[{ text: '稿子', title: '某个视频' }, 'K']]);
+  } finally { await page.close(); }
+});

@@ -3,10 +3,11 @@
 //   node platform/bin/release.mjs [status] [--json]      本机导出克隆和 GitHub 上各到哪一版、最近一次导出锁的哪个提交、正在导出没有
 //   node platform/bin/release.mjs export [--at <提交>]    锁住那个提交（默认 main 现在的样子）在独立工作树里导出到 runtime/oss/<仓库>，
 //                                                        跑完整导出测试（export-review.mjs），结果记进 runtime/release/state.json；
-//                                                        之后 main 再多出来的提交不追。--no-ai 不让 Agent 逐文件读
+//                                                        之后 main 再多出来的提交不追。--no-ai 不让 Agent 逐文件读；
+//                                                        导出测试含 Windows 实机自测（win-check.mjs，没配就跳过，--no-windows 不跑）
 //   node platform/bin/release.mjs publish [--version vX.Y.Z] [--notes <说明>] [--yes]
 //                                                        上次导出整轮全过才往下：线上有本机没有的提交就停；有改动的仓库提交、打附注标签
-//                                                        （默认全部仓库里最大的版本加 0.0.1）、推送、核对标签；带安卓 App 的打同一把钥匙签的
+//                                                        （每个有改动的仓库按自己的上一版加 0.0.1，没改动的不发）、推送、核对标签；带安卓 App 的打同一把钥匙签的
 //                                                        CatBox.apk 传到 Release；最后从 GitHub 全新克隆再扫一遍。不带 --yes 只列要做什么
 // 导出克隆缺了就从 GitHub 克隆（origin 照别的克隆的 owner 推）；克隆里的提交身份用 GitHub noreply。
 import { spawn, execFileSync } from 'node:child_process';
@@ -74,7 +75,8 @@ function ensureClones() {
   for (const r of repos) {
     const dir = path.join(clones, r), slug = githubSlug(tryGit(dir, 'remote', 'get-url', 'origin'));
     const login = slug.split('/')[0];
-    if (login && !tryGit(dir, 'config', 'user.email')) { git(dir, 'config', 'user.name', login); git(dir, 'config', 'user.email', `${login}@users.noreply.github.com`); }
+    // 只看克隆自己的设置（--local）：不然读到本机全局的邮箱就不设了，提交带着真邮箱推上公开仓库
+    if (login && !tryGit(dir, 'config', '--local', 'user.email')) { git(dir, 'config', 'user.name', login); git(dir, 'config', 'user.email', `${login}@users.noreply.github.com`); }
   }
 }
 
@@ -87,9 +89,8 @@ async function status() {
   for (const r of s.repos) {
     const L = r.local, R = r.remote;
     const syncText = { same: '跟线上一样', pending: `导出了 ${L.pending} 处改动还没发`, ahead: '本机提交了还没推', behind: '线上有本机没有的提交', unknown: '连不上线上', none: '本机没有克隆' }[r.sync];
-    console.log(`${r.name.padEnd(10)} 线上 ${R.version || '—'}${R.visibility ? `（${R.visibility === 'public' ? '公开' : '私有'}）` : ''}  本机 ${L.version || '—'}  ${syncText}`);
+    console.log(`${r.name.padEnd(10)} 线上 ${R.version || '—'}${R.visibility ? `（${R.visibility === 'public' ? '公开' : '私有'}）` : ''}  本机 ${L.version || '—'}  ${syncText}${r.next ? `，下一版 ${r.next}` : ''}`);
   }
-  console.log(`下一版：${s.next}`);
 }
 
 async function exportCmd() {
@@ -102,10 +103,10 @@ async function exportCmd() {
   openFreeze(commit);
   let code;
   try {
-    ({ code } = await sh(process.execPath, [path.join(freeze, 'platform', 'bin', 'export-review.mjs'), clones, ...(flag('--no-ai') ? ['--no-ai'] : [])], { cwd: freeze }));
+    ({ code } = await sh(process.execPath, [path.join(freeze, 'platform', 'bin', 'export-review.mjs'), clones, ...['--no-ai', '--no-windows'].filter(flag)], { cwd: freeze }));
   } finally { closeFreeze(); }
   writeState({ ...readState(), commit, ok: code === 0, done: Date.now() });
-  if (code !== 0) die('导出测试没全过：回源码修好合回 main，再从新的提交导出（或只把修复补到锁定的提交上：release.mjs export --at <补好的提交>）');
+  if (code !== 0) die('导出测试没全过（含 Windows 实机自测）：回源码修好合回 main，再从新的提交导出（或只把修复补到锁定的提交上：release.mjs export --at <补好的提交>）');
   for (const r of repos) {
     const n = (tryGit(path.join(clones, r), 'status', '--porcelain') || '').split('\n').filter(Boolean).length;
     console.log(`${r}：${n ? `${n} 处改动待发` : '没有改动'}`);
@@ -119,11 +120,11 @@ async function publish() {
   const ver = opt('--version') || null;
   ensureClones();
   // 每个仓库先取线上最新的：线上有本机没有的提交（在网页上或别的电脑改的）发之前先合进来，不强推、不丢线上的改动
-  const plan = [], allTags = [];
+  const plan = [];
   for (const r of repos) {
     const dir = path.join(clones, r);
     tryGit(dir, 'fetch', '-q', '--tags', 'origin');
-    allTags.push(...(tryGit(dir, 'tag', '--list', 'v*') || '').split('\n').filter(Boolean));
+    const tags = (tryGit(dir, 'tag', '--list', 'v*') || '').split('\n').filter(Boolean);
     const remote = tryGit(dir, 'rev-parse', '--verify', '-q', 'origin/main');
     const merging = existsSync(path.join(dir, '.git', 'MERGE_HEAD'));
     const dirty = !!tryGit(dir, 'status', '--porcelain');
@@ -131,19 +132,19 @@ async function publish() {
     // 线上比上次发布多改了哪些文件：合进来以后要搬回源码，不然以后每次都要再合
     const online = behind ? (tryGit(dir, 'diff', '--name-only', tryGit(dir, 'merge-base', 'HEAD', remote) || remote, remote) || '').split('\n').filter(Boolean) : [];
     const ahead = !remote || tryGit(dir, 'rev-parse', 'HEAD') !== remote;
-    if (dirty || merging || behind || ahead) plan.push({ r, dir, remote, dirty, merging, behind, online });
+    // 没改动的仓库不发、不涨号；有改动的按它自己上一版加 0.0.1（--version 指定的话都用它）
+    if (dirty || merging || behind || ahead) plan.push({ r, dir, remote, dirty, merging, behind, online, version: ver || nextVersion(tags) });
   }
   if (!plan.length) die('导出的仓库都没有改动，不用发');
-  const version = ver || nextVersion(allTags);
-  if (!parseVersion(version)) die(`版本号要写成 v主.次.修订：${version}`);
-  const notes = opt('--notes') || version;
-  console.log(`要发 ${version}（锁定提交 ${st.commit.slice(0, 7)}）：${plan.map(x => x.r).join('、')}`);
+  for (const x of plan) if (!parseVersion(x.version)) die(`版本号要写成 v主.次.修订：${x.version}`);
+  const notes = opt('--notes') || '';
+  console.log(`要发（锁定提交 ${st.commit.slice(0, 7)}）：${plan.map(x => `${x.r} ${x.version}`).join('、')}`);
   for (const x of plan.filter(x => x.online.length)) console.log(`  ${x.r}：线上改过 ${x.online.length} 个文件，先合进来（${x.online.slice(0, 6).join('、')}${x.online.length > 6 ? ' 等' : ''}）`);
   if (!flag('--yes')) { console.log('只列了要做什么；确认推送加 --yes'); return; }
 
   const pushed = [], conflicts = [];
   for (const x of plan) {
-    const { r, dir } = x;
+    const { r, dir, version } = x;
     const prep = prepareClone(dir, version);
     if (prep.conflicts.length) { conflicts.push(`${r}：${prep.conflicts.join('、')}`); continue; }
     if (prep.online.length) console.log(`${r}：合进了线上改的 ${prep.online.join('、')}——记得搬回源码`);
@@ -153,14 +154,14 @@ async function publish() {
     const p = await sh('git', ['-C', dir, 'push', '-q', 'origin', 'HEAD:main', version]);
     if (p.code !== 0) die(`${r} 推送失败`);
     if (!tryGit(dir, 'ls-remote', 'origin', `refs/tags/${version}`)) die(`${r} 的标签 ${version} 没上去`);
-    pushed.push(r);
+    pushed.push({ name: r, version });
     console.log(`${r}：推上 ${version}`);
   }
   if (conflicts.length) console.log(`这几个仓库合并有冲突，没推：\n  ${conflicts.join('\n  ')}\n在 runtime/oss/<仓库> 里解决冲突（git add），再跑 release.mjs publish --yes`);
   // Release：带安卓 App 的（导出里有 platform/android）用同一把签名钥匙打 CatBox.apk 附上
   const tmp = mkdtempSync(path.join(tmpdir(), 'catbox-release-'));
   try {
-    for (const r of pushed) {
+    for (const { name: r, version } of pushed) {
       const dir = path.join(clones, r), slug = githubSlug(tryGit(dir, 'remote', 'get-url', 'origin'));
       const assets = [];
       if (existsSync(path.join(dir, 'platform', 'android'))) {
@@ -172,12 +173,12 @@ async function publish() {
           assets.push(apk);
         } finally { closeFreeze(); }
       }
-      const g = await sh('gh', ['release', 'create', version, '-R', slug, '--title', version, '--notes', notes, ...assets]);
+      const g = await sh('gh', ['release', 'create', version, '-R', slug, '--title', version, '--notes', notes || version, ...assets]);
       if (g.code !== 0) die(`${r} 的 Release 没建成`);
     }
   } finally { rmSync(tmp, { recursive: true, force: true }); }
-  writeState({ ...readState(), published: { version, at: Date.now(), commit: st.commit, repos: pushed } });
-  if (pushed.length) await verify(pushed);
+  writeState({ ...readState(), published: { at: Date.now(), commit: st.commit, repos: pushed } });
+  if (pushed.length) await verify(pushed.map(p => p.name));
   if (conflicts.length) process.exit(1);
 }
 

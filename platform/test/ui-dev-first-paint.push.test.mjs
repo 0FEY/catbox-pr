@@ -18,7 +18,7 @@ test('开发页：数据回来之前，待办页、后台页不露页签，开�
   const server = http.createServer(async (req, res) => {
     const p = new URL(req.url, 'http://x').pathname;
     // 数据一直不回：看的就是数据到之前那一下
-    if (p === '/api/dev') return;
+    if (p === '/api/dev') { asked.push(p); return; }
     if (p === '/api/procs') asked.push(p);
     if (p.startsWith('/api/')) { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end('{}'); }
     let file = '';
@@ -39,7 +39,12 @@ test('开发页：数据回来之前，待办页、后台页不露页签，开�
     await page.goto(`${base}?id=demo&view=todo`, { waitUntil: 'domcontentloaded' });
     assert.equal(await seen('#subtabs'), false, '待办页一开始就没有页签');
     assert.equal(await seen('#runtest'), false, '待办页没有「跑测试」');
-    await page.waitForTimeout(300);
+    // 页面载完、已经在等开发数据：不等数据能画的都画了
+    await page.waitForLoadState('load');
+    await page.waitForFunction(() => document.readyState === 'complete');
+    for (let i = 0; i < 100 && !asked.includes('/api/dev'); i++) await page.waitForTimeout(20);
+    assert.ok(asked.includes('/api/dev'), '页面去取开发数据了');
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
     assert.equal(await seen('#subtabs'), false, '等着数据时也没有页签');
 
     // 旧地址 view=procs：打开「开发」停在「后台」，开发数据没回来也照样取服务、画出来

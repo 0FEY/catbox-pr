@@ -62,7 +62,8 @@ test('ACP：session/load 返回后迟到的历史重放一律吸收，即使紧�
   const t = await drive(() => ({ resume: 'late-1', loadDrainMs: 60 }));
   try {
     await t.d.start();
-    await new Promise(r => setTimeout(r, 80));
+    // start() 返回时迟到的重放已经到齐、记进了历史：拿这个当「该来的都来过了」，不靠再等一会
+    assert.ok((await t.d.history()).some(h => /昨天的旧回答/.test(h.text || '')), '迟到的重放在 start() 里就收进历史');
     const leaked = t.evs.filter(e => e.t === 'me' || e.t === 'ai' || e.t === 'tool');
     assert.deepEqual(leaked, [], '没发 session/prompt 时迟到的 session/update 绝不能发成实时条目');
   } finally { await t.done(); }

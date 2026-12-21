@@ -5,7 +5,8 @@
 //   node platform/bin/export-review.mjs [目标根目录]           全部清单导到目标根目录（不给就是 runtime/oss，公开仓库的本机克隆固定在这）并审
 //     --repo <仓库名>   只导、只审这几个（可写几次）
 //     --no-ai           不让 Agent 逐文件读（花额度；没改的文件本来就不再问）
-//     --no-tests        不跑导出仓库自己的测试
+//     --no-tests        不跑导出仓库自己的测试（Mac 上和 Windows 实机上都不跑）
+//     --no-windows      不到 Windows 实机上跑（没配 runtime/release/windows.json 的本来就跳过）
 // 退出码：全过 0，有一步没过 1。
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
@@ -18,6 +19,7 @@ import { EXPORT_REVIEW, setLive } from '../core/test-plan.mjs';
 import { exportPack, findManifests, scan } from './export-oss.mjs';
 import { historyScan, ignoreArgs, ignoreFile, mainRoot, missing, scripts, words } from '../test/release/_export.mjs';
 import { releaseHome } from '../test/release/_remote.mjs';
+import { winCheck } from './win-check.mjs';
 
 const plat = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const root = path.dirname(plat);
@@ -115,6 +117,17 @@ const run = {
     for (const repo of repos) if ((await sh(process.execPath, [path.join(scripts, 'test-export.mjs'), dirOf(repo)], { env })).code !== 0) bad.push(repo);
     return { ok: !bad.length, note: bad.length ? `${bad.join('、')} 自己的测试没全过` : '' };
   },
+  // 测的是 Git 签出的样子（换行照那台 Windows 的 Git 设置）：导出目录要是 Git 仓库
+  async windows() {
+    if (flag('--no-tests')) return { skip: '这次没跑（--no-tests）' };
+    if (flag('--no-windows')) return { skip: '这次没跑（--no-windows）' };
+    const dirs = repos.map(dirOf).filter(d => existsSync(path.join(d, '.git')));
+    if (!dirs.length) return { skip: '导出目录不是 Git 仓库' };
+    const r = await winCheck(dirs);
+    if (r.skipped) return { skip: r.skipped };
+    const bad = r.results.filter(x => !x.ok).map(x => `${x.name}（${x.note}）`);
+    return { ok: r.ok, note: bad.length ? `${bad.join('、')} 在 Windows 上没全过` : '' };
+  },
   async history() {
     if (missing()) return { skip: missing() };
     const res = await historyScan(repos);
@@ -140,7 +153,7 @@ for (const c of EXPORT_REVIEW) {
 }
 unlive();
 const pass = results.filter(r => r.ok).length, fail = results.filter(r => !r.ok && !r.skipped).length, skipped = results.filter(r => r.skipped).length;
-const entry = { at: started, stamp, commit, durationMs: Date.now() - started, ok: fail === 0, pass, fail, skipped, ...(repoArg.length || flag('--no-ai') || flag('--no-tests') ? { partial: true } : {}), repos, target, steps: results, failed: results.filter(r => !r.ok && !r.skipped).map(r => r.name), platform: process.platform };
+const entry = { at: started, stamp, commit, durationMs: Date.now() - started, ok: fail === 0, pass, fail, skipped, ...(repoArg.length || flag('--no-ai') || flag('--no-tests') || flag('--no-windows') ? { partial: true } : {}), repos, target, steps: results, failed: results.filter(r => !r.ok && !r.skipped).map(r => r.name), platform: process.platform };
 await recordTestRun(path.join(home, 'export-tests.json'), entry);
 console.log(`\n导出测试：${results.map(r => `${r.ok ? '✔' : r.skipped ? '﹣' : '✖'} ${r.name}${r.note ? `（${r.note}）` : ''}`).join('\n          ')}\n过了 ${pass}，没过 ${fail}，跳过 ${skipped}，用了 ${Math.round(entry.durationMs / 60000)} 分钟；导出在 ${target}`);
 process.exit(fail ? 1 : 0);

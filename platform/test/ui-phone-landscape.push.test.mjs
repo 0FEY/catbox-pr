@@ -29,7 +29,7 @@ test('手机横过来（844×390）还是手机布局：顶上三个主页签，
     try {
       await page.goto(base);
       await page.waitForSelector('.node[data-id="aa"] button.name', { state: 'attached' });
-      await page.waitForTimeout(300);
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));   // 左栏画好、起好时的翻栏做完，排完版再量
       return await page.evaluate(() => {
         const tabs = document.querySelector('.mtop-tabs'), mid = document.getElementById('mid').getBoundingClientRect();
         return { tabs: !!tabs && getComputedStyle(tabs).display !== 'none' && tabs.getBoundingClientRect().height > 0, midW: Math.round(mid.width) };
@@ -77,18 +77,22 @@ test('手机上回车换行、不发送（键盘上那个键写换行）；电�
       await page.waitForFunction(() => document.documentElement.classList.contains('booted'));
       // 没有真的对话服务，「正在打开」的遮罩一直盖着：拿掉它，只测回车这一下
       await page.addStyleTag({ content: '#cover { display: none !important; }' });
+      const asked = [];
+      page.on('request', r => { if (r.url().includes('/term/api/agent/send')) asked.push(r.url()); });
       await page.click('#text');
       await page.keyboard.type('第一行');
       await page.keyboard.press('Enter');
       await page.keyboard.type('第二行');
-      await page.waitForTimeout(300);
-      return { value: await page.$eval('#text', t => t.value), hint: await page.$eval('#text', t => t.getAttribute('enterkeyhint')) };
+      // 回车要发就是按下那一拍里发出去的；再从页面发个探针，探针发出时前面要发的早该数到了
+      await page.evaluate(() => fetch('/term/api/probe').then(r => r.text()));
+      return { asked: asked.length, value: await page.$eval('#text', t => t.value), hint: await page.$eval('#text', t => t.getAttribute('enterkeyhint')) };
     } finally { await ctx.close(); }
   };
   try {
     const phone = await run({ width: 390, height: 844 }, true);
     assert.equal(phone.value, '第一行\n第二行', '手机上回车换行');
     assert.equal(phone.hint, 'enter');
+    assert.equal(phone.asked, 0, '手机上回车没发出去');
     assert.deepEqual(sent, [], '手机上回车没发出去');
     const desk = await run({ width: 1280, height: 820 }, false);
     for (let i = 0; i < 30 && !sent.length; i++) await new Promise(r => setTimeout(r, 50));

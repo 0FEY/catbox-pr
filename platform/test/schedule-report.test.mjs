@@ -107,10 +107,11 @@ test('schedules.json 写坏了：报给那段对话一次（里面的任务不�
     const bad = '[{"id":"backup","name":"备份","when":"0 4 * * *","command":"true"},]';
     await writeFile(file, bad);
     await s.tick(); await s.tick(); await s.list('catbox');
-    await new Promise(r => setTimeout(r, 100));
-    const about = sent.filter(x => /定时任务文件读不懂/.test(x.text));
-    assert.equal(about.length, 1, '只报一次');
-    assert.equal(about[0].id, 'life', '报给写坏了的那段对话');
+    // 报是后台发出去的；同一份坏内容记没记过是读文件时当场定的，后两回读时根本不再报，所以等到第一份送到就够了
+    const about = () => sent.filter(x => /定时任务文件读不懂/.test(x.text));
+    for (const end = Date.now() + 10000; !about().length;) { if (Date.now() > end) assert.fail('等不到：坏文件报给那段对话'); await new Promise(r => setTimeout(r, 10)); }
+    assert.equal(about().length, 1, '只报一次');
+    assert.equal(about()[0].id, 'life', '报给写坏了的那段对话');
     await assert.rejects(s.save('life', { name: '新的', when: '0 5 * * *', command: 'true' }), /定时任务文件坏了/);
     assert.equal(await readFile(file, 'utf8'), bad, '坏文件原样留着');
     // 修好了照常
@@ -187,4 +188,30 @@ test('不经接口直接改了 schedules.json（Agent 手写）：下一圈发�
     await s.tick(); await s.tick();
     assert.equal(changes, after, '没再变就不发');
   } finally { await cleanup(); }
+});
+
+// 进程号会被系统复用：定时任务的进程死了没写退出码，号又被别的程序拿去，到点清扫不能把那个程序当成「跑了太久」收掉
+test('定时：记下的进程号被登记以后才起的别的程序占着，不当成还在跑，也不收它', async () => {
+  const { spawn } = await import('node:child_process');
+  const { s, at, top, cleanup } = await setup();
+  const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+  try {
+    const t = await s.save('life', { name: '慢活', when: '0 4 * * *', command: 'sleep 30' });
+    await s.start('life', t.id);
+    const stateFile = path.join(top, 'home', 'schedules', 'state.json');
+    const st = JSON.parse(await readFile(stateFile, 'utf8'));
+    const r = st[`life/${t.id}`].run;
+    const { killTree } = await import('../lib/os.mjs');
+    killTree(r.pid, 'SIGKILL');
+    // 号换成「登记十分钟后才起的」那个程序
+    r.pid = other.pid; r.born = Date.now() - 10 * 60e3;
+    await writeFile(stateFile, JSON.stringify(st));
+    at(9, 0);
+    await s.check();
+    assert.equal(other.exitCode, null, '别的程序没被收');
+    assert.equal(other.signalCode, null, '别的程序没被收');
+    const after = JSON.parse(await readFile(stateFile, 'utf8'))[`life/${t.id}`];
+    assert.ok(!after.run, '不再当它还在跑');
+    assert.notEqual(after.history?.[0]?.summary, '跑了太久，收掉了', '没当成跑太久去收');
+  } finally { other.kill('SIGKILL'); await cleanup(); }
 });

@@ -106,6 +106,7 @@ export const EXPORT_REVIEW = [
   { id: 'secrets', name: '密钥扫描', desc: 'gitleaks 和 trufflehog 查各种密钥格式' },
   { id: 'ai', name: '逐文件审查', desc: 'Agent 把每个文件读一遍，找真人名字、地点、账号、私人链接、安全漏洞和确定的 bug（没改的文件不再问）' },
   { id: 'tests', name: '导出仓库自测', desc: '导出的每个仓库自己的测试全过' },
+  { id: 'windows', name: 'Windows 实机自测', desc: '导出的每个仓库原样搬到配好 SSH 的 Windows 电脑上，照新用户签出的样子把自己的测试再跑一遍（没配就跳过）' },
   { id: 'history', name: '上线仓库历史', desc: '本机要推的公开仓库全部分支、标签、作者、提交说明里没有私人词和密钥' },
 ];
 export const checkName = id => EXPORT_CHECKS.find(c => c.id === id).name;

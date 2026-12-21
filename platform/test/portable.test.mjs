@@ -1,0 +1,122 @@
+// 跨系统：系统差别只写在兼容层（lib/portable.mjs 和它同步出去的拷贝、lib/os.mjs、桌面外壳的 app/os-shell.mjs）。
+// package.json 里的脚本在 Windows 上由 cmd 跑（node --test 的都设单条超时）：$(…)、管道接 grep/ls、rm -rf、cp、行首 FOO=1 这类 shell 写法起不来，要挑文件、设变量就写成 Node 脚本
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { manifest, stale } from '../bin/portable-sync.mjs';
+
+const root = path.resolve(import.meta.dirname, '..', '..');
+const SHELL_ONLY = [
+  [/\$\(|`/, '命令替换'],
+  [/\|\s*(grep|sed|awk|xargs|head|tail|sort)\b/, '管道接 Unix 命令'],
+  [/(^|[;&|]\s*)(ls|cat|rm|cp|mv|mkdir -p|export|grep|sed|test|\[)\s/, 'Unix 命令'],
+  [/(^|[;&|]\s*)[A-Z_][A-Z0-9_]*=\S*\s/, '行首设环境变量'],
+];
+
+test('package.json 的脚本不用只有 Unix shell 才认的写法', { skip: !existsSync(path.join(root, '.git')) && '不是 Git 仓库' }, () => {
+  const files = execFileSync('git', ['ls-files', '*package.json'], { cwd: root, encoding: 'utf8' }).split('\n').filter(f => f && !f.includes('node_modules/'));
+  const bad = [];
+  for (const f of files) {
+    let pkg; try { pkg = JSON.parse(readFileSync(path.join(root, f), 'utf8')); } catch { continue; }
+    for (const [k, v] of Object.entries(pkg.scripts || {})) {
+      for (const [re, why] of SHELL_ONLY) if (re.test(v)) bad.push(`${f} scripts.${k}（${why}）：${v}`);
+      // 卡住的测试要报出名字来，不能让整套一直挂着（Windows 上没有浏览器、子进程等不到时最容易）
+      if (/\bnode\b[^&|;]*\s--test(\s|$)/.test(v) && !/--test-timeout=/.test(v)) bad.push(`${f} scripts.${k}（没设 --test-timeout）：${v}`);
+    }
+  }
+  assert.deepEqual(bad, [], '改成 node 脚本（参考 templates/media/media/test/_run.mjs 的挑文件写法）');
+});
+
+// 兼容层本身：拷贝都跟源头一样
+test('兼容层的拷贝都跟源头 lib/portable.mjs 一样', () => {
+  assert.deepEqual(stale(), [], '改了源头要同步：node platform/bin/portable-sync.mjs');
+});
+
+test('兼容层的每份拷贝都有人用：同一个包里有文件 import 它（没人用的拷贝从 portable.json 里去掉）', { skip: !existsSync(path.join(root, '.git')) && '不是 Git 仓库' }, () => {
+  const files = execFileSync('git', ['ls-files', '*.mjs', '*.js'], { cwd: root, encoding: 'utf8' }).split('\n').filter(f => f && !f.includes('node_modules/'));
+  const imported = new Set();
+  for (const f of files) {
+    for (const m of readFileSync(path.join(root, f), 'utf8').matchAll(/(?:\bfrom\s*|\bimport\(\s*)['"](\.{1,2}\/[^'"]*portable\.mjs)['"]/g)) imported.add(path.posix.normalize(path.posix.join(path.posix.dirname(f), m[1])));
+  }
+  assert.deepEqual(manifest().copies.filter(c => existsSync(path.join(root, c)) && !imported.has(c)), []);
+});
+
+// 只支持某些系统、不支持 Windows 的包（package.json 的 os 写明），里面的代码不查
+function macOnlyDirs() {
+  return execFileSync('git', ['ls-files', '*package.json'], { cwd: root, encoding: 'utf8' }).split('\n').filter(f => f && !f.includes('node_modules/'))
+    .filter(f => { try { const os = JSON.parse(readFileSync(path.join(root, f), 'utf8')).os; return Array.isArray(os) && (os.includes('!win32') || (os.some(o => !o.startsWith('!')) && !os.includes('win32'))); } catch { return false; } })
+    .map(f => path.dirname(f) + '/');
+}
+const LAYER = new Set(['platform/lib/portable.mjs', 'platform/lib/os.mjs', 'platform/app/os-shell.mjs', ...manifest().copies]);
+const RULES = [
+  [/process\.platform\s*[!=]==?\s*['"]win32['"]/, "直接判断 win32：用兼容层的 IS_WIN"],
+  [/\b(?:spawn|spawnSync|execFile|execFileSync)\(\s*['"](?:npm|npx|pnpm|yarn)(?:\.cmd)?['"]/, '直接起 npm：Windows 上它是 .cmd，用兼容层的 command()'],
+  [/['"]python3?['"]/, "写死 python / python3：Windows 上没有 python3，用兼容层的 python()"],
+  [/venv['"]?\s*,?\s*['"/]?\s*bin['"]?\s*[,/]\s*['"]?python/, '写死 venv/bin/python：Windows 上在 Scripts\\python.exe，用兼容层的 venvPython()'],
+  [/['"`]-Command['"`]|powershell[^\n]*\s-Command\b/i, '直接拼 PowerShell 的 -Command：外面再套一层 shell 会先展开 $变量、输出走系统代码页，用兼容层的 psArgs()'],
+];
+test('系统差别只写在兼容层：别处不直接判断 win32、不直接起 npm 和 Python', { skip: !existsSync(path.join(root, '.git')) && '不是 Git 仓库' }, () => {
+  const macOnly = macOnlyDirs();
+  const files = execFileSync('git', ['ls-files', '*.mjs', '*.js', '*.cjs'], { cwd: root, encoding: 'utf8' }).split('\n')
+    .filter(f => f && !f.includes('node_modules/') && !/(^|\/)test\//.test(f) && !/\.min\.js$|(^|\/)(dist|vendor)\//.test(f) && !LAYER.has(f) && !macOnly.some(d => f.startsWith(d)));
+  const bad = [];
+  for (const f of files) {
+    readFileSync(path.join(root, f), 'utf8').split('\n').forEach((line, i) => {
+      if (/^\s*(\/\/|\*)/.test(line)) return;
+      for (const [re, why] of RULES) {
+        // 只在 Mac / Linux 走的分支（同一行判断了 !IS_WIN）可以写 python3
+        if (re.test(line) && !(why.startsWith('写死 python') && /!IS_WIN\b/.test(line))) bad.push(`${f}:${i + 1} ${why}`);
+      }
+    });
+  }
+  assert.deepEqual(bad, []);
+});
+
+// 兼容层的行为：两边都真起一次（Windows 实机自测会在 Windows 上跑这几条）
+test('兼容层：找得到 node、npm 真能起来、Python 命令能跑、虚拟环境路径照系统', async () => {
+  const { IS_WIN, which, command, python, venvPython } = await import('../lib/portable.mjs');
+  const { spawnSync } = await import('node:child_process');
+  assert.ok(which('node'), 'PATH 里找得到 node');
+  assert.equal(which('没有这个命令-xyz'), '');
+  const [file, args] = command('npm', ['--version']);
+  if (IS_WIN) assert.match(path.basename(file).toLowerCase(), /^cmd(\.exe)?$/);
+  const r = spawnSync(file, args, { encoding: 'utf8' });
+  assert.equal(r.status, 0, `npm 起不来：${r.error?.message || r.stderr}`);
+  assert.match(r.stdout.trim(), /^\d+\.\d+\.\d+/);
+  const [py, ...pre] = python();
+  assert.ok(py && !(IS_WIN && py === 'python3'), 'Windows 上不给 python3');
+  if (which(py)) assert.equal(spawnSync(py, [...pre, '-c', 'print(1)'], { encoding: 'utf8' }).stdout.trim(), '1');
+  assert.deepEqual(python({ override: 'uv run python' }), ['uv', 'run', 'python']);
+  assert.equal(venvPython('v'), IS_WIN ? path.join('v', 'Scripts', 'python.exe') : path.join('v', 'bin', 'python'));
+  if (IS_WIN) assert.throws(() => command('npm', ['a&b']), /不能带/);
+});
+
+// PowerShell 统一 UTF-8：命令经 -EncodedCommand、输出 UTF-8，脚本文件带 BOM、CRLF
+test('兼容层：PowerShell 的命令和脚本文件都按 UTF-8 走', async () => {
+  const { IS_WIN, psArgs, ps1File } = await import('../lib/portable.mjs');
+  const args = psArgs('Write-Output "猫窝 $env:X"');
+  const enc = args[args.indexOf('-EncodedCommand') + 1];
+  const script = Buffer.from(enc, 'base64').toString('utf16le');
+  assert.match(script, /OutputEncoding = \[Text\.Encoding\]::UTF8/);
+  assert.match(script, /Write-Output "猫窝 \$env:X"$/, '脚本原样带过去，$ 不被展开');
+  const file = ps1File('Write-Output "猫窝"\nexit 0');
+  assert.equal(file.charCodeAt(0), 0xfeff, '带 BOM');
+  assert.doesNotMatch(file.replace(/\r\n/g, ''), /\n/, '换行都是 CRLF');
+  const withParam = ps1File('param([string]$Name, [switch]$App)\nWrite-Output $Name');
+  assert.match(withParam, /^\uFEFFparam\(\[string\]\$Name, \[switch\]\$App\)\r\n\[Console\]::OutputEncoding/, 'param 留在第一句，设 UTF-8 那句跟在后面');
+  if (IS_WIN) {
+    // 真起一次：中文原样读回来
+    const out = execFileSync('powershell.exe', psArgs('Write-Output "猫窝 $env:CB_X"'), { encoding: 'utf8', env: { ...process.env, CB_X: '小猫' }, windowsHide: true }).trim();
+    assert.equal(out, '猫窝 小猫');
+    // 脚本文件带参数：参数收得到、中文原样
+    const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+    const dir = mkdtempSync(path.join((await import('node:os')).tmpdir(), 'ps1-'));
+    try {
+      writeFileSync(path.join(dir, 'a.ps1'), ps1File('param([string]$Name)\nWrite-Output "猫窝 $Name"'));
+      const out2 = execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(dir, 'a.ps1'), 'abc'], { encoding: 'utf8', windowsHide: true }).trim();
+      assert.equal(out2, '猫窝 abc');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});

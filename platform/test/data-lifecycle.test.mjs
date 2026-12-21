@@ -122,16 +122,19 @@ test('并发：agents.save / recordTestRun / schedules.toggle 与 prompt 并发�
   const dir = await mkdtemp(path.join(tmpdir(), 'cb-dl-conc-'));
   try {
     // agents.save 串行不互盖
+    // 读设置先扣着：每轮等事件循环把微任务跑空（能来读的都来了），再把扣着的一起放行——不串行的话两份一定读到同一版、后写的盖掉先写的
     let disk = { current: 'claude', overrides: {}, custom: [] };
+    const held = [];
+    const drive = async p => { let fin = false; p.then(() => { fin = true; }, () => { fin = true; }); while (!fin) { await new Promise(r => setImmediate(r)); held.splice(0).forEach(r => r()); } return p; };
     const agents = createAgents({
       store: {
-        read: async () => { await new Promise(r => setTimeout(r, 10)); return structuredClone(disk); },
+        read: () => new Promise(r => held.push(r)).then(() => structuredClone(disk)),
         write: async v => { disk = structuredClone(v); },
       },
       has: () => true,
       models: async () => ({}),
     });
-    await Promise.all([agents.save({ window: 300000 }), agents.save({ askBeforeAct: true })]);
+    await drive(Promise.all([agents.save({ window: 300000 }), agents.save({ askBeforeAct: true })]));
     assert.equal(disk.window, 300000);
     assert.equal(disk.askBeforeAct, true);
 
@@ -152,7 +155,9 @@ test('并发：agents.save / recordTestRun / schedules.toggle 与 prompt 并发�
       { id: 'dup', name: '任务一', when: '0 9 * * *', prompt: '一' },
       { id: 'dup', name: '任务二', when: '0 10 * * *', prompt: '二' },
     ]));
-    let sends = 0;
+    // 开对话先扣着：两次 start 要么都走到开对话（重发了），要么后一次已经回「在跑」，到这一步再放行——先后由测试定，不靠毫秒
+    let sends = 0, ensures = 0, letGo;
+    const ensureGate = new Promise(r => { letGo = r; });
     const sched = createSchedules({
       home: dir,
       tree: {
@@ -160,7 +165,7 @@ test('并发：agents.save / recordTestRun / schedules.toggle 与 prompt 并发�
         find: async id => (id === 'demo' ? { id: 'demo', name: '示例', dir: chatDir } : null),
       },
       chat: {
-        ensure: async () => { await new Promise(r => setTimeout(r, 30)); return { ok: true, kind: 'chat' }; },
+        ensure: async () => { ensures++; await ensureGate; return { ok: true, kind: 'chat' }; },
         term: async () => { sends++; return { ok: true }; },
       },
     });
@@ -170,7 +175,12 @@ test('并发：agents.save / recordTestRun / schedules.toggle 与 prompt 并发�
     const afterToggle = await sched.list('demo');
     assert.deepEqual(afterToggle.map(x => x.off), [true, true]);
 
-    const [r1, r2] = await Promise.all([sched.start('demo', 'dup'), sched.start('demo', 'dup')]);
+    let settled = 0;
+    const starts = [sched.start('demo', 'dup'), sched.start('demo', 'dup')];
+    for (const p of starts) p.then(() => { settled++; }, () => { settled++; });
+    for (const end = Date.now() + 10000; !(ensures >= 2 || settled >= 1);) { if (Date.now() > end) assert.fail('等不到：两次 start 都走到开对话、或后一次回「在跑」'); await new Promise(r => setImmediate(r)); }
+    letGo();
+    const [r1, r2] = await Promise.all(starts);
     assert.equal(sends, 1, '并发触发同一条 prompt 定时任务只应发送一次');
     assert.ok((r1.started && r2.running) || (r2.started && r1.running));
 

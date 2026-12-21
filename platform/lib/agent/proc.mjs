@@ -2,7 +2,7 @@
 // 驱动只管协议里的意思，进程、拆行、请求编号、对方发来的请求都在这里。
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { commandOf, killTree, spawnCommand, withPath } from '../os.mjs';
+import { commandOf, killTree, spawnCommand, startedAt, withPath } from '../os.mjs';
 
 // 子进程的环境：别把起这个服务的那个 Agent 的会话变量，以及当前 CatBox 实例变量（CATBOX_HOME、CATBOX_PORT…）带进去，
 // 免得 Agent 另起干净试装实例或跑脚本时误覆盖正式版运行目录；PATH 补上常见位置（从图形程序里起来时没有 Homebrew）
@@ -27,14 +27,16 @@ let book = '';
 const saveBook = () => { if (book) try { writeFileSync(book, JSON.stringify(Object.fromEntries(live))); } catch { /* 写不进去下次再写 */ } };
 const killGroup = (pid, sig) => killTree(pid, sig);
 export function usePidBook(file) { book = file; saveBook(); }
-// 上次留下、还活着、命令也对得上的进程组收掉；回收了几个
+// 上次留下、还活着、命令也对得上、而且是登记前后一分钟内起的（不是后来拿到同一个号的别的程序）进程组收掉；回收了几个
 export function reapStale(file) {
   let old = {};
   try { old = JSON.parse(readFileSync(file, 'utf8')); } catch { return 0; }
   let n = 0;
-  for (const [pid, { cmd } = {}] of Object.entries(old)) {
+  for (const [pid, { cmd, at } = {}] of Object.entries(old)) {
     const now = commandOf(pid);
     if (!now) continue;
+    const born = at ? startedAt(Number(pid)) : 0;
+    if (born && born > at + 60e3) continue;
     if (cmd && now.includes(path.basename(cmd)) && killGroup(Number(pid), 'SIGKILL')) n++;
   }
   try { writeFileSync(file, '{}'); } catch { /* 下次再清 */ }

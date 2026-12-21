@@ -37,7 +37,8 @@ test('左栏：跳到、刷新后、新建的对话在很长的列表下面，�
     await page.evaluate(() => { document.getElementById('tree').scrollTop = 0; });
     await page.reload();
     await page.waitForFunction(() => document.querySelector('.node[data-id="proj.e60"]')?.getAttribute('aria-current') === 'true');
-    await page.waitForTimeout(200);
+    // 滚到眼前是选中之后才做的：等它滚到（等不到下面照实报）
+    await page.waitForFunction(() => { const t = document.getElementById('tree').getBoundingClientRect(), r = document.querySelector('.node[data-id="proj.e60"]').getBoundingClientRect(); return r.top >= t.top - 1 && r.bottom <= t.bottom + 1; }, null, { timeout: 5000 }).catch(() => {});
     assert.equal(await seen('proj.e60'), true, '刷新后滚到眼前');
     // 上级收起了再跳到下面的：上级展开
     await page.evaluate(() => window.catboxGo('proj'));

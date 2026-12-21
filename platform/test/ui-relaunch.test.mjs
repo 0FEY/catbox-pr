@@ -24,12 +24,9 @@ test('设置里的重启：手机和浏览器也能让电脑上的猫窝退出�
     await page.goto(base);
     await page.click('#home');
     await page.locator('.setnav [data-skey="general"]:visible').click();
-    for (let i = 0; i < 100; i++) {
-      const f = page.frames().find(x => x.url().includes('/tabs/settings/'));
-      if (f && await f.evaluate(() => document.readyState === 'complete' && !!document.getElementById('sec-relaunch')).catch(() => false)) return f;
-      await page.waitForTimeout(50);
-    }
-    throw new Error('设置页没出来');
+    // 设置页的框载完、重启那一节在了（同源框，外壳这层直接看得到）
+    await page.waitForFunction(() => [...document.querySelectorAll('iframe')].some(f => { try { return f.src.includes('/tabs/settings/') && f.contentDocument?.readyState === 'complete' && !!f.contentDocument.getElementById('sec-relaunch'); } catch { return false; } }), null, { timeout: 5000 }).catch(() => { throw new Error('设置页没出来'); });
+    return page.frames().find(x => x.url().includes('/tabs/settings/') && x.url() !== 'about:blank');
   };
   try {
     const ask = async (page, frame, sel, yes) => {
@@ -39,15 +36,23 @@ test('设置里的重启：手机和浏览器也能让电脑上的猫窝退出�
       await page.click(yes ? '#notice-yes' : '#notice-no');
       return msg;
     };
+    // 点了确认框上的按钮，确认框当场了结、接着要不要发请求也在同一拍里定了：等框关上，再从页面发个探针，探针发出时前面要发的早该看到了
+    const restartAsked = [];
+    const settled = async page => {
+      await page.waitForFunction(() => !document.getElementById('notice')?.open);
+      await page.evaluate(() => fetch('/api/ping').then(r => r.text()));
+    };
     const until = async (page, fn) => { for (let i = 0; i < 60 && !fn(); i++) await page.waitForTimeout(50); };
     // 手机、浏览器里：「重启猫窝」和「重启服务」两个；都先问，取消不动
     const plain = await browser.newPage();
+    plain.on('request', r => { if (r.url().includes('/api/system/restart')) restartAsked.push(r.url()); });
     const f = await settings(plain);
     await f.waitForFunction(() => !document.getElementById('sec-relaunch').hidden);
     assert.equal(await f.textContent('#relaunch'), '重启猫窝');
     assert.equal(await f.evaluate(() => document.getElementById('relaunch-svc-row').hidden), false, '手机、浏览器里还有「重启服务」');
     assert.match(await ask(plain, f, '#relaunch-svc', false), /重启服务/);
-    await plain.waitForTimeout(500);
+    await settled(plain);
+    assert.deepEqual(restartAsked, [], '取消了不重启');
     assert.equal(restarts, 0, '取消了不重启');
     await ask(plain, f, '#relaunch-svc', true);
     await until(plain, () => restarts === 1);
@@ -67,7 +72,7 @@ test('设置里的重启：手机和浏览器也能让电脑上的猫窝退出�
       assert.equal(await g.textContent('#relaunch'), '重启猫窝');
       assert.equal(await g.evaluate(() => document.getElementById('relaunch-svc-row').hidden), true, '桌面外壳里没有单独的「重启服务」');
       assert.match(await ask(app, g, '#relaunch', false), /重启猫窝/);
-      await app.waitForTimeout(100);
+      await settled(app);
       assert.equal(await app.evaluate(() => window.__relaunch), 0, '取消了不重启');
       await ask(app, g, '#relaunch', true);
       await app.waitForFunction(() => window.__relaunch === 1);
@@ -97,9 +102,10 @@ test('确认框还开着又来一个：前一个当「否」了结，新的照�
     await page.waitForFunction(() => typeof window.catboxRelaunch === 'function');
     await page.evaluate(() => { window.first = window.catboxRelaunch('svc'); });
     await page.waitForFunction(() => document.getElementById('notice')?.open);
-    await page.evaluate(() => { window.second = window.catboxRelaunch('svc'); });
+    // 前一个关掉时的 close 事件是事后才到的：记下它到了没有
+    await page.evaluate(() => { window.__closed = 0; document.getElementById('notice').addEventListener('close', () => { window.__closed++; }); window.second = window.catboxRelaunch('svc'); });
     assert.equal(await page.evaluate(() => Promise.race([window.first, new Promise(r => setTimeout(() => r('还在等'), 2000))])), false, '前一个当「否」了结');
-    await page.waitForTimeout(300);
+    await page.waitForFunction(() => window.__closed > 0);   // 前一个迟到的关闭到了、处理完了
     assert.equal(await page.evaluate(() => document.getElementById('notice').open), true, '新的还开着');
     await page.click('#notice-yes', { timeout: 3000 });
     assert.equal(await page.evaluate(() => Promise.race([window.second, new Promise(r => setTimeout(() => r('还在等'), 2000))])), true);

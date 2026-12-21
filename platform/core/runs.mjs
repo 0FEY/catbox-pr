@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { readJson, writeJson } from '../lib/agent/jsonfile.mjs';
-import { alive as aliveDefault, cwdMap, etimeMs as etimeOs, listeners as listenersDefault, processRows, shellArgv, spawnCommand, startedAt, systemProgram, withPath, openLog } from '../lib/os.mjs';
+import { alive as aliveDefault, ancestors, cwdMap, descendants, etimeMs as etimeOs, listeners as listenersDefault, processRows, shellArgv, spawnCommand, startedAt, systemProgram, withPath, openLog } from '../lib/os.mjs';
 import { sameProc } from './proc-id.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -30,9 +30,8 @@ export const etimeMs = s => Math.max(0, etimeOs(s));
 // servers：别的 CatBox（正式版、试用版、测试另起的一套）的主服务和对话服务算不算。退出收工（bin/down.mjs）要全收，算；
 // 「后台」页和每分钟的清扫不算：列出来一点就把那一套停了
 export function findOrphans({ rows, claimed, cwd, roots, soft = roots, exists = existsSync, uid = process.getuid?.() ?? -1, servers = true }) {
-  const byPid = new Map(rows.map(r => [r.pid, r])), kids = new Map();
-  for (const r of rows) { if (!kids.has(r.ppid)) kids.set(r.ppid, []); kids.get(r.ppid).push(r); }
-  const family = pid => { const out = [], walk = p => { for (const k of kids.get(p) || []) { out.push(k.pid); walk(k.pid); } }; walk(pid); return out; };
+  const byPid = new Map(rows.map(r => [r.pid, r]));
+  const family = pid => descendants(rows, pid);
   // 认领过的：它自己、它的上级链、它下面的，以及和它同一进程组的都算认领
   const owned = new Set(), groups = new Set();
   for (const pid of claimed) {
@@ -40,7 +39,7 @@ export function findOrphans({ rows, claimed, cwd, roots, soft = roots, exists = 
     if (!r) { groups.add(pid); continue; }
     groups.add(r.pgid); groups.add(pid);
     owned.add(pid); for (const k of family(pid)) owned.add(k);
-    for (let p = byPid.get(r.ppid); p && p.pid > 1; p = byPid.get(p.ppid)) owned.add(p.pid);
+    for (const p of ancestors(rows, pid)) owned.add(p);
   }
   const isOwned = r => owned.has(r.pid) || groups.has(r.pgid);
   // 路径两种斜杠都认（Windows 是 C:\…），比较前统一成 /，Windows 上不分大小写

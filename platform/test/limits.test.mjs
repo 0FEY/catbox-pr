@@ -94,8 +94,9 @@ test('额度用完：主服务重启后照落盘的时间接着做，同一次�
     assert.match(b.sent[0][1], /额度应该恢复了/);
     for (let i = 0; i < 40 && JSON.parse(await readFile(file, 'utf8')).p1.due !== 0; i++) await new Promise(r => setTimeout(r, 25));
     assert.equal(JSON.parse(await readFile(file, 'utf8')).p1.due, 0, '做过了就不再等');
+    // 再对一遍：当成新的一次停下才会重新定时（落盘 due 不再是 0）；check 返回前就已经落盘了
     await b.limits.check();
-    await new Promise(r => setTimeout(r, 30));
+    assert.equal(JSON.parse(await readFile(file, 'utf8')).p1.due, 0, '同一次停下不再定一回');
     assert.equal(b.sent.length, 1);
     b.limits.stop();
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }); }

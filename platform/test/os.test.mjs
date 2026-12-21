@@ -33,6 +33,13 @@ test('系统相关的调用只在 os.mjs 里', () => {
   assert.deepEqual(bad, [], `改用 platform/os.mjs：\n${bad.join('\n')}`);
 });
 
+// 测试里经平台起的 shell 进程要整棵收：Windows 上 Git Bash 外层只是启动器，只杀它（child.kill、process.kill、注入空进程表的 runs.stop）真跑命令的子进程会留下一直空转
+test('测试里经 runs.start 起了真进程的，收尾用 killTree 整棵收', () => {
+  const dir = path.join(plat, 'test');
+  const bad = readdirSync(dir).filter(n => /\.mjs$/.test(n) && n !== 'os.test.mjs').filter(n => { const t = readFileSync(path.join(dir, n), 'utf8'); return /\bruns\.start\(/.test(t) && !/\bkillTree\(/.test(t); });
+  assert.deepEqual(bad, []);
+});
+
 test('withPath 补常见目录、去重、不改原来的', () => {
   const env = { [pathKey()]: ['/a', '/a'].join(path.delimiter) };
   const out = withPath(env, { home: '/h' });
@@ -69,13 +76,27 @@ test('主服务在跑时插电不睡：mac 用 caffeinate -s、Windows 用藏着
   assert.ok(keepAwake(4242, fake(calls), 'win32'));
   assert.equal(calls[0][0], 'powershell.exe');
   assert.equal(calls[0][2].windowsHide, true, '不弹窗口');
-  const script = calls[0][1].at(-1);
+  // 脚本经 -EncodedCommand 传（UTF-16 base64）
+  const script = Buffer.from(calls[0][1].at(-1), 'base64').toString('utf16le');
   assert.match(script, /Get-Process -Id 4242/, '主服务没了就退');
   assert.match(script, /SetThreadExecutionState\(0x80000001\)/, '插电时要求别睡（屏幕照常关）');
   assert.match(script, /PowerLineStatus/, '只在插电时');
   calls = [];
   assert.equal(keepAwake(4242, fake(calls), 'linux'), null);
   assert.equal(calls.length, 0);
+});
+
+// 两边都查得到进程什么时候起的（按进程号收进程前靠它核对是不是当初那个）
+test('startedAt 查得到刚起的进程的起始时间', async () => {
+  const { startedAt } = await import('../lib/os.mjs');
+  const t0 = Date.now();
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'ignore', windowsHide: true });
+  try {
+    let born = 0;
+    for (let i = 0; i < 100 && !born; i++) { born = startedAt(child.pid); if (!born) await new Promise(r => setImmediate(r)); }
+    assert.ok(Math.abs(born - t0) < 5000, `起始时间对得上（差 ${born - t0} 毫秒）`);
+    assert.equal(startedAt(999999999), 0, '没有这个进程给 0');
+  } finally { child.kill(); }
 });
 
 // 真在 Windows 上：脚本 PowerShell 认得、跑得起来，主服务（这里是个假进程）一退它跟着退
@@ -93,9 +114,10 @@ test('没有 LANG 也认得出中文目录和中文命令', { skip: process.plat
   const keep = {}, keys = Object.keys(process.env).filter(k => k === 'LANG' || k.startsWith('LC_'));
   for (const k of keys) { keep[k] = process.env[k]; delete process.env[k]; }
   const dir = mkdtempSync(path.join(tmpdir(), '猫窝-'));
-  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)', '小小厨师'], { cwd: dir, stdio: 'ignore' });
+  // 子进程起来先吱一声：收到了就是它已经换成 node、带着中文参数在中文目录里跑着了
+  const child = spawn(process.execPath, ['-e', 'process.stdout.write("在"); setTimeout(() => {}, 20000)', '小小厨师'], { cwd: dir, stdio: ['ignore', 'pipe', 'ignore'] });
   try {
-    await new Promise(r => setTimeout(r, 300));
+    await new Promise((r, j) => { child.stdout.once('data', r); child.once('exit', () => j(new Error('子进程没起来就退了'))); });
     const real = (await import('node:fs')).realpathSync(dir);
     assert.ok((await cwdTable([child.pid])).split('\n').includes(`n${real}`), 'lsof 给的工作目录是原样的中文');
     assert.match((await processTable()).split('\n').find(l => l.trim().startsWith(`${child.pid} `)) || '', /小小厨师$/, 'ps 的命令里中文原样');
@@ -191,4 +213,13 @@ test('Windows 目录连接的目标：相对路径按链接所在目录的真实
     assert.equal(junctionTarget(at, rel), realpathSync(path.join(top, 'tpl', 'cut')));
     assert.equal(junctionTarget(path.join(top, 'nope', 'x'), 'y'), path.join(top, 'nope', 'y'), '目录还不在就照原样换算');
   } finally { rmSync(top, { recursive: true, force: true }); }
+});
+
+test('进程表里往上找上级、往下找子孙：父进程号绕成环（Windows 进程号复用）也停得下来，不含自己', async () => {
+  const { ancestors, descendants } = await import('../lib/os.mjs');
+  const rows = [{ pid: 10, ppid: 20 }, { pid: 20, ppid: 30 }, { pid: 30, ppid: 10 }, { pid: 40, ppid: 10 }, { pid: 50, ppid: 1 }];
+  assert.deepEqual(ancestors(rows, 10), [20, 30]);
+  assert.deepEqual(descendants(rows, 10).sort(), [20, 30, 40]);
+  assert.deepEqual(ancestors(rows, 50), []);
+  assert.deepEqual(ancestors(rows, 99), []);
 });

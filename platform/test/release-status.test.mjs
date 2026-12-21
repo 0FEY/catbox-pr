@@ -1,4 +1,4 @@
-// 发布状态（core/release.mjs）：版本号只认 v主.次.修订、下一版是最大的加 0.0.1；本机导出克隆和线上的关系（一致、导出了没发、本机提交没推、线上有本机没有的）；
+// 发布状态（core/release.mjs）：版本号只认 v主.次.修订、每个有改动的仓库按自己最大的版本加 0.0.1、没改动的不涨；本机导出克隆和线上的关系（一致、导出了没发、本机提交没推、线上有本机没有的）；
 // 上次导出锁的哪个提交、之后 main 又多了几个；正在导出的从 tests-live.json 读
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -9,7 +9,7 @@ import path from 'node:path';
 import { githubSlug, latestVersion, nextVersion, parseVersion, prepareClone, releaseStatus } from '../core/release.mjs';
 import { readFileSync } from 'node:fs';
 
-test('版本号：只认 v主.次.修订，下一版是所有仓库里最大的那个加 0.0.1，没有就从 v0.0.1 起', () => {
+test('版本号：只认 v主.次.修订，下一版是给的标签里最大的那个加 0.0.1，没有就从 v0.0.1 起', () => {
   assert.deepEqual(parseVersion('v1.2.3'), [1, 2, 3]);
   assert.equal(parseVersion('1.2.3'), null);
   assert.equal(parseVersion('v1.2'), null);
@@ -64,7 +64,9 @@ test('本机导出克隆和线上：一致、导出了没发、本机提交没�
     assert.equal(by.same.local.version, 'v0.0.1');
     assert.equal(by.same.local.atVersion, true);
     assert.equal(by.ahead.local.atVersion, false);
-    assert.equal(s.next, 'v0.0.2');
+    assert.equal(by.ahead.next, 'v0.0.2', '有没推的提交：按它自己的版本加 0.0.1');
+    assert.equal(by.same.next, '', '跟线上一样：不发、不涨号');
+    assert.equal(by.behind.next, '');
     assert.deepEqual({ commit: s.export.frozen.commit, ok: s.export.frozen.ok, subject: s.export.frozen.subject, mainAhead: s.export.frozen.mainAhead }, { commit: frozen, ok: true, subject: 'c1', mainAhead: 2 });
     assert.deepEqual(s.export.last, { at: 5, ok: false, failed: ['逐文件审查'], partial: false, commit: frozen });
     assert.deepEqual(s.export.live.doing, ['私人词']);

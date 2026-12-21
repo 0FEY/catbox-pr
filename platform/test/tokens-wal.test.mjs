@@ -32,8 +32,8 @@ test('Token 用量库关了以后，后台还没跑完的扫描不会再把库�
     const tokens = createTokens({ home, tree: { nodes: async () => [] }, talks: { all: async () => ({}) }, dbFile: file, claudeRoot: path.join(home, 'none'), codexRoot: path.join(home, 'none'), agyRoot: path.join(home, 'none'), codebuddyRoot: path.join(home, 'none'), gooseDb: path.join(home, 'none.db') });
     await tokens.summary();
     tokens.close();
+    // 关了以后再扫：等它真结束（被拒），之后就没有再开库的东西还在跑
     await tokens.scan(true).catch(() => {});
-    await new Promise(r => setTimeout(r, 50));
     // 在 Mac 上开着的库也删得掉，所以直接看它还开着没：关了以后另开一个连接能拿到排他锁
     const raw = new DatabaseSync(file);
     raw.exec('PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;');

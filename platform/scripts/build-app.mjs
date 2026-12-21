@@ -9,18 +9,19 @@ import { cpSync, existsSync, mkdtempSync, renameSync, rmSync, writeFileSync } fr
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { IS_WIN, command, psArgs } from '../lib/os.mjs';
 
 const plat = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const appDir = path.join(plat, 'app');
 const argv = process.argv.slice(2), opt = k => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : ''; };
 const target = opt('--platform') || process.platform;
 const cross = target !== process.platform;
-const IS_WIN_HOST = process.platform === 'win32';
+const IS_WIN_HOST = IS_WIN;
 
 if (!['win32', 'darwin'].includes(target)) { console.error(`这个系统（${target}）还没有桌面外壳，用浏览器打开 CatBox 的网址`); process.exit(2); }
 // 标准输出只留最后打出来的应用路径（setup.mjs 拿它去打开）；进度、npm 的输出都写到标准错误，跑的人看得到在干什么
 const say = m => console.error(m);
-const npm = (args, cwd) => execFileSync(IS_WIN_HOST ? 'npm.cmd' : 'npm', args, { cwd, stdio: ['ignore', 2, 2], shell: IS_WIN_HOST });
+const npm = (args, cwd) => execFileSync(...command('npm', args), { cwd, stdio: ['ignore', 2, 2] });
 const electronBin = IS_WIN_HOST ? path.join(appDir, 'node_modules', 'electron', 'dist', 'electron.exe')
   : process.platform === 'darwin' ? path.join(appDir, 'node_modules', 'electron', 'dist', 'Electron.app', 'Contents', 'MacOS', 'Electron')
     : path.join(appDir, 'node_modules', 'electron', 'dist', 'electron');
@@ -82,7 +83,7 @@ function install(built) {
   if (!argv.includes('--no-shortcut')) {
     const q = v => `'${String(v).replace(/'/g, "''")}'`;
     const ps = `$w = New-Object -ComObject WScript.Shell; foreach ($d in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'))) { $s = $w.CreateShortcut((Join-Path $d 'CatBox.lnk')); $s.TargetPath = ${q(exe)}; $s.WorkingDirectory = ${q(dest)}; $s.IconLocation = ${q(`${exe},0`)}; $s.Description = 'CatBox'; $s.Save() }`;
-    try { execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { stdio: 'ignore', windowsHide: true }); } catch { console.error('快捷方式没放上，可以直接开：' + exe); }
+    try { execFileSync('powershell.exe', psArgs(ps), { stdio: 'ignore', windowsHide: true }); } catch { console.error('快捷方式没放上，可以直接开：' + exe); }
   }
   console.log(exe);
 }

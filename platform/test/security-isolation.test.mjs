@@ -248,7 +248,9 @@ test('安全：/svc 反代不转到平台自己的端口（就算有页面登记
       const done = new Promise(r => { out.done = r; });
       const req = Object.assign(new (await import('node:events')).EventEmitter(), { method: 'GET', url: `/svc/${port}/`, headers: { host: 'x' }, pipe(d) { d.end(); return d; } });
       const handled = proxy.handle ? proxy.handle(req, res, new URL(`http://x/svc/${port}/`)) : proxy(req, res, new URL(`http://x/svc/${port}/`));
-      await Promise.race([done, handled, new Promise(r => setTimeout(r, 2000))]);
+      // 等反代给出回话（res.end）；超时只当失败报出来，不当作等够了
+      void Promise.resolve(handled).catch(() => {});
+      await Promise.race([done, new Promise((_, j) => setTimeout(() => j(new Error('等不到：反代给出回话')), 10000).unref())]);
       return out;
     };
     const blocked = await call([port]);

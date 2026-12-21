@@ -41,10 +41,12 @@ test('安全：POST /api/about/readme 试用版不写', async () => {
 
 test('并发：host.open() 并发打开同一对话只启动一次底层驱动，不重复拉起孤儿进程', async () => {
   const top = await mkdtemp(path.join(tmpdir(), 'cb-host-race-'));
-  let starts = 0;
+  // 驱动起到一半扣着：等第一个起起来了再放行，两次 open 都已经发出去，第二次只能撞上正在起的那个
+  let starts = 0, letGo;
+  const gate = new Promise(r => { letGo = r; });
   const drivers = {
     claude: () => ({
-      start: async () => { starts++; await new Promise(r => setTimeout(r, 40)); },
+      start: async () => { starts++; await gate; },
       send: async () => {},
       history: async () => [],
       on: () => {},
@@ -56,11 +58,14 @@ test('并发：host.open() 并发打开同一对话只启动一次底层驱动�
     runtimeDir: top,
     archiveDir: path.join(top, 'archive'),
     drivers,
-    ensureLocal: async () => { await new Promise(r => setTimeout(r, 30)); },
+    ensureLocal: async () => { await gate; },
   });
   try {
     const where = { cwd: top, spec: { agent: 'claude' } };
-    const [a, b] = await Promise.all([host.open('demo', where), host.open('demo', where)]);
+    const both = Promise.all([host.open('demo', where), host.open('demo', where)]);
+    for (const end = Date.now() + 10000; starts < 1;) { if (Date.now() > end) assert.fail('等不到：底层驱动开始起'); await new Promise(r => setImmediate(r)); }
+    letGo();
+    const [a, b] = await both;
     assert.equal(a, b, '并发 open 应返回同一个 session 实例');
     assert.equal(starts, 1, '底层驱动只能启动一次');
     host.close('demo');
@@ -88,8 +93,8 @@ test('并发：createLimits 多次并发写盘串行化，不互相覆盖', asyn
     now: () => nowAt,
   });
   try {
+    // check 里每段都等记号落盘（mark → save）才往下走，返回时文件已经写好
     await lim.check();
-    await new Promise(r => setTimeout(r, 80));
     const saved = JSON.parse(await readFile(file, 'utf8'));
     assert.ok(saved.a && saved.b, '两次限额记录应同时保留在 limit-waits.json');
     lim.stop();

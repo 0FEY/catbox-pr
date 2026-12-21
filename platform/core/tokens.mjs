@@ -2,6 +2,7 @@
 // 零额外 API 请求、零子进程：直接按 (mtime, size, byte_offset) 增量追读各家 CLI 落盘的全部历史与当前本地日志，按真实时间戳拆入每日/每周/每月统计。
 // 历史数据永久留在库里（即使日后清理各家 CLI 原始日志也不会清零），并随统一备份打包进 Google Drive。
 import { renameRetrySync } from '../lib/agent/jsonfile.mjs';
+import { IS_WIN } from '../lib/os.mjs';
 import { existsSync, mkdirSync } from 'node:fs';
 import { mkdir, open, readdir, rm, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -172,7 +173,7 @@ const defaultGooseDb = () => {
   const candidates = [];
   if (process.env.XDG_DATA_HOME) candidates.push(path.join(process.env.XDG_DATA_HOME, 'goose', 'sessions', 'sessions.db'));
   candidates.push(path.join(homedir(), '.local', 'share', 'goose', 'sessions', 'sessions.db'));
-  if (process.platform === 'win32') {
+  if (IS_WIN) {
     if (process.env.APPDATA) candidates.push(path.join(process.env.APPDATA, 'Block', 'goose', 'data', 'sessions', 'sessions.db'));
     if (process.env.LOCALAPPDATA) candidates.push(path.join(process.env.LOCALAPPDATA, 'Block', 'goose', 'data', 'sessions', 'sessions.db'));
   }

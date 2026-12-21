@@ -1,0 +1,157 @@
+#!/usr/bin/env node
+// Windows 实机自测：把导出的仓库（连同还没提交的改动）原样搬到一台配好 SSH 的 Windows 电脑上，
+// 照 GitHub 上新用户拿到的样子签出（换行照那台电脑的 Git 设置），跑仓库自带的全部测试（test-export.mjs）。
+// 推送之前就能看到 Windows 上过不过，不用推上去等 CI。
+//   node platform/bin/win-check.mjs <仓库目录...>
+// 连哪台：runtime 下 release/windows.json（照这台机器，不进 Git）：{ "ssh": "用户@地址", "key": "私钥路径（可省）" }。
+// 没配就跳过（退出码 0，打印「没配」）；连不上、测试挂了退出码 1。
+import { spawn, execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { releaseHome } from '../test/release/_remote.mjs';
+import { ps1File, psArgs } from '../lib/os.mjs';
+
+const plat = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const configFile = (home = releaseHome()) => path.join(home, 'release', 'windows.json');
+export const REMOTE_DIR = 'catbox-wincheck';
+
+export function readConfig(file = configFile()) {
+  try {
+    const c = JSON.parse(readFileSync(file, 'utf8'));
+    if (!c.ssh || typeof c.ssh !== 'string') return null;
+    const key = String(c.key || '');
+    return { ssh: c.ssh, key: /^~($|[\\/])/.test(key) ? path.join(homedir(), key.slice(1)) : key };
+  } catch { return null; }
+}
+
+// 远端跑的 PowerShell 脚本：写成文件时用 ps1File（UTF-8 带 BOM，输出也是 UTF-8）
+export const RUNNER = `param([string]$Name, [switch]$Prep)
+$ErrorActionPreference = 'Continue'
+$base = Join-Path $HOME '${REMOTE_DIR}'
+# WinGet puts command links under WinGet\\Links; SSH service sessions refuse to follow them, so add the real folders to PATH
+$links = Join-Path $env:LOCALAPPDATA 'Microsoft\\WinGet\\Links'
+if (Test-Path $links) {
+  Get-ChildItem $links -File | ForEach-Object { if ($_.Target) { Split-Path ([string]$_.Target) } } | Select-Object -Unique | ForEach-Object { $env:PATH = $_ + ';' + $env:PATH }
+}
+# Browser tools for UI tests live outside the test folder so they are installed once and reused
+$tools = Join-Path $HOME '${REMOTE_DIR}-tools'
+$pw = Join-Path $tools 'playwright'
+if (-not (Test-Path (Join-Path $pw 'node_modules\\playwright'))) {
+  Write-Output 'Installing Playwright for UI tests (first run only)'
+  cmd /c "npm install --prefix \`"$pw\`" --no-audit --no-fund playwright >nul 2>&1 && npm --prefix \`"$pw\`" exec -- playwright install chromium-headless-shell >nul 2>&1"
+}
+if (Test-Path (Join-Path $pw 'node_modules\\playwright')) { $env:CATBOX_TOOLS = $tools }
+if ($Prep) { exit 0 }
+$repo = Join-Path $base $Name
+Remove-Item -Recurse -Force $repo -ErrorAction SilentlyContinue
+git init -q $repo
+git -C $repo fetch -q (Join-Path $base "$Name.bundle") refs/wincheck/snap
+git -C $repo checkout -q FETCH_HEAD
+if ($LASTEXITCODE -ne 0) { Write-Output 'CHECKOUT FAILED'; exit 1 }
+$env:CI = 'true'
+# Temp files of this repo's tests go to a folder of its own, so leftovers can be told apart from other repos running at the same time
+$tmp = Join-Path $base "$Name-tmp"
+Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $tmp | Out-Null
+$env:TEMP = $tmp; $env:TMP = $tmp
+$start = Get-Date
+node (Join-Path $base 'test-export.mjs') $repo
+$rc = $LASTEXITCODE
+Set-Location $base
+# Processes the tests started and never stopped: they would keep this SSH session open forever (paths may be written with / or \\). Report, kill the whole tree, count as failed
+$marks = @($repo.ToLower(), $tmp.ToLower())
+$left = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CreationDate -ge $start -and $_.CommandLine -and ($_.CommandLine.ToLower().Replace('/', '\\').Contains($marks[0]) -or $_.CommandLine.ToLower().Replace('/', '\\').Contains($marks[1])) })
+foreach ($p in $left) {
+  Write-Output ('LEFTOVER PROCESS (a test started it and never stopped it; killed now): ' + $p.CommandLine)
+  taskkill /PID $p.ProcessId /T /F 2>&1 | Out-Null
+}
+if ($left.Count -gt 0) { $rc = 1 }
+Remove-Item -Recurse -Force $repo -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+Remove-Item -Force (Join-Path $base "$Name.bundle") -ErrorAction SilentlyContinue
+exit $rc
+`;
+
+// 把工作区现在的样子（含没提交、没跟踪的，不含 .gitignore 掉的）打成一个只有一个提交的 bundle：不动仓库自己的暂存区和分支
+export function snapshotBundle(dir, out) {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'catbox-wincheck-idx-'));
+  const env = { ...process.env, GIT_INDEX_FILE: path.join(tmp, 'index'), GIT_AUTHOR_NAME: 'wincheck', GIT_AUTHOR_EMAIL: 'wincheck@example.invalid', GIT_COMMITTER_NAME: 'wincheck', GIT_COMMITTER_EMAIL: 'wincheck@example.invalid' };
+  const g = (...a) => execFileSync('git', ['-C', dir, '-c', 'core.autocrlf=false', ...a], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  try {
+    g('add', '-A');
+    const tree = g('write-tree');
+    const commit = g('commit-tree', tree, '-m', 'wincheck');
+    g('update-ref', 'refs/wincheck/snap', commit);
+    try { g('bundle', 'create', out, 'refs/wincheck/snap'); } finally { g('update-ref', '-d', 'refs/wincheck/snap'); }
+    return commit;
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+}
+
+export const run = (cmd, args, { quiet } = {}) => new Promise(resolve => {
+  const p = spawn(cmd, args, { stdio: ['ignore', quiet ? 'pipe' : 'inherit', quiet ? 'pipe' : 'inherit'], windowsHide: true });
+  let text = '';
+  p.stdout?.on('data', d => { text += d; }); p.stderr?.on('data', d => { text += d; });
+  p.on('close', code => resolve({ code: code ?? 1, text }));
+  p.on('error', e => resolve({ code: 1, text: e.message }));
+});
+
+// 连那台 Windows：ssh 跑命令、scp 传文件、跑一段 PowerShell；hello() 顺带建好远端目录，连不上回 null
+export function remote(config) {
+  const opts = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=30', ...(config.key ? ['-i', config.key] : [])];
+  const ssh = (cmd, o) => run('ssh', [...opts, config.ssh, cmd], o);
+  // 远端默认命令行可能是 cmd 也可能是 PowerShell：一律显式起 powershell，脚本经 -EncodedCommand 传（不经远端那层 shell 的引号和变量展开）
+  const ps = (c, o) => ssh(`powershell ${psArgs(c).join(' ')}`, o);
+  const scp = files => run('scp', ['-q', ...opts, ...files, `${config.ssh}:${REMOTE_DIR}/`], { quiet: true });
+  const hello = async () => {
+    const r = await ps(`New-Item -Force -ItemType Directory (Join-Path $HOME '${REMOTE_DIR}') | Out-Null; 'ready'`, { quiet: true });
+    return r.code === 0 && r.text.includes('ready') ? '' : (r.text.trim().split('\n').pop() || `退出码 ${r.code}`);
+  };
+  return { ssh, ps, scp, hello };
+}
+
+// 逐个仓库搬过去测；返回 { skipped } 或 { ok, results: [{ name, ok, note }] }
+export async function winCheck(dirs, { config = readConfig(), log = console.log } = {}) {
+  if (!config) return { skipped: `没配 Windows 实机（${configFile()}）` };
+  const { ssh, scp, hello } = remote(config);
+  const down = await hello();
+  if (down) return { ok: false, results: [{ name: config.ssh, ok: false, note: `连不上：${down}` }] };
+  const tmp = mkdtempSync(path.join(tmpdir(), 'catbox-wincheck-'));
+  const results = [];
+  try {
+    writeFileSync(path.join(tmp, 'run.ps1'), ps1File(RUNNER));
+    // 导出自测脚本连同它引用的兼容层一起传过去
+    const scripts = path.join(path.dirname(plat), 'skills', 'catbox-export', 'scripts');
+    const files = [path.join(tmp, 'run.ps1'), path.join(scripts, 'test-export.mjs'), path.join(scripts, 'portable.mjs')];
+    for (const d of dirs) {
+      const name = path.basename(d);
+      snapshotBundle(d, path.join(tmp, `${name}.bundle`));
+      files.push(path.join(tmp, `${name}.bundle`));
+    }
+    const up = await scp(files);
+    if (up.code !== 0) return { ok: false, results: [{ name: config.ssh, ok: false, note: `传不过去：${up.text.trim()}` }] };
+    // 先备好界面测试要的浏览器（只第一次真装），再几个仓库同时跑：各自的输出攒着，跑完一个打一个
+    const run1 = args => ssh(`powershell -NoProfile -ExecutionPolicy Bypass -File ${REMOTE_DIR}\\run.ps1 ${args}`, { quiet: true });
+    log('Windows 实机：准备测试环境');
+    await run1('-Prep');
+    log(`Windows 实机：${dirs.map(d => path.basename(d)).join('、')} 同时跑`);
+    await Promise.all(dirs.map(async d => {
+      const name = path.basename(d), t0 = Date.now();
+      const r = await run1(name);
+      log(`── Windows 实机：${name}（${Math.round((Date.now() - t0) / 1000)} 秒）\n${r.text.trim()}`);
+      const leftover = (r.text.match(/^LEFTOVER PROCESS/gm) || []).length;
+      results.push({ name, ok: r.code === 0, note: r.code === 0 ? '全过' : leftover ? `测试漏下 ${leftover} 个进程没收（已收掉，算没过）` : `退出码 ${r.code}` });
+    }));
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+  return { ok: results.every(r => r.ok), results };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const dirs = process.argv.slice(2).map(d => path.resolve(d));
+  if (!dirs.length || dirs.some(d => !existsSync(path.join(d, '.git')))) { console.error('用法：node platform/bin/win-check.mjs <Git 仓库目录...>'); process.exit(2); }
+  const r = await winCheck(dirs);
+  if (r.skipped) { console.log(r.skipped); process.exit(0); }
+  for (const x of r.results) console.log(`${x.ok ? '✔' : '✖'} Windows 实机 ${x.name}：${x.note}`);
+  process.exit(r.ok ? 0 : 1);
+}

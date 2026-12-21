@@ -24,9 +24,11 @@ test('别处改了皮肤：开着的外壳原地换；改了语言：重新载�
   const set = j => fetch(`${base}/api/theme`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify(j) });
   const page = await browser.newPage({ viewport: { width: 1100, height: 700 } });
   try {
+    // 推送连上：服务器回了事件流的头，就已经记下这条连接（core/events.mjs 先登记再回）
+    const pushed = page.waitForResponse(r => r.url().endsWith('/api/events'));
     await page.goto(`${base}/`);
     await page.waitForFunction(() => getComputedStyle(document.documentElement).getPropertyValue('--paper').trim() === '#ffffff');
-    await page.waitForTimeout(500);   // 推送连上
+    await pushed;
     await set({ mode: 'dark' });
     await page.waitForFunction(() => getComputedStyle(document.documentElement).getPropertyValue('--paper').trim() === '#16171c', null, { timeout: 8000 });
     await page.evaluate(() => { window.__still = 1; });
@@ -55,9 +57,10 @@ test('跟随系统时系统变深变浅、别处换了皮肤：外壳也告诉�
   const until = async want => { for (let i = 0; i < 80; i++) { if (await mode() === want) return; await page.waitForTimeout(100); } assert.fail(`对话页应是 ${want}，现在是「${await mode()}」`); };
   try {
     await page.emulateMedia({ colorScheme: 'light' });
+    const pushed = page.waitForResponse(r => r.url().endsWith('/api/events'));
     await page.goto(`${base}/`);
     await page.waitForFunction(() => { const d = document.querySelector('#talks iframe')?.contentDocument; return d?.readyState === 'complete' && d.location.href !== 'about:blank'; });   // 框先是空白页，那也算载完
-    await page.waitForTimeout(500);   // 推送连上
+    await pushed;   // 推送连上
     await page.emulateMedia({ colorScheme: 'dark' });
     await until('dark');
     await page.emulateMedia({ colorScheme: 'light' });

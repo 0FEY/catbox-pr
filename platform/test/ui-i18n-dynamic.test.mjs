@@ -37,7 +37,8 @@ test('英文界面：「推送远端」后面拼了没推送的个数照样翻�
     await page.goto(`http://127.0.0.1:${server.address().port}/raw/catbox/tabs/dev/index.html?id=catbox&lang=en`);
     const btn = page.locator('button', { hasText: /\(3\)/ }).first();
     await btn.waitFor();
-    await page.waitForTimeout(300);
+    // 翻译是按钮画出来后再换的：等到换成英文（等不到就是没翻，下面的断言报出实际的字）
+    await page.waitForFunction(() => [...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Push to remote (3)'), null, { timeout: 5000 }).catch(() => {});
     assert.equal((await btn.textContent()).trim(), 'Push to remote (3)');
   } finally { await page.close(); server.close(); }
 });

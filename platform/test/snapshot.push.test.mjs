@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pickSnapshot, snapshotPaths } from '../core/snapshot-plan.mjs';
-import { findCommand, withPath } from '../lib/os.mjs';
+import { findCommand, processRows, withPath } from '../lib/os.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const hasRestic = !!findCommand('restic', withPath(process.env));
@@ -51,9 +51,9 @@ test('快照：拍、改、再拍，能回到改之前；视频、依赖、tools
     let p = run('backup');
     assert.equal(p.status, 0, p.stderr);
     assert.match(p.stdout, /拍了快照/);
-    await new Promise(r => setTimeout(r, 1100));
-    const between = new Date().toISOString();
-    await new Promise(r => setTimeout(r, 1100));
+    // 「回到改之前」：拿第一张自己记的时间当 --at（第二张一定比它晚：拍完第一张才开始改、再拍）
+    const restic = findCommand('restic', withPath(process.env));
+    const between = JSON.parse(spawnSync(restic, ['snapshots', '--json', '--no-lock', '--no-cache'], { env: { ...process.env, RESTIC_REPOSITORY: repo, RESTIC_PASSWORD: 'catbox' }, encoding: 'utf8' }).stdout)[0].time;
     writeFileSync(path.join(root, 'chats/猫窝/AGENTS.md'), '第二版');
     assert.equal(run('backup').status, 0);
     // 回到改之前
@@ -201,7 +201,8 @@ test('快照：清理开头锁的主人还活着、等锁时死了，留下的�
     const prune = spawn(process.execPath, [path.join(here, '..', 'bin', 'snapshot.mjs'), 'prune'], { env });
     let out = '', err = '';
     prune.stdout.on('data', d => { out += d; }); prune.stderr.on('data', d => { err += d; });
-    await new Promise(r => setTimeout(r, 2500));
+    // 清理开头先清死锁（锁主人活着，清不掉），然后起 restic forget 等锁：看到它起来了再杀锁的主人，就是「等锁时死了」
+    for (const end = Date.now() + 30000; !(await processRows()).some(x => x.ppid === prune.pid && /\bforget\b/.test(x.cmd));) { if (Date.now() > end) assert.fail(`等不到：清理起 restic forget 等锁\n${err}`); await new Promise(r => setTimeout(r, 50)); }
     held.kill('SIGKILL');
     const code = await new Promise(r => prune.once('exit', r));
     assert.equal(code, 0, err);

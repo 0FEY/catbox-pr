@@ -6,7 +6,7 @@
 //       node bin/down.mjs --own（start.mjs stop / restart 调它）：只收这一套自己的（两个服务、按需服务、临时进程），不碰试用版和没人认领的
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { alive, cwdMap, killTree, portPids, processRows } from '../lib/os.mjs';
+import { alive, ancestors, cwdMap, descendants, killTree, portPids, processRows } from '../lib/os.mjs';
 import { findOrphans } from '../core/runs.mjs';
 import { askChatQuit, bookedPids, ownDirs, pruneBook, runsFrom, serviceTargets } from '../core/down-plan.mjs';
 import net from 'node:net';
@@ -18,31 +18,31 @@ const home = homeDir(here);
 const PORT = Number(process.env.CATBOX_PORT) || 4500, CHAT = Number(process.env.CATBOX_CHAT_PORT) || 4501;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+// 进程表这一轮共用一份，收过进程再重新拿：Windows 上拿一次要起一个 PowerShell，忙的时候一次就要好几秒
+let table = null;
+const rowsNow = () => (table ||= processRows());
 // 自己和一路上级（start.sh、外壳）不收
 const mine = async () => {
-  const rows = await processRows(), by = new Map(rows.map(r => [r.pid, r])), out = new Set();
-  for (let p = by.get(process.pid); p && p.pid > 1; p = by.get(p.ppid)) out.add(p.pid);
-  out.add(process.pid);
-  return out;
+  return new Set([process.pid, ...ancestors(await rowsNow(), process.pid)]);
 };
 // 收一批：连同下面的子进程先 SIGTERM，等一会儿还在的 SIGKILL
+let keep = null;
 async function kill(pids, why) {
-  const keep = await mine(), rows = await processRows(), kids = new Map();
-  for (const r of rows) { if (!kids.has(r.ppid)) kids.set(r.ppid, []); kids.get(r.ppid).push(r.pid); }
-  const all = new Set();
-  const walk = p => { if (all.has(p) || keep.has(p)) return; all.add(p); for (const k of kids.get(p) || []) walk(k); };
-  for (const p of pids) if (Number(p) > 1) walk(Number(p));
+  keep ||= await mine();
+  const rows = await rowsNow(), all = new Set();
+  for (const p of pids) if (Number(p) > 1) for (const k of [Number(p), ...descendants(rows, Number(p))]) if (!keep.has(k)) all.add(k);
   const list = [...all].filter(alive);
   if (!list.length) return 0;
   for (const p of list) killTree(p, 'SIGTERM');
   for (let i = 0; i < 40 && list.some(alive); i++) await sleep(150);
   for (const p of list) if (alive(p)) killTree(p, 'SIGKILL');
+  table = null;
   console.log(`${why}：收了 ${list.length} 个进程`);
   return list.length;
 }
 const onPorts = async ports => (await Promise.all(ports.map(p => portPids(p).catch(() => [])))).flat();
 // 登记过的：只收还对得上的（进程号会被系统复用，见 core/proc-id.mjs）
-const booked = async file => bookedPids({ home, file, rows: await processRows() });
+const booked = async file => bookedPids({ home, file, rows: await rowsNow() });
 
 // 先收对话服务，再收主服务，主服务停了就不会再叫醒什么。对话服务先请它自己退（记下正在干活的对话、收掉 Agent）：
 // Windows 上从外面只能硬杀，它自己的收尾跑不到，重启后就接不上被打断的对话；没走成的照常收
@@ -55,21 +55,21 @@ const another = path.resolve(home) !== path.resolve(defaultHome(here));
 const tplDir = process.env.CATBOX_TEMPLATES || path.join(root, 'templates');
 const dirs = await ownDirs({ root, templatesDir: tplDir });
 // 模板端口上在听的只收从这一套目录里跑起来的（另一套装在别处的同端口服务不碰）
-const owns = async pid => { const r = (await processRows()).find(x => x.pid === pid); return runsFrom(dirs, { cmd: r?.cmd, cwd: (await cwdMap([pid])).get(pid) }); };
-await kill(await serviceTargets({ home, templatesDir: another ? '' : tplDir, portPids, rows: await processRows(), skipPorts: [PORT, CHAT, 4510, 4511], owns }), '按需服务');
+const owns = async pid => { const r = (await rowsNow()).find(x => x.pid === pid); return runsFrom(dirs, { cmd: r?.cmd, cwd: (await cwdMap([pid])).get(pid) }); };
+await kill(await serviceTargets({ home, templatesDir: another ? '' : tplDir, portPids, rows: await rowsNow(), skipPorts: [PORT, CHAT, 4510, 4511], owns }), '按需服务');
 // 模板自己脱开父进程起的后台（比如剪辑的录音室）：父进程已是 1、从模板目录里跑起来的，停这一套时一起收
 if (!another) {
-  const tplRows = (await processRows()).filter(r => r.ppid === 1 && dirs.some(d => d !== path.resolve(root)) && runsFrom(dirs.filter(d => d !== path.resolve(root)), { cmd: r.cmd }));
+  const tplRows = (await rowsNow()).filter(r => r.ppid === 1 && dirs.some(d => d !== path.resolve(root)) && runsFrom(dirs.filter(d => d !== path.resolve(root)), { cmd: r.cmd }));
   await kill(tplRows.map(r => r.pid), '模板留下的后台');
 }
 await kill(await booked('runs.json'), '临时进程');
 const own = process.argv.includes('--own');
 if (!own) await kill(await onPorts([4510, 4511]), '试用版');
 // 剩下没人认领的：父进程已是 1、在 CatBox 下面的（含工作树、试用外壳），和无头模拟器
-const rows = own ? [] : await processRows();
+const rows = own ? [] : await rowsNow();
 const cand = rows.filter(r => r.ppid === 1).map(r => r.pid);
 const left = findOrphans({ rows, claimed: new Set(), cwd: await cwdMap(cand), roots: [root], soft: [path.join(root, '.worktrees')] });
 await kill(left.flatMap(o => [o.pid, ...(o.family || [])]), '残留');
 // 登记里已经不在的划掉
-for (const file of ['procs.json', 'runs.json']) await pruneBook({ home, file, rows: await processRows() }).catch(() => {});
+for (const file of ['procs.json', 'runs.json']) await pruneBook({ home, file, rows: await rowsNow() }).catch(() => {});
 console.log('猫窝的进程都收了');

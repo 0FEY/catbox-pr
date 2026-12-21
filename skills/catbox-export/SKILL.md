@@ -72,7 +72,7 @@ node platform/bin/export-review.mjs                    # 全部清单导到 runt
 node platform/bin/export-review.mjs --repo <repo 名>   # 只导、只审一个（记成只跑了一部分）
 ```
 
-- 审的是导出到本机的那一份、只看会发出去的文件（导出目录里 Git 忽略的不算），先审文件再跑测试。各步：不该带的文件（钥匙、签名、数据库、视频、模型、个人数据目录、超过 5 MB 的）、本机路径与凭据、私人词、密钥扫描（gitleaks、trufflehog，没装的按工具清单装）、逐文件审查（`agent-scan.mjs`，没改的文件不再问；`--no-ai` 跳过）、导出仓库自测（`test-export.mjs`；`--no-tests` 跳过）、上线仓库历史（`runtime/oss/<仓库>` 的全部历史）。
+- 审的是导出到本机的那一份、只看会发出去的文件（导出目录里 Git 忽略的不算），先审文件再跑测试。各步：不该带的文件（钥匙、签名、数据库、视频、模型、个人数据目录、超过 5 MB 的）、本机路径与凭据、私人词、密钥扫描（gitleaks、trufflehog，没装的按工具清单装）、逐文件审查（`agent-scan.mjs`，没改的文件不再问；`--no-ai` 跳过）、导出仓库自测（`test-export.mjs`；`--no-tests` 跳过）、Windows 实机自测（同一套测试到配好的 Windows 电脑上再跑，见第 6 步；`--no-windows` 跳过）、上线仓库历史（`runtime/oss/<仓库>` 的全部历史）。
 - 结果记进导出那档（数据目录的 `export-tests.json`），在管导出上线的对话「开发 › 代码」里看：这段对话的 `chat.json` 写 `"tests": ["export"]` 才显示。
 - 没过的回源码改，测完合回 `main` 再跑一遍，不在导出目录里改。跳过了步骤的（`--repo`、`--no-ai`、`--no-tests`）记成只跑了一部分，不算审过。
 - 单技能还是用 `platform/scripts/export-oss.sh --skill <技能名> <导出目录>`，导完对它跑第 3 步的几个扫描。
@@ -97,15 +97,15 @@ node platform/bin/export-review.mjs --repo <repo 名>   # 只导、只审一个�
 
 ```sh
 node platform/bin/release.mjs                 # 本机导出克隆（runtime/oss/<仓库>）和 GitHub 上各到哪一版、上次导出锁的哪个提交、正在导出没有
-node platform/bin/release.mjs export          # 锁住 main 现在的提交，在独立工作树里导进 runtime/oss/<仓库> 并跑完整导出测试（第 4 步）
+node platform/bin/release.mjs export          # 锁住 main 现在的提交，在独立工作树里导进 runtime/oss/<仓库> 并跑完整导出测试（第 4 步，含 Windows 实机自测）
 node platform/bin/release.mjs publish         # 只列要发哪些仓库、什么版本
 node platform/bin/release.mjs publish --yes   # 提交、先合线上的改动、打附注标签、推送、核对标签、建 Release（带安卓 App 的附同一钥匙签的 CatBox.apk），再从 GitHub 全新克隆复查
 ```
 
-1. **导出**：跑 `export`。没全过的回源码修、合回 `main`，再把修复补到锁定的提交上（在锁定提交上 `cherry-pick` 修复，`export --at <补好的提交>`），不换成更新的 `main`。逐文件审查只是兜底：脚本查得出的不靠它。
+1. **导出**：跑 `export`。导出测试的「Windows 实机自测」一步连的是这台机器 `runtime/release/windows.json` 里写的电脑（`{ "ssh": "用户@地址", "key": "私钥路径" }`，那台开 OpenSSH 服务、公钥放进 `administrators_authorized_keys`）；没配就跳过并提示；有 Windows 电脑就配上，每次导出都在上面跑，Windows 上过了再推，不靠推上去等 CI。没全过的回源码修、合回 `main`，再把修复补到锁定的提交上（在锁定提交上 `cherry-pick` 修复，`export --at <补好的提交>`），不换成更新的 `main`。逐文件审查只是兜底：脚本查得出的不靠它。
 2. **先跟线上合并**：`publish` 每次先取线上最新的，线上有本机克隆没有的提交（网页上或别的电脑改的）先合进来再推，不强推、不重写历史；不带 `--yes` 时列出线上改过哪些文件。合进来的线上改动要搬回源码，不然下次还得再合。同一处两边都改了会停下报冲突：在 `runtime/oss/<仓库>` 里按「谁的更新、谁更对」解决（拿不准问用户）、`git add`，再跑 `publish --yes` 接着发。
 3. **确认两次再推送**：先跑不带 `--yes` 的 `publish`，把要推的仓库、版本号、改动摘要和导出测试结果给用户看，问「确认上线吗」；同意后再问一句「最后确认：推送到 GitHub 并打 <版本> 标签？」。两次都明确同意才加 `--yes`；没同意、没回答或含糊，都停下不推。
-4. **版本号**：默认所有仓库里最大的版本加修订号 0.0.1；用户另说才用 `--version` 加次版本或主版本。没改动的仓库不发。
+4. **版本号**：每个有改动的仓库按它自己的上一版加修订号 0.0.1；没改动的仓库不发、不涨号。用户另说才用 `--version` 加次版本或主版本。
 5. **推完**：脚本最后从 GitHub 全新克隆复查（私人词、全部历史、自带测试），没过就马上修了再发一个修订号。状态在管上线的对话的「发布」页看（`GET /api/dev/release`）。
 
 改仓库可见性、删仓库、改别人的提交，都不在这一步，另外问。

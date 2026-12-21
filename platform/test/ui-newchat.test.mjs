@@ -115,7 +115,7 @@ test('新建对话框：名字先填好「新对话」（英文界面 New chat�
     assert.equal((await nameNow())[0], 'New chat 2', '英文界面用 New chat');
     // 预览的目录名跟服务端建出来的一样：Windows 不收的字符换成 -，头尾的点和空格去掉
     await page.fill('#ask-name', ' .a:b*c?"<>|d. ');
-    await page.waitForFunction(() => document.getElementById('ask-dir').textContent.endsWith('/a-b-c-----d'));
+    await page.waitForFunction(() => document.getElementById('ask-dir').textContent.replace(/\\/g, '/').endsWith('/a-b-c-----d')); // Windows 上路径用 \
     // 路径太长放不下（手机、目录深）：省掉前面，最后要建的那一层露着
     await page.fill('#ask-name', '尾巴要露出来');
     await page.waitForFunction(() => document.getElementById('ask-dir').textContent.endsWith('尾巴要露出来'));

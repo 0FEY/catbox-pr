@@ -457,7 +457,7 @@ export function createCatbox({ home = homeDir(), dataDir = home, selfDir = here,
     pageHeaders: () => ({ 'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-src 'self' http://127.0.0.1:* http://localhost:* https:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" }),
   });
   // 服务关了把用量库与文件监听器也关上：Windows 上开着的库文件挪不动、删不掉
-  server.once('close', () => { tokens.close?.(); contextDocs.close?.(); });
+  server.once('close', () => { tokens.close?.(); contextDocs.close?.(); inventory.close?.(); });
   return { server, site, tree, chats, talks, tokens, agents, files, procs, runs, schedules, relay, bgResume, tierWatchdogs, hotplug, uiWatch, devices, switcher, skills, connections, contextDocs };
 }
 
