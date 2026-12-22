@@ -34,10 +34,15 @@ import { createInventory } from './core/inventory.mjs';
 import { createTools } from './core/tools.mjs';
 import { createSchedules } from './core/schedules.mjs';
 import { createAlerts } from './core/alerts.mjs';
+import { createCrashGuard } from './core/crash-guard.mjs';
 import { createLimits } from './core/limits.mjs';
 import { createRecycle } from './core/recycle.mjs';
+import { ARCHIVED } from './core/personal.mjs';
+import { pullFromBackup } from './core/snapshot-run.mjs';
 import { createRelay } from './core/relay.mjs';
 import { busyInBackground, createWaiting, waitingOf, waitingTalks } from './core/waiting.mjs';
+import { createLocks } from './core/locks.mjs';
+import { lockResources } from './core/lock-resources.mjs';
 import { readLive } from './core/test-plan.mjs';
 import { createBgResume, createTierWatchdog, genOf } from './core/bg-resume.mjs';
 import { createHotplug } from './core/hotplug.mjs';
@@ -153,7 +158,23 @@ export function createCatbox({ home = homeDir(), dataDir = home, selfDir = here,
     onCorrupt: ({ moved, why }) => void Promise.resolve().then(() => alerts.report({ key: `tokens-db:${moved}`, title: '用量库坏了，已重建', text: `Token 用量库读不了（${why}），坏的那份挪到了 ${moved}，已经建了新的，各家 Agent 日志还在的用量会重新数回来；更早的可以从快照备份里找回（snapshot.mjs restore）。跟用户说一声。` })).catch(() => {}) });
   const files = createFiles({ tree, roots: filesRoot ? { catbox: filesRoot } : {}, code: { catbox: selfDir }, home, chatsDir: topChats });
   const cluster = createCluster({ tree, selfDir, waits: () => [...Object.values(liveTests() || {}).map(r => r?.chat), ...relay.relays().filter(r => r.callback && r.status === 'run').map(r => r.from)].filter(Boolean), ...clusterOptions, sessions: async () => { const r = await chat.term('sessions').catch(() => null); const j = r?.ok ? await r.json().catch(() => null) : null; return Array.isArray(j?.sessions) ? j.sessions : []; } });
-  const procs = createProcs({ home, tree, canStart: !process.env.CATBOX_STAGING || process.env.CATBOX_PROCS === '1', busy: () => busyTalks(), onChange: info => events.emit('procs', info || {}) });
+  let crashGuard = null;
+  const procs = createProcs({
+    home, tree, canStart: !process.env.CATBOX_STAGING || process.env.CATBOX_PROCS === '1', busy: () => busyTalks(),
+    onChange: info => events.emit('procs', info || {}),
+    onCrash: async ({ owner, name, port, code, signal }) => {
+      if (!crashGuard) return;
+      const kind = `svc:${owner}/${name}`;
+      const detail = port ? `托管服务「${name}」（端口 ${port}）意外退出` : `托管服务「${name}」意外退出`;
+      const rec = await crashGuard.record(kind, { detail, code, signal });
+      let restarted = false;
+      if (rec.shouldRestart) {
+        try { await procs.start(owner, name); restarted = true; } catch { /* 启动失败照样派查 */ }
+      }
+      const logTail = await procs.tail(owner, name, 1500).catch(() => '');
+      await crashGuard.report({ kind, label: `服务「${name}」`, to: owner, detail, code, signal, logTail, restarted, counted: rec });
+    },
+  });
   const inventory = createInventory({ home, tree, toolsDir, codeDir: selfDir === here ? selfDir : '', onChange: () => events.emit('inventory') });
   const tools = createTools({ toolsDir, home, templatesDir: tplDir, templateManifest: id => skills.templateManifest(id), nodes: () => tree.nodes(), onChange: () => events.emit('tools'), ...toolsOptions });
   const devices = createDevices({ file: path.join(home, 'devices.json'), onChange: () => { events.emit('devices'); onDevices(); }, onCode: () => onDevices() });
@@ -220,6 +241,7 @@ export function createCatbox({ home = homeDir(), dataDir = home, selfDir = here,
     logFor: async () => null,
   };
   const alerts = createAlerts({ home, chat, ...(process.env.CATBOX_STAGING ? { notify: () => {} } : {}) });
+  crashGuard = createCrashGuard({ home, alerts });
   const schedules = createSchedules({ home, tree, chat, alerts, wake: id => procs.wakeFor(id), onChange: () => events.emit('schedules') });
   // swarm it! 新开的子对话用上级那段的 Agent 和模型（switcher 在下面才建，到用时早就有了）
   const swarmTune = async (from, to) => { const c = await switcher.current(from); if (!c?.agent) return; await talks.setAgent?.(to, c.agent); await talks.setTune?.(to, c.agent, { model: c.model, effort: c.effort }); };
@@ -238,7 +260,9 @@ export function createCatbox({ home = homeDir(), dataDir = home, selfDir = here,
       return ms.length ? ms[Math.floor(ms.length / 2)] : 0;
     } catch { return 0; }
   };
-  const waiting = createWaiting({ cluster, relay, liveTests, term, expect: tierExpect });
+  // 独享资源的锁（Windows 实机、USB 手机、模拟器）：「开发 › 资源」页看谁占着、谁在等；在等的对话算后台忙
+  const locks = createLocks({ resources: () => lockResources({ home }), onChange: () => events.emit('procs', { locks: true }) });   // 「开发」的后台、资源页都听 procs
+  const waiting = createWaiting({ cluster, relay, liveTests, term, expect: tierExpect, locks: () => locks.waits() });
   // 左栏「后台忙」的对话：看后台要读进程表和各家记录，左栏 1.5 秒取一次扛不住，所以隔 4 秒在后台算一份，左栏拿现成的
   // 读进程表偶尔会失败（机器忙）：那次用上一份进程情况，正在跑的测试、派出去的活照样算，不让「后台忙」整个空掉
   let bgBusy = new Set(), bgBusyAt = 0, bgBusyJob = null, bgNodes = [];
@@ -246,7 +270,7 @@ export function createCatbox({ home = homeDir(), dataDir = home, selfDir = here,
     if (!bgBusyJob && Date.now() - bgBusyAt > 4000) {
       bgBusyJob = cluster.snapshot('catbox')
         .then(s => { bgNodes = s.nodes; }, () => {})
-        .then(() => { bgBusy = busyInBackground(bgNodes, relay.relays(), liveTests()); })
+        .then(() => { bgBusy = busyInBackground(bgNodes, relay.relays(), liveTests(), locks.waits()); })
         .catch(() => {})
         .finally(() => { bgBusyAt = Date.now(); bgBusyJob = null; });
     }
@@ -273,7 +297,7 @@ export function createCatbox({ home = homeDir(), dataDir = home, selfDir = here,
     file: path.join(home, tier.file),
     busy: async id => { const ph = (await phases()).get(id)?.phase; return ph === 'run' || ph === 'ask' || relay.isBusy(id); },
     // 读不出后台（进程表读失败）：当它还在等，不去推它
-    waiting: async id => { const snap = await cluster.snapshot(id).catch(() => null); return !snap || waitingOf(snap.nodes, relay.relays(), id, liveTests()).length > 0; },
+    waiting: async id => { const snap = await cluster.snapshot(id).catch(() => null); return !snap || waitingOf(snap.nodes, relay.relays(), id, liveTests(), locks.waits()).length > 0; },
     limited: async id => {
       const s = (await phases()).get(id);
       if (s?.limit) return true;
@@ -297,7 +321,7 @@ export function createCatbox({ home = homeDir(), dataDir = home, selfDir = here,
       return out.pinned.length || out.hidden.length ? out : null; }),
     give: async ({ pinned = [], hidden = [] } = {}) => { for (const id of pinned) await setPin(id, true); for (const id of hidden) await setHidden(id, true); },
   };
-  const recycle = createRecycle({ dir: path.join(dataDir, 'trash'), tree, talks, marks });
+  const recycle = createRecycle({ dir: path.join(dataDir, ARCHIVED), tree, talks, marks, pull: pullFromBackup });
   if (!process.env.NODE_TEST_CONTEXT) recycle.start();
   const limits = createLimits({ chat, agents, switcher, store: talks, file: path.join(home, 'limit-waits.json') });
   switcher.bindLimits(limits);
@@ -371,7 +395,7 @@ export function createCatbox({ home = homeDir(), dataDir = home, selfDir = here,
           ...(n.chat ? { chat: true } : {}),
           tabs,
           uiStamps, app: n.app, services: n.services.length, phase,
-          ...(phase !== 'run' && bg.has(n.id) ? { bg: true } : {}),
+          ...(bg.has(n.id) ? { bg: true } : {}),
           doneAt: live.get(n.id)?.doneAt || 0, seenAt: Number(seen[n.id] || 0),
           agent: live.get(n.id)?.agent || book[n.id]?.agent || '',
           talked: !!(book[n.id]?.natives && Object.keys(book[n.id].natives).length),
@@ -404,6 +428,21 @@ export function createCatbox({ home = homeDir(), dataDir = home, selfDir = here,
       }, 300);
       return true;
     },
+    // 桌面外壳上报崩溃/非正常退出事件：记录滑动窗口并经 alerts 派给猫窝只查根因并汇报方案
+    'POST /api/system/crash': ({ send, body }) => answer(send, async () => {
+      const j = await body().catch(() => ({}));
+      return crashGuard.report({
+        kind: String(j.kind || 'app'),
+        label: String(j.label || 'CatBox 外壳'),
+        to: String(j.to || 'catbox'),
+        toName: String(j.toName || ''),
+        detail: String(j.detail || ''),
+        code: j.code ?? null,
+        signal: String(j.signal || ''),
+        logTail: String(j.logTail || ''),
+        restarted: !!j.restarted,
+      });
+    }),
     'POST /api/tree/pin': ({ send, body }) => answer(send, async () => { const j = await body(); const id = String(j.id || ''); if (!id || id === 'catbox' || !(await tree.find(id))) throw new Error('没有这个对话'); const ids = await setPin(id, !!j.on); events.emit('tree'); return { ids }; }),
     'POST /api/tree/hide': ({ send, body }) => answer(send, async () => { const j = await body(); const id = String(j.id || ''); if (!id || id === 'catbox' || !(await tree.find(id))) throw new Error('没有这个对话'); const ids = await setHidden(id, !!j.on); events.emit('tree'); return { ids }; }),
     'POST /api/chat/seen': ({ send, body }) => answer(send, async () => { const j = await body(); const seenAt = await markSeen(String(j.id || ''), Number(j.at || 0)); events.emit('tree'); return { seenAt }; }),
@@ -427,7 +466,7 @@ export function createCatbox({ home = homeDir(), dataDir = home, selfDir = here,
     { handle: ctx => uiWatch.handle({ ...ctx, send: treeAfter(ctx.send, () => true) }) },
     switcher, limits,
     { handle: ctx => recycle.handle({ ...ctx, send: treeAfter(ctx.send, () => ctx.req.method === 'POST') }) },
-    agents, procs, runs, inventory, tools, dev, connections, contextDocs, tokens, skills, compat, cluster, waiting, schedules, printer, theme,
+    agents, procs, runs, locks, inventory, tools, dev, connections, contextDocs, tokens, skills, compat, cluster, waiting, schedules, printer, theme,
   ];
   async function app(ctx) {
     const route = routes[`${ctx.req.method} ${ctx.url.pathname.replace(/^\/api\/talk(\/|$)/, '/api/chat$1')}`];
@@ -457,7 +496,7 @@ export function createCatbox({ home = homeDir(), dataDir = home, selfDir = here,
     pageHeaders: () => ({ 'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-src 'self' http://127.0.0.1:* http://localhost:* https:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" }),
   });
   // 服务关了把用量库与文件监听器也关上：Windows 上开着的库文件挪不动、删不掉
-  server.once('close', () => { tokens.close?.(); contextDocs.close?.(); inventory.close?.(); });
+  server.once('close', () => { tokens.close?.(); contextDocs.close?.(); inventory.close?.(); locks.close(); });
   return { server, site, tree, chats, talks, tokens, agents, files, procs, runs, schedules, relay, bgResume, tierWatchdogs, hotplug, uiWatch, devices, switcher, skills, connections, contextDocs };
 }
 

@@ -315,7 +315,7 @@ test('单模板规则：requires 校验、limit 限数、childrenIn 与 dirs 自
   await writeFile(path.join(home, 'roots.json'), JSON.stringify([{ id: 'media', dir: media }, { id: 'life', dir: life }]));
   const manifests = {
     media: { dir: path.join(top, 't-media'), config: { name: '自媒体', childrenIn: 'videos', suggests: ['video'], tabs: [{ id: 'live', name: '直播', url: 'http://127.0.0.1:4319/live' }] } },
-    video: { dir: path.join(top, 't-video'), config: { name: '视频', requires: 'media', dirs: ['sources', 'project'], tabs: [{ id: 'edit', name: '剪辑', url: 'http://127.0.0.1:4319/vibecut/?dir={dir}&data={data}' }] } },
+    video: { dir: path.join(top, 't-video'), config: { name: '视频', requires: ['media', 'video'], dirs: ['sources', 'project'], tabs: [{ id: 'edit', name: '剪辑', url: 'http://127.0.0.1:4319/vibecut/?dir={dir}&data={data}' }] } },
     live: { dir: path.join(top, 't-live'), config: { name: '直播', requires: 'media', limit: 1, tabs: [{ id: 'live', name: '直播', url: 'http://127.0.0.1:4319/live' }] } },
     life: { dir: path.join(top, 't-life'), config: { name: '生活', tabs: [{ id: 'tasks', name: '事项', url: 'http://127.0.0.1:4340/' }, { id: 'board', name: '看板', file: '{data}/index.html', empty: 'empty.html' }] } },
     tool: { dir: path.join(top, 't-tool'), config: { name: '工具箱', requiresTemplates: ['video'] } },
@@ -329,7 +329,7 @@ test('单模板规则：requires 校验、limit 限数、childrenIn 与 dirs 自
   await assert.rejects(tree.add({ parent: 'life', name: '缺件', template: 'broken' }), /还要装模板「gone」才能用/);
   assert.ok(await tree.add({ parent: 'life', name: '工具箱', template: 'tool' }));
   // requires 拦截：video 只能建在 media 下面
-  await assert.rejects(tree.add({ parent: 'life', name: '错放', template: 'video' }), /需要放在「自媒体」下面/);
+  await assert.rejects(tree.add({ parent: 'life', name: '错放', template: 'video' }), /需要放在「自媒体」或「视频」下面/);
   // 建在 media 下面：自动放进 videos/、建 dirs、写 chat.json、展开 {data}
   const vid = await tree.add({ parent: 'media', name: '第一条', template: 'video' });
   assert.equal(vid, 'media.第一条');
@@ -339,6 +339,11 @@ test('单模板规则：requires 校验、limit 限数、childrenIn 与 dirs 自
   assert.ok((await stat(path.join(vnode.dir, 'sources'))).isDirectory());
   assert.ok((await stat(path.join(vnode.dir, 'project'))).isDirectory());
   assert.match(vnode.tabs[0].url, new RegExp(`data=${encodeURIComponent(path.join(vnode.dir, '.catbox', 'tabs', 'edit')).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  // requires 写一组：视频下面还能再挂视频，目录建在上级视频目录里
+  const sub = await tree.add({ parent: vid, name: '下级版', template: 'video' });
+  assert.equal(sub, 'media.第一条.下级版');
+  assert.equal((await tree.find(sub)).dir, path.join(media, 'videos', '第一条', '下级版'));
+  assert.ok((await stat(path.join(media, 'videos', '第一条', '下级版', 'project'))).isDirectory());
 
   // 生成型页面 file 里的 {data} 拼进网址：各系统都是 /（Windows 上 path.join 会拼出反斜杠，网址成了 .catbox%5Ctabs）
   assert.equal((await tree.find('life')).tabs.find(t => t.id === 'board').url, '/raw/life/.catbox/tabs/board/index.html');

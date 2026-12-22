@@ -28,8 +28,15 @@ const record = !process.env.CATBOX_TEST_NO_RECORD && !picked.length;
 const started = Date.now();
 // 开跑时机器忙不忙（别的对话也在跑测试时慢一倍很平常）：算「超没超时」只看不忙时跑的
 const loadAtStart = Math.round(loadavg()[0] * 10) / 10;
-// 测的是哪份代码：开跑前记下，测试页拿它跟现在的比
-const stamp = codeStamp(plat);
+// 测试结果绑定开跑时的代码；两头的指纹一致才允许复用通过记录
+const testedCode = dir => record ? { stamp: codeStamp(dir), patch: wt ? patchStamp(dir) : '' } : {};
+function changedDuringTest(dir, before) {
+  if (!record) return false;
+  const after = testedCode(dir);
+  if (after.stamp === before.stamp && after.patch === before.patch) return false;
+  console.error('测试期间代码有变动，请对当前代码重跑');
+  return true;
+}
 // 这一轮的临时目录：测试里建的临时文件夹、无头浏览器的资料都落在这里，跑完整个删掉
 const scratch = mkdtempSync(path.join(tmpdir(), 'catbox-t-'));
 // 测试里 git 检出不改换行：Windows 上 git 默认开着 core.autocrlf，检出的文件变成 CRLF，跟 Mac 上读到的不一样（接在已有的 GIT_CONFIG_* 后面）
@@ -111,15 +118,15 @@ try {
     const t = templateTests(root).find(x => x.template === tplName);
     if (!t) { console.error(`模板 ${tplName} 没配测试（template.json 的 test）`); exitCode = 2; }
     else {
+      const before = testedCode(t.dir);
       if (record) { liveKey = `tpl:${tplName}:${pushMode ? 'push' : 'commit'}`; setLive(home, liveKey, pushMode ? t.push : t.command); }
       const r = await runTemplate(t, pushMode);
       const parsed = parseTestOutput(r.text);
       const has = parsed.pass + parsed.fail > 0;
-      const ok = r.code === 0 && (!has || parsed.ok);
+      const ok = r.code === 0 && (!has || parsed.ok) && !changedDuringTest(t.dir, before);
       exitCode = ok ? 0 : 1;
       if (record) {
-        const patch = wt ? patchStamp(t.dir) : '';
-        const entry = { at: started, stamp: codeStamp(t.dir), ...(patch ? { patch } : {}), ok, pass: has ? parsed.pass : (ok ? 1 : 0), fail: has ? parsed.fail : (ok ? 0 : 1), durationMs: r.ms, tiers: parsed.tiers, cases: parsed.cases, ...(pushMode ? { tier: 'push' } : {}), platform: process.platform };
+        const entry = { at: started, ...before, ok, pass: has ? parsed.pass : (ok ? 1 : 0), fail: has ? parsed.fail : (ok ? 0 : 1), durationMs: r.ms, tiers: parsed.tiers, cases: parsed.cases, ...(pushMode ? { tier: 'push' } : {}), platform: process.platform };
         if (wt) { if (ok) savePendingRun(home, t.file, entry); }
         else {
           mkdirSync(path.join(home, 'dev-tests'), { recursive: true });
@@ -141,6 +148,7 @@ try {
     const all = parseMany(rs), pass = all.pass, failed = all.cases.filter(c => !c.ok).map(c => c.name);
     console.log(`\n推送档自动测试：${rs.length} 个文件，过了 ${pass}，没过 ${failed.length}${failed.length ? `：\n  ${failed.join('\n  ')}` : ''}`);
   } else {
+    const before = testedCode(plat);
     // 1. 核心那批：计时。一次 node --test 一起跑，上次慢的排前面先开跑
     if (record) { liveKey = 'commit'; setLive(home, liveKey, '核心那批'); }
     const core = await nodeTest(orderByDuration(commit, readDurations(home)));
@@ -156,17 +164,15 @@ try {
     }
     const extraParsed = extraRs ? parseMany(extraRs) : null;
     const extra = extraRs && { ms: extraRs.ms };
-    const ok = coreParsed.fail === 0 && coreParsed.pass > 0 && (!extraParsed || extraParsed.fail === 0);
+    const ok = coreParsed.fail === 0 && coreParsed.pass > 0 && (!extraParsed || extraParsed.fail === 0) && !changedDuringTest(plat, before);
     exitCode = ok ? 0 : 1;
     const failedNames = [...coreParsed.cases, ...(extraParsed?.cases || [])].filter(c => !c.ok).map(c => c.name);
     console.log(`\n提交档：过了 ${coreParsed.pass + (extraParsed?.pass || 0)}，没过 ${failedNames.length}${failedNames.length ? `：\n  ${failedNames.join('\n  ')}` : ''}`);
     if (record) {
       saveDurations(home, { ...msOf(coreRs), ...(extraRs ? msOf(extraRs) : {}) }, [...commit, ...push]);
-      const patch = wt ? patchStamp(plat) : '';
       const entry = {
         at: started,
-        stamp,
-        ...(patch ? { patch } : {}),
+        ...before,
         ok,
         pass: coreParsed.pass + (extraParsed?.pass || 0),
         fail: coreParsed.fail + (extraParsed?.fail || 0),

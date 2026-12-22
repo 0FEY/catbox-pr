@@ -1,13 +1,17 @@
 <h1><img src="platform/web/logo.svg" width="48" align="center" alt=""> CatBox</h1>
 
+**CatBox: build your own AI workspace.**
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png">
   <img alt="CatBox: a trip chat with its itinerary page" src="docs/images/hero.png">
 </picture>
 
-**One agent to rule 'em all.** Switch seamlessly between Antigravity, Claude Code, Codex, or any ACP agent anytime, on desktop or mobile. Free and open source (MIT), no registration required, and you are in total control. Works on macOS and Windows (Linux runs in the browser).
+- **Switch agents anytime**: Antigravity, Claude Code, Codex or any ACP agent, right in the same chat. The new one picks up where the last left off.
+- **Everything can be customized**: every chat can grow its own UI, and you can even change CatBox itself from a chat.
+- **See everything**: what the agent is doing, what it changed, what's running in the background and how much quota is left — all on screen.
 
-**CatBox is built on the idea that chat is software.** You define what CatBox does: every conversation with AI is its own app, and you can even modify CatBox itself right inside a chat.
+Free and open source (MIT), no registration, works on macOS and Windows (Linux runs in the browser), and connects from your phone.
 
 ## Quick start
 

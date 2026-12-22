@@ -30,11 +30,13 @@ export async function busyAtUrl(url, get = fetch) {
   return !!(j && (j.live === true || j.busy === true));
 }
 
-export function createProcs({ home, tree, shell = shellArgv(), onChange = null, now = Date.now, busy = async () => new Set(), fetchImpl = fetch,
+export function createProcs({ home, tree, shell = shellArgv(), onChange = null, onCrash = null, now = Date.now, busy = async () => new Set(), fetchImpl = fetch,
   listeners = listenersDefault, links = tcpLinks, rows = processRows, isUp = listening, born = startedAt, canStart = true }) {
   const book = path.join(home, 'procs.json'), logs = path.join(home, 'logs');
   const keyOf = (owner, name) => `${owner}/${name}`;
   const logOf = key => path.join(logs, `${key.replace(/[^\p{L}\p{N}_.-]+/gu, '_')}.log`);
+  // 主动停掉（手动停、闲置休眠、重启）时放进集合，退出回调里不当作异常崩溃
+  const expectStop = new Set();
   // 串行读写 procs.json，防止并发 start/stop 互相覆盖
   let bookLock = Promise.resolve();
   const withBook = fn => {
@@ -88,7 +90,12 @@ export function createProcs({ home, tree, shell = shellArgv(), onChange = null, 
       }
       child.on('error', () => onChange?.({ owner, name }));
       child.unref();
-      child.once('exit', () => onChange?.({ owner, name }));
+      child.once('exit', (code, signal) => {
+        onChange?.({ owner, name });
+        if (onCrash && !expectStop.has(key) && !held.has(key) && (code !== 0 || signal)) {
+          Promise.resolve(onCrash({ owner, name, port: Number(s.port) || 0, code, signal })).catch(() => {});
+        }
+      });
       // 端口也记下：收工时连端口上在听的一起收（脚本自己脱离了也逃不掉）
       pids[key] = { pid: child.pid, at: Date.now(), command: s.command, ...(s.port ? { port: Number(s.port) } : {}) };
       return true;
@@ -192,18 +199,53 @@ export function createProcs({ home, tree, shell = shellArgv(), onChange = null, 
     if (!canStart) throw new Error('试用版不停模板服务');
     const key = keyOf(owner, name);
     if (hold) held.add(key);
+    expectStop.add(key);
     const kill = async p => {
       killTree(p, 'SIGTERM');
       for (let i = 0; i < 20 && alive(p); i++) await sleep(150);
       if (alive(p)) killTree(p, 'SIGKILL');
     };
-    await withBook(async pids => {
-      const entry = pids[key], pid = Number(entry?.pid) || 0;
-      if (sameProc(entry)) await kill(pid);
-      else { const s = await spec(owner, name); if (s?.port) for (const p of await portPids(s.port)) await kill(p); }
-      delete pids[key];
-    });
+    try {
+      await withBook(async pids => {
+        const entry = pids[key], pid = Number(entry?.pid) || 0;
+        if (sameProc(entry)) await kill(pid);
+        else { const s = await spec(owner, name); if (s?.port) for (const p of await portPids(s.port)) await kill(p); }
+        delete pids[key];
+      });
+    } finally {
+      expectStop.delete(key);
+    }
     onChange?.({ owner, name });
+  }
+  // 重启某个受管服务：可传 { port } 或 { owner, name }；先按 procs.json 与监听端口精确停掉再起，绝不误杀连着它的客户端进程。
+  // 所属对话的 busy 地址说在忙（如直播、导出）时默认拒绝，传 force: true 才强行重启
+  async function restart({ owner = '', name = '', port = 0, wait = 15000, force = false } = {}) {
+    if (!canStart) throw new Error('试用版不重启模板服务');
+    const all = await tree.nodes();
+    const p = Number(port) || 0;
+    let target = null;
+    for (const n of all) {
+      if (owner && n.id !== owner) continue;
+      for (const s of n.services) {
+        if (!s.command) continue;
+        if ((p && Number(s.port) === p) || (name && s.name === name)) { target = { node: n, s }; break; }
+      }
+      if (target) break;
+    }
+    if (!target) throw new Error('找不到对应的平台托管服务');
+    if (!force && target.node.busy && await busyAtUrl(target.node.busy, fetchImpl)) {
+      throw new Error(`「${target.node.name}」正在忙（如直播或导出），已拒绝重启；确认要强行重启请加 force`);
+    }
+    const { node, s } = target;
+    await stop(node.id, s.name, { hold: false });
+    await start(node.id, s.name);
+    let up = s.port ? await isUp(s.port) : true;
+    if (s.port && wait > 0) {
+      for (const end = Date.now() + Math.min(Number(wait) || 0, 30000); !up && Date.now() < end; up = await isUp(s.port)) await sleep(200);
+    }
+    if (s.port) touch(s.port);
+    onChange?.({ owner: node.id, name: s.name });
+    return { ok: true, owner: node.id, name: s.name, port: Number(s.port) || 0, up };
   }
   // 日志最后一段
   async function tail(owner, name, max = 20000) {
@@ -224,7 +266,12 @@ export function createProcs({ home, tree, shell = shellArgv(), onChange = null, 
       try { await (url.pathname.endsWith('start') ? start : stop)(String(j.owner || ''), String(j.name || '')); send(200, {}); } catch (e) { send(400, { error: String(e.message || e).slice(0, 200) }); }
       return true;
     }
+    if (req.method === 'POST' && url.pathname === '/api/procs/restart') {
+      const j = await body();
+      try { send(200, await restart({ owner: String(j.owner || ''), name: String(j.name || ''), port: j.port, wait: j.wait ?? 15000, force: !!j.force })); } catch (e) { send(400, { error: String(e.message || e).slice(0, 200) }); }
+      return true;
+    }
     return false;
   }
-  return { list, start, stop, wake, wakeFor, touch, tick, tail, quitCheck, handle };
+  return { list, start, stop, restart, wake, wakeFor, touch, tick, tail, quitCheck, handle };
 }

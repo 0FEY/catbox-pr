@@ -16,7 +16,7 @@ const ICON = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect wi
 test('新建对话框：空白最前，再是专属这个上级的（suggests 先），最后是通用的；每项有图标', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
   const top = await mkdtemp(path.join(tmpdir(), 'catbox-newchat-'));
   const home = path.join(top, 'home'), tpls = path.join(top, 'templates'), media = path.join(top, 'media');
-  const t = { media: { name: '自媒体', suggests: ['vibecut'], childrenIn: 'videos' }, vibecut: { name: '剪辑', requires: 'media' }, live: { name: '直播', requires: 'media', limit: 1 }, life: { name: '生活' }, trip: { name: '旅游' }, kid: { name: '小孩学习', requires: 'life' } };
+  const t = { media: { name: '自媒体', suggests: ['vibecut'], childrenIn: 'videos' }, vibecut: { name: '剪辑', requires: ['media', 'vibecut'] }, live: { name: '直播', requires: 'media', limit: 1 }, life: { name: '生活' }, trip: { name: '旅游' }, kid: { name: '小孩学习', requires: 'life' } };
   for (const [id, cfg] of Object.entries(t)) {
     await mkdir(path.join(tpls, id), { recursive: true });
     await writeFile(path.join(tpls, id, 'template.json'), JSON.stringify({ ...cfg, icon: 'icon.svg', tabs: [{ id: 'a', name: '页面', url: 'http://127.0.0.1:1/' }] }));
@@ -55,6 +55,14 @@ test('新建对话框：空白最前，再是专属这个上级的（suggests �
     await page.fill('#ask-name', '第一期');
     await page.click('#ask-yes');
     await page.waitForFunction(() => !document.getElementById('ask').open);
+    // requires 写一组：剪辑下面还能再建剪辑，排在专属这一组；直播只认自媒体，不出现
+    await page.waitForSelector('.node[data-id="media.第一期"]', { state: 'attached' });
+    await page.click('.addroot');
+    await page.waitForSelector('#ask[open]:not(:has(.cb-loading))');
+    await page.selectOption('#ask-in', 'media.第一期');
+    await page.click('#ask-tpl-btn');
+    assert.deepEqual(await page.$$eval('#ask-tpl-list > *', els => els.map(e => (e.classList.contains('tplsep') ? '|' : e.querySelector('.tplname').textContent))), ['空白对话', '|', '剪辑', '|', '旅游', '生活', '自媒体']);
+    await page.click('#ask-no');
     await page.click('.addroot');
     await page.waitForSelector('#ask[open]:not(:has(.cb-loading))');
     assert.equal(await page.$eval('#ask-in', s => s.value), '', '点底部「+ 新对话」默认放在最上层，不跟着当前选中的子对话');

@@ -13,7 +13,7 @@ const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const browser = await openBrowser();
 test.after(() => browser?.close());
 
-test('右栏页面：露出来的收到 on: true，切走的收到 on: false，变了才发', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+test('右栏页面：露出来的收到 on: true，切走的、手机上划出屏幕的收到 on: false，变了才发', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
   const top = await mkdtemp(path.join(tmpdir(), 'catbox-shown-'));
   const home = path.join(top, 'home'), proj = path.join(top, 'p');
   await mkdir(home, { recursive: true }); await mkdir(path.join(proj, '.catbox'), { recursive: true });
@@ -26,7 +26,8 @@ test('右栏页面：露出来的收到 on: true，切走的收到 on: false，�
   const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), agentOptions: { models: async () => ({}) } });
   await new Promise(r => box.server.listen(0, '127.0.0.1', r));
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-  const until = async (which, want) => { let g; for (let i = 0; i < 80; i++) { g = await page.evaluate(w => new Promise(done => { const f = [...document.querySelectorAll('#views iframe')].find(x => (x.getAttribute('src') || '').includes(w)); if (!f) return done(null); const h = e => { if (e.data?.k === w) { removeEventListener('message', h); done(e.data.v); } }; addEventListener('message', h); f.contentWindow.postMessage('x', '*'); setTimeout(() => done('none'), 200); }), which); if (JSON.stringify(g) === JSON.stringify(want)) return g; } return g; };
+  const read = which => page.evaluate(w => new Promise(done => { const f = [...document.querySelectorAll('#views iframe')].find(x => (x.getAttribute('src') || '').includes(w)); if (!f) return done(null); const h = e => { if (e.data?.k === w) { removeEventListener('message', h); done(e.data.v); } }; addEventListener('message', h); f.contentWindow.postMessage('x', '*'); setTimeout(() => done('none'), 200); }), which);
+  const until = async (which, want) => { let g; for (let i = 0; i < 80; i++) { g = await read(which); if (JSON.stringify(g) === JSON.stringify(want)) return g; } return g; };
   try {
     await page.goto(`http://127.0.0.1:${box.server.address().port}/`);
     await page.click('.node[data-id="p"] button.name');
@@ -37,6 +38,15 @@ test('右栏页面：露出来的收到 on: true，切走的收到 on: false，�
     // 再让外壳检查一遍（它每 250 毫秒、切到前台时都会查）：没变就不该再发
     await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
     assert.deepEqual(await until('/b', [true]), [true], '没变不重复发');
+    // 手机布局：划到对话那一栏，右栏页面只是挪出屏幕，也要收到 on: false；划回来收到 on: true（缩窗口时可能多报一两次，只看最近一次）
+    const last = async (which, want) => { let g; for (const end = Date.now() + 8000; Date.now() < end && (g = await read(which))?.at?.(-1) !== want;); return g?.at?.(-1); };
+    await page.setViewportSize({ width: 390, height: 800 });
+    await page.click('#mtop .mtop-tabs button[data-pane="right"]');
+    assert.equal(await last('/b', true), true, '手机上右栏露着');
+    await page.click('#mtop .mtop-tabs button[data-pane="mid"]');
+    assert.equal(await last('/b', false), false, '划到对话栏收到 on: false');
+    await page.click('#mtop .mtop-tabs button[data-pane="right"]');
+    assert.equal(await last('/b', true), true, '划回来收到 on: true');
   } finally {
     await page.close(); box.server.closeAllConnections?.(); box.server.close(); site.close();
     await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

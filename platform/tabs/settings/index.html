@@ -15,7 +15,7 @@
     <button type="button" role="tab" data-tab="general" aria-selected="true">通用</button>
     <button type="button" role="tab" data-tab="agent" aria-selected="false">Agent</button>
     <button type="button" role="tab" data-tab="conn" aria-selected="false">连接</button>
-    <button type="button" role="tab" data-tab="data" aria-selected="false">数据</button>
+    <button type="button" role="tab" data-tab="data" aria-selected="false">备份</button>
   </nav>
   <div id="pane-general" class="pane">
     <div class="pref-row">
@@ -34,8 +34,13 @@
     <section><h2>生图模型</h2><div id="image-models" class="agents"></div></section>
   </div>
   <div id="pane-data" class="pane" hidden>
-    <p class="bk-note">本地需要备份的数据</p>
+    <div id="bk-head" class="bk-head"><div class="cb-loading inline"></div></div>
     <div id="bk-stats" class="bk-stats"></div>
+    <section id="bk-trend" class="bk-chart" hidden></section>
+    <section id="bk-adds" class="bk-chart" hidden></section>
+    <section id="bk-snaps" hidden></section>
+    <section id="bk-scope"></section>
+    <h2 class="bk-local-title">本地要备份的数据</h2>
     <div id="bk-groups" class="bk-groups"></div>
   </div>
   <div id="pane-conn" class="pane" hidden>

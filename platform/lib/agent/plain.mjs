@@ -10,14 +10,18 @@ export function whenText(ms, now = Date.now()) {
   return `${d.getMonth() + 1}月${d.getDate()}日 ${t}`;
 }
 
+// 会话/轨迹在底层 Agent 端已不存在或过期（Claude / Codex / Antigravity ACP 等）；启动期和发话期共用
+export const SESSION_LOST = /no conversation found|(?:session|trajectory|thread|conversation)[^\n]{0,40}not found|could not find (?:session|trajectory|thread|conversation)/i;
+
 const KINDS = [
   ['limit', /usage limit|hit your ([\w-]+ ){0,3}limit|limit reached|quota|resource_?exhausted|out of credits|credit balance|insufficient_quota|usageLimitExceeded/i],
   ['auth', /\b401\b|unauthori[sz]ed|not logged in|log ?in (again|required)|please (run )?\/?login|invalid (api )?key|authentication|oauth token|token (has )?expired|session expired|sign in/i],
   ['model', /model[^.\n]{0,40}(not (found|available|supported)|does not exist|unsupported|no access|not allowed)|(invalid|unknown|unsupported) model|model_not_found/i],
+  ['lost', SESSION_LOST],
   ['busy', /\b(429|529|503)\b|rate.?limit|too many requests|overloaded|server (is )?busy|capacity/i],
   ['net', /ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|socket hang up|fetch failed|network (error|is unreachable)/i],
 ];
-const SAY = { limit: '额度用完了', auth: '登录过期了，需要重新登录', model: '这个模型用不了，换一个', busy: '服务太忙，稍后再试', net: '网络断了' };
+const SAY = { limit: '额度用完了', auth: '登录过期了，需要重新登录', model: '这个模型用不了，换一个', lost: '原来那段对话找不到了，请重试或重开对话', busy: '服务太忙，稍后再试', net: '网络断了' };
 
 export const errorKind = raw => KINDS.find(([, re]) => re.test(String(raw || '')))?.[0] || '';
 

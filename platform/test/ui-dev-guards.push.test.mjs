@@ -66,9 +66,9 @@ test('猫窝直属子对话定时按子对话名分组 + 后台页并发重画�
     assert.equal(todoPosts, 1, `慢网连点待办删除应只发 1 次 POST，实际 ${todoPosts}`);
     await page.unroute('**/api/dev/todos');
 
-    // 3. 后台页并发重画不叠出双份服务列表
+    // 3. 资源页并发重画不叠出双份服务列表
     // 开发页只有套在外壳的框里才听 BroadcastChannel 的推送，所以照外壳的样子把它套进同源的一层框
-    await page.route(`${base}/__wrap.html`, route => route.fulfill({ contentType: 'text/html', body: `<iframe src="/raw/catbox/tabs/dev/index.html?id=catbox&view=procs" style="width:880px;height:760px"></iframe>` }));
+    await page.route(`${base}/__wrap.html`, route => route.fulfill({ contentType: 'text/html', body: `<iframe src="/raw/catbox/tabs/dev/index.html?id=catbox#res" style="width:880px;height:760px"></iframe>` }));
     let procsAsked = 0;
     page.on('request', r => { if (new URL(r.url()).pathname === '/api/procs') procsAsked++; });
     await page.goto(`${base}/__wrap.html`);
@@ -89,7 +89,7 @@ test('猫窝直属子对话定时按子对话名分组 + 后台页并发重画�
     await dev.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
     assert.equal(procsAsked, asked + 2, `两条推送应合成两次重画（${procsAsked - asked} 次）`);
     const afterCount = await dev.locator('.svc').count();
-    assert.equal(afterCount, beforeCount, `并发 SSE procs 重画不应叠出重复服务行（${beforeCount} -> ${afterCount}）`);
+    assert.equal(afterCount, beforeCount, `并发 SSE procs 重画不应叠出重复服务行（服务在「资源」页，${beforeCount} -> ${afterCount}）`);
 
     // 4. 设置 › 连接 › 数据备份切换按钮慢网防重入：连点 3 次只发 1 次 POST
     // 三下点在同一拍里；存完会再取一遍连接（integrations），等到那次时该发的 POST 都已经数到了

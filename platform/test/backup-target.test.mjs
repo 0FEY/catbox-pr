@@ -4,12 +4,21 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { applyTarget, checkFolder, repoOf, targetStatus } from '../core/backup-target.mjs';
+import { applyTarget, belongsToBackupRepo, checkFolder, repoOf, targetStatus } from '../core/backup-target.mjs';
 
 const fakeSchedules = () => {
   const rows = [];
   return { rows, list: async () => rows, save: async (owner, t) => { const i = rows.findIndex(x => x.id === t.id); if (i < 0) rows.push({ owner, ...t }); else rows[i] = { owner, ...t }; } };
 };
+
+test('备份记录只显示当前仓库的记录，旧格式按选定时间兼容', () => {
+  const at = '2026-01-01T00:00:00Z', ms = Date.parse(at);
+  assert.equal(belongsToBackupRepo({ at, repository: 'A' }, 'A', ms + 1), true);
+  assert.equal(belongsToBackupRepo({ at, repository: 'A' }, 'B', ms - 1), false);
+  assert.equal(belongsToBackupRepo({ at, repository: 'A' }, '', ms - 1), false);
+  assert.equal(belongsToBackupRepo({ at }, 'A', ms - 1), true);
+  assert.equal(belongsToBackupRepo({ at }, 'A', ms + 1), false);
+});
 
 test('备份地方：文件夹选得不对的当场说', async () => {
   const top = mkdtempSync(path.join(tmpdir(), 'bk-target-'));

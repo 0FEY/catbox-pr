@@ -7,6 +7,8 @@
 //   snapshot.mjs drill                               恢复演练：抽查一部分数据，再挑一个目录恢复到临时目录核对（每月）
 //   snapshot.mjs list                                列出所有快照
 //   snapshot.mjs restore <目标目录> [--at "2026-12-16 14:00"] [路径…]   把那个时间以前最近一张（不写就是最新一张）恢复到目标目录
+//   snapshot.mjs pull <目标目录> <候选路径…>          按顺序找第一个在快照里出现过的目录，从最近一张有它的快照里把它的内容恢复成目标目录（归档里「从备份取回」用）
+//   snapshot.mjs stats                               重算备份统计（拍快照和清理后自动算），写进个人数据目录的 backup-stats.json，「设置 › 备份」画图用
 //
 // 仓库密码固定写在这里、也写在 Drive 的说明里：这份备份防的是硬盘坏、误删、丢电脑，不防 Google 账号本身，
 // 好处是换电脑只要 Google 账号就能恢复，不会因为忘了密码整份备份打不开。
@@ -16,9 +18,9 @@ import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, w
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { excludeArgs, keepArgs, keepCopies, pickSnapshot, restoreKeeps, snapshotPaths } from '../core/snapshot-plan.mjs';
+import { excludeArgs, keepArgs, keepCopies, pickSnapshot, restoreKeeps, snapshotPaths, thinHistory } from '../core/snapshot-plan.mjs';
 import { findCommand, withPath } from '../lib/os.mjs';
-import { readTarget, repoOf } from '../core/backup-target.mjs';
+import { belongsToBackupRepo, readTarget, repoOf, targetFile } from '../core/backup-target.mjs';
 
 const self = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const root = path.resolve(process.env.CATBOX_ROOT || path.dirname(self));
@@ -32,13 +34,14 @@ const target = (await readTarget(dataDir)) || { kind: 'drive' };
 const REPO = process.env.CATBOX_SNAPSHOT_REPO || repoOf(target);
 const PASSWORD = process.env.CATBOX_SNAPSHOT_PASSWORD || 'catbox';
 const statusFile = path.join(home, 'snapshot-status.json');
+const statsFile = path.join(dataDir, 'backup-stats.json');
 const [op = 'backup', ...rest] = process.argv.slice(2);
 if (op === '--help' || op === '-h' || op === 'help' || rest.includes('--help') || rest.includes('-h')) {
-  console.log('用法：node platform/bin/snapshot.mjs [backup | prune | drill | list | restore <目标目录> | find <模式…> | scrub <模式…>]');
+  console.log('用法：node platform/bin/snapshot.mjs [backup | prune | drill | list | stats | restore <目标目录> | pull <目标目录> <候选路径…> | find <模式…> | scrub <模式…>]');
   process.exit(0);
 }
-if (!['backup', 'prune', 'drill', 'list', 'restore', 'find', 'scrub'].includes(op)) {
-  console.error(`不认得「${op}」：backup / prune / drill / list / restore / find / scrub`);
+if (!['backup', 'prune', 'drill', 'list', 'stats', 'restore', 'pull', 'find', 'scrub'].includes(op)) {
+  console.error(`不认得「${op}」：backup / prune / drill / list / stats / restore / pull / find / scrub`);
   process.exit(2);
 }
 
@@ -46,7 +49,7 @@ const fail = (msg, code = 1) => { console.error(msg); record(op, { ok: false, er
 function record(name, entry) {
   let all = {};
   try { all = JSON.parse(readFileSync(statusFile, 'utf8')); } catch { /* 第一次 */ }
-  all[name] = { at: new Date().toISOString(), ...entry };
+  all[name] = { at: new Date().toISOString(), repository: REPO, ...entry };
   try { writeFileSync(statusFile, `${JSON.stringify(all, null, 2)}\n`); } catch { /* 记不下不影响 */ }
 }
 
@@ -76,7 +79,10 @@ const opts = rclone ? ['-o', `rclone.program=${rclone}`] : [];
 const r = (args, { json = false, quiet = false, again = null } = {}) => {
   // again：上一回已经跑过、失败了的结果，直接拿它报错，不再跑一遍
   const p = again || spawnSync(restic, [...opts, ...args, ...(json ? ['--json'] : [])], { env: runEnv, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
-  if (p.status !== 0 && !quiet) fail(`restic ${args[0]} 出错了：${(p.stderr || p.stdout || '').trim().split('\n').slice(-3).join(' / ').slice(0, 400)}`);
+  if (p.status !== 0 && !quiet) {
+    const detail = p.stderr || p.stdout || p.error?.message || p.signal || '';
+    throw new Error(`restic ${args[0]} 出错了：${detail.trim().split('\n').slice(-3).join(' / ').slice(0, 400)}`);
+  }
   return p;
 };
 const lines = s => String(s || '').split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
@@ -101,77 +107,143 @@ const rLocked = args => {
   unlockStale();
   return r(args);
 };
+// 备份统计：仓库占多大、留着哪几张快照（每张多少文件、多大、新传了多少）、占用随时间怎么涨（history 每次记一笔，一周以前的每天只留最后一笔）
+// 统计没算成不影响拍快照本身
+function writeStats({ optional = false } = {}) {
+  try {
+    const list = snapshots().sort((a, b) => +new Date(a.time) - +new Date(b.time));
+    const raw = JSON.parse(r(['stats', '--mode', 'raw-data'], { json: true }).stdout || '{}');
+    const old = (() => { try { return JSON.parse(readFileSync(statsFile, 'utf8')); } catch { return {}; } })();
+    const selectedAt = statSync(targetFile(dataDir), { throwIfNoEntry: false })?.mtimeMs || 0;
+    const prior = belongsToBackupRepo(old, REPO, selectedAt) && Array.isArray(old.history) ? old.history : [];
+    const latest = list.at(-1)?.summary || {};
+    const point = { at: new Date().toISOString(), size: raw.total_size || 0, local: latest.total_bytes_processed || 0 };
+    const history = thinHistory([...prior, point]);
+    const out = {
+      at: point.at,
+      repository: REPO,
+      repo: { size: raw.total_size || 0, raw: raw.total_uncompressed_size || 0, count: list.length },
+      snapshots: list.map(s => ({ time: s.time, id: s.short_id, files: s.summary?.total_files_processed ?? null, bytes: s.summary?.total_bytes_processed ?? null, added: s.summary?.data_added_packed ?? s.summary?.data_added ?? null })),
+      history,
+    };
+    writeFileSync(statsFile, `${JSON.stringify(out)}\n`);
+    return out;
+  } catch (e) {
+    const error = new Error(`备份统计没算成：${e.message || e}`);
+    if (!optional) throw error;
+    console.error(error.message);
+    return null;
+  }
+}
 const ensureRepo = () => { if (r(['cat', 'config'], { quiet: true }).status !== 0) { r(['init']); console.log(`新建了快照仓库：${REPO}`); } };
 
-if (op === 'backup') {
-  ensureRepo();
-  unlockStale();
-  await keepCopies({ chatsDir: process.env.CATBOX_CHATS || path.join(root, 'chats'), templatesDir: process.env.CATBOX_TEMPLATES || path.join(root, 'templates') });
-  const paths = snapshotPaths({ root, home: userHome });
-  const p = r(['backup', '--retry-lock', RETRY, '--host', 'catbox', '--tag', 'catbox', ...excludeArgs(root), ...paths], { json: true });
-  const s = lines(p.stdout).find(x => x.message_type === 'summary') || {};
-  const summary = `拍了快照 ${String(s.snapshot_id || '').slice(0, 8)}：${s.total_files_processed ?? '?'} 个文件，新的 ${s.files_new ?? 0}、改了 ${s.files_changed ?? 0}，上传 ${mb(s.data_added_packed ?? s.data_added)}`;
-  record('backup', { ok: true, summary, id: s.snapshot_id || '' });
-  console.log(summary);
-} else if (op === 'prune') {
-  ensureRepo();
-  unlockStale();
-  rLocked(['forget', '--retry-lock', RETRY, '--group-by', 'host', '--prune', ...keepArgs()]);
-  const summary = `按保留规则清理完了，还剩 ${snapshots().length} 张快照`;
-  record('prune', { ok: true, summary });
-  console.log(summary);
-} else if (op === 'drill') {
-  // 抽查二十分之一的数据块（每次换一批），再把猫窝的个人数据从最新一张里恢复出来，和快照里记的文件数、大小对一遍
-  r(['check', '--read-data-subset', `${1 + new Date().getMonth() % 20}/20`]);
-  const last = pickSnapshot(snapshots());
-  if (!last) fail('恢复演练：仓库里还没有快照');
-  const normRest = p => String(p || '').replace(/^([A-Za-z]):/, '/$1').replace(/\\/g, '/').replace(/\/+$/, '');
-  const want = [path.join(root, 'chats', '猫窝', '.catbox'), root].find(p => last.paths.some(x => normRest(p).startsWith(normRest(x))) && existsSync(p)) || last.paths[0];
-  const wantPosix = normRest(want);
-  const listed = lines(r(['ls', '--long', '--recursive', last.id, want], { json: true }).stdout).filter(x => x.type === 'file' && (normRest(x.path) === wantPosix || normRest(x.path).startsWith(`${wantPosix}/`)));
-  if (!listed.length) fail(`恢复演练：快照里找不到 ${want} 下的文件`);   // 不在下面的 try 里：直接 throw 会带堆栈退出、也不记进 snapshot-status.json
-  const tmp = mkdtempSync(path.join(tmpdir(), 'catbox-drill-'));
-  try {
-    r(['restore', last.id, '--target', tmp, '--include', want]);
-    let n = 0, size = 0;
-    const walk = d => { for (const e of readdirSync(d, { withFileTypes: true })) { const f = path.join(d, e.name); if (e.isDirectory()) walk(f); else if (e.isFile()) { n++; size += statSync(f).size; } } };
-    const got = path.join(tmp, ...wantPosix.split('/').filter(Boolean));
-    if (existsSync(got)) walk(got);
-    const wantSize = listed.reduce((a, x) => a + (x.size || 0), 0);
-    if (n !== listed.length || size !== wantSize) throw new Error(`恢复演练对不上：快照里 ${listed.length} 个文件 ${mb(wantSize)}，恢复出来 ${n} 个 ${mb(size)}`);
-    const summary = `恢复演练通过：抽查了一部分数据块，从 ${last.time.slice(0, 16).replace('T', ' ')} 那张恢复出 ${n} 个文件（${mb(size)}），和快照里记的一致`;
-    record('drill', { ok: true, summary });
+async function runCommand() {
+  if (op === 'backup') {
+    ensureRepo();
+    unlockStale();
+    await keepCopies({ chatsDir: process.env.CATBOX_CHATS || path.join(root, 'chats'), templatesDir: process.env.CATBOX_TEMPLATES || path.join(root, 'templates') });
+    const paths = snapshotPaths({ root, home: userHome });
+    const p = r(['backup', '--retry-lock', RETRY, '--host', 'catbox', '--tag', 'catbox', ...excludeArgs(root), ...paths], { json: true });
+    const s = lines(p.stdout).find(x => x.message_type === 'summary') || {};
+    const summary = `拍了快照 ${String(s.snapshot_id || '').slice(0, 8)}：${s.total_files_processed ?? '?'} 个文件，新的 ${s.files_new ?? 0}、改了 ${s.files_changed ?? 0}，上传 ${mb(s.data_added_packed ?? s.data_added)}`;
+    record('backup', { ok: true, summary, id: s.snapshot_id || '' });
     console.log(summary);
-  } catch (e) {
+    writeStats({ optional: true });
+  } else if (op === 'prune') {
+    ensureRepo();
+    unlockStale();
+    rLocked(['forget', '--retry-lock', RETRY, '--group-by', 'host', '--prune', ...keepArgs()]);
+    const stats = writeStats({ optional: true });
+    const summary = stats ? `按保留规则清理完了，还剩 ${stats.repo.count} 张快照` : '按保留规则清理完了';
+    record('prune', { ok: true, summary });
+    console.log(summary);
+  } else if (op === 'drill') {
+    // 抽查二十分之一的数据块（每次换一批），再把猫窝的个人数据从最新一张里恢复出来，和快照里记的文件数、大小对一遍
+    r(['check', '--read-data-subset', `${1 + new Date().getMonth() % 20}/20`]);
+    const last = pickSnapshot(snapshots());
+    if (!last) fail('恢复演练：仓库里还没有快照');
+    const normRest = p => String(p || '').replace(/^([A-Za-z]):/, '/$1').replace(/\\/g, '/').replace(/\/+$/, '');
+    const want = [path.join(root, 'chats', '猫窝', '.catbox'), root].find(p => last.paths.some(x => normRest(p).startsWith(normRest(x))) && existsSync(p)) || last.paths[0];
+    const wantPosix = normRest(want);
+    const listed = lines(r(['ls', '--long', '--recursive', last.id, want], { json: true }).stdout).filter(x => x.type === 'file' && (normRest(x.path) === wantPosix || normRest(x.path).startsWith(`${wantPosix}/`)));
+    if (!listed.length) fail(`恢复演练：快照里找不到 ${want} 下的文件`);   // 不在下面的 try 里：直接 throw 会带堆栈退出、也不记进 snapshot-status.json
+    const tmp = mkdtempSync(path.join(tmpdir(), 'catbox-drill-'));
+    try {
+      r(['restore', last.id, '--target', tmp, '--include', want]);
+      let n = 0, size = 0;
+      const walk = d => { for (const e of readdirSync(d, { withFileTypes: true })) { const f = path.join(d, e.name); if (e.isDirectory()) walk(f); else if (e.isFile()) { n++; size += statSync(f).size; } } };
+      const got = path.join(tmp, ...wantPosix.split('/').filter(Boolean));
+      if (existsSync(got)) walk(got);
+      const wantSize = listed.reduce((a, x) => a + (x.size || 0), 0);
+      if (n !== listed.length || size !== wantSize) throw new Error(`恢复演练对不上：快照里 ${listed.length} 个文件 ${mb(wantSize)}，恢复出来 ${n} 个 ${mb(size)}`);
+      const summary = `恢复演练通过：抽查了一部分数据块，从 ${last.time.slice(0, 16).replace('T', ' ')} 那张恢复出 ${n} 个文件（${mb(size)}），和快照里记的一致`;
+      record('drill', { ok: true, summary });
+      console.log(summary);
+    } finally { rmSync(tmp, { recursive: true, force: true }); }
+  } else if (op === 'list') {
+    for (const s of snapshots()) console.log(`${s.short_id}  ${new Date(s.time).toLocaleString('zh-CN', { hour12: false })}  ${s.paths.length} 个路径`);
+  } else if (op === 'restore') {
+    const atI = rest.indexOf('--at'), at = atI >= 0 ? rest[atI + 1] : null;
+    const args = rest.filter((_, i) => i !== atI && i !== atI + 1 || atI < 0);
+    const [target, ...only] = args;
+    if (!target) fail('用法：snapshot.mjs restore <目标目录> [--at "YYYY-MM-DD HH:mm"] [路径…]');
+    const s = pickSnapshot(snapshots(), at ? at.replace(' ', 'T') : null);
+    if (!s) fail(at ? `${at} 以前没有快照` : '仓库里还没有快照');
+    r(['restore', s.id, '--target', path.resolve(target), ...only.flatMap(p => ['--include', path.resolve(p)])]);
+    for (const p of restoreKeeps(path.resolve(target))) console.log(`拷回 ${p}`);
+    console.log(`恢复好了：${new Date(s.time).toLocaleString('zh-CN', { hour12: false })} 那张（${s.short_id}）→ ${path.resolve(target)}（里面按原来的绝对路径摆）`);
+  } else if (op === 'stats') {
+    ensureRepo();
+    const st = writeStats();
+    console.log(`仓库 ${mb(st.repo.size)}（原始 ${mb(st.repo.raw)}），${st.repo.count} 张快照`);
+  } else if (op === 'pull') {
+    // 候选路径按顺序试：快照里出现过它（是个目录）的最近一张，把它的内容恢复成目标目录；先恢复到旁边的临时目录，齐了再换名，半路断了不留半截
+    const flagAt = rest.indexOf('--original-before');
+    const [target, ...cands] = flagAt < 0 ? rest : rest.slice(0, flagAt);
+    const original = flagAt < 0 ? '' : rest[flagAt + 2];
+    const originalBefore = flagAt < 0 ? 0 : Number(rest[flagAt + 1]);
+    if (!target || (!cands.length && !original)) fail('用法：snapshot.mjs pull <目标目录> <候选路径…>');
+    const dest = path.resolve(target);
+    if (existsSync(dest)) fail(`目标目录已经有了：${dest}`);
+    const times = new Map(snapshots().map(s => [s.id, s.time]));
+    const norm = p => String(p || '').replace(/^([A-Za-z]):/, '/$1').replace(/\\/g, '/').replace(/\/+$/, '');
+    let hit = null;
+    for (const [c, before] of [...cands.filter(Boolean).map(p => [p, Infinity]), ...(original && Number.isFinite(originalBefore) ? [[original, originalBefore]] : [])]) {
+      const want = norm(path.resolve(c));
+      const groups = JSON.parse(r(['find', '--json', want]).stdout || '[]');
+      const snaps = groups.filter(g => (g.matches || []).some(m => m.type === 'dir' && norm(m.path) === want)).map(g => g.snapshot).filter(id => Date.parse(times.get(id)) <= before);
+      snaps.sort((a, b) => +new Date(times.get(b)) - +new Date(times.get(a)));
+      if (snaps.length) { hit = { id: snaps[0], time: times.get(snaps[0]), path: want }; break; }
+    }
+    if (!hit) fail('所有快照里都找不到这段对话的目录');
+    const tmp = `${dest}.pulling-${process.pid}`;
     rmSync(tmp, { recursive: true, force: true });
-    fail(e.message || String(e));
-  } finally { rmSync(tmp, { recursive: true, force: true }); }
-} else if (op === 'list') {
-  for (const s of snapshots()) console.log(`${s.short_id}  ${new Date(s.time).toLocaleString('zh-CN', { hour12: false })}  ${s.paths.length} 个路径`);
-} else if (op === 'restore') {
-  const atI = rest.indexOf('--at'), at = atI >= 0 ? rest[atI + 1] : null;
-  const args = rest.filter((_, i) => i !== atI && i !== atI + 1 || atI < 0);
-  const [target, ...only] = args;
-  if (!target) fail('用法：snapshot.mjs restore <目标目录> [--at "YYYY-MM-DD HH:mm"] [路径…]');
-  const s = pickSnapshot(snapshots(), at ? at.replace(' ', 'T') : null);
-  if (!s) fail(at ? `${at} 以前没有快照` : '仓库里还没有快照');
-  r(['restore', s.id, '--target', path.resolve(target), ...only.flatMap(p => ['--include', path.resolve(p)])]);
-  for (const p of restoreKeeps(path.resolve(target))) console.log(`拷回 ${p}`);
-  console.log(`恢复好了：${new Date(s.time).toLocaleString('zh-CN', { hour12: false })} 那张（${s.short_id}）→ ${path.resolve(target)}（里面按原来的绝对路径摆）`);
-} else if (op === 'find') {
-  // 历史快照里有没有这类文件：snapshot.mjs find <文件名模式>…（restic 的通配，如 '*.key' 'drive-token.json'）
-  if (!rest.length) fail('用法：snapshot.mjs find <文件名模式>…');
-  const hits = new Map();
-  for (const g of JSON.parse(r(['find', '--json', ...rest]).stdout || '[]')) for (const m of g.matches || []) hits.set(m.path, (hits.get(m.path) || 0) + 1);
-  for (const [p, n] of [...hits].sort()) console.log(`${p}\t在 ${n} 张快照里`);
-  console.log(`共 ${hits.size} 个路径`);
-} else if (op === 'scrub') {
-  // 从所有快照里剔掉一类文件（钥匙这类本不该备的）：snapshot.mjs scrub <排除模式>…，改写后删掉旧快照并清理，删了就找不回
-  if (!rest.length) fail('用法：snapshot.mjs scrub <排除模式>…');
-  unlockStale();
-  rLocked(['rewrite', '--forget', '--retry-lock', RETRY, ...rest.flatMap(p => ['--exclude', p])]);
-  r(['prune', '--retry-lock', RETRY]);
-  const summary = `从所有快照里剔掉了：${rest.join('、')}；还剩 ${snapshots().length} 张快照`;
-  record('scrub', { ok: true, summary });
-  console.log(summary);
-} else fail(`不认得「${op}」：backup / prune / drill / list / restore / find / scrub`);
+    try {
+      r(['restore', `${hit.id}:${hit.path}`, '--target', tmp]);
+      restoreKeeps(tmp);
+      const { renameSync, mkdirSync } = await import('node:fs');
+      mkdirSync(path.dirname(dest), { recursive: true });
+      renameSync(tmp, dest);
+    } finally { rmSync(tmp, { recursive: true, force: true }); }
+    console.log(JSON.stringify({ ok: true, at: hit.time, from: hit.path, to: dest }));
+  } else if (op === 'find') {
+    // 历史快照里有没有这类文件：snapshot.mjs find <文件名模式>…（restic 的通配，如 '*.key' 'drive-token.json'）
+    if (!rest.length) fail('用法：snapshot.mjs find <文件名模式>…');
+    const hits = new Map();
+    for (const g of JSON.parse(r(['find', '--json', ...rest]).stdout || '[]')) for (const m of g.matches || []) hits.set(m.path, (hits.get(m.path) || 0) + 1);
+    for (const [p, n] of [...hits].sort()) console.log(`${p}\t在 ${n} 张快照里`);
+    console.log(`共 ${hits.size} 个路径`);
+  } else if (op === 'scrub') {
+    // 从所有快照里剔掉一类文件（钥匙这类本不该备的）：snapshot.mjs scrub <排除模式>…，改写后删掉旧快照并清理，删了就找不回
+    if (!rest.length) fail('用法：snapshot.mjs scrub <排除模式>…');
+    unlockStale();
+    rLocked(['rewrite', '--forget', '--retry-lock', RETRY, ...rest.flatMap(p => ['--exclude', p])]);
+    r(['prune', '--retry-lock', RETRY]);
+    const summary = `从所有快照里剔掉了：${rest.join('、')}；还剩 ${snapshots().length} 张快照`;
+    record('scrub', { ok: true, summary });
+    console.log(summary);
+  } else fail(`不认得「${op}」：backup / prune / drill / list / stats / restore / pull / find / scrub`);
+}
+
+try { await runCommand(); }
+catch (e) { fail(e.message || String(e)); }

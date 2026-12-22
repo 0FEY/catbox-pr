@@ -129,6 +129,12 @@ test('简介展示 GitHub 同款 README：猫窝与带 oss/root 或根目录 REA
     assert.equal((await fetch(`${base}/api/about/asset?id=media&path=README.zh.md`)).status, 404);
     assert.equal((await fetch(`${base}/api/about/asset?id=media&path=templates/media/icon.svg`)).status, 200, '标题图标照导出路径写，按 oss.json 换回模板的 icon.svg');
     assert.equal((await fetch(`${base}/api/about/asset?id=media&path=templates/media/template.json`)).status, 404, '换回来也只放行图片');
+    // 按导出仓库名取图（发布页预览各仓库 README）：同样只放行图片、不越界，图标按 oss.json 换回源码位置
+    assert.equal((await fetch(`${base}/api/about/asset?repo=cupcat&path=docs/images/shot.png`)).status, 200);
+    assert.equal((await fetch(`${base}/api/about/asset?repo=cupcat&path=templates/media/icon.svg`)).status, 200);
+    assert.equal((await fetch(`${base}/api/about/asset?repo=cupcat&path=../template.json`)).status, 404);
+    assert.equal((await fetch(`${base}/api/about/asset?repo=cupcat&path=templates/media/template.json`)).status, 404);
+    assert.equal((await fetch(`${base}/api/about/asset?repo=nope&path=docs/images/shot.png`)).status, 404);
     // oss.json 写坏了：当没有这份图片，不报错
     await writeFile(path.join(tripTpl, 'oss.json'), '{ 写坏了');
     assert.equal((await fetch(`${base}/api/about/asset?id=trip&path=docs/images/none.png`)).status, 404, 'oss.json 读不懂也只回没有这份图片');

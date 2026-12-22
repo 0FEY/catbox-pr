@@ -1,13 +1,17 @@
 <h1><img src="platform/web/logo.svg" width="48" align="center" alt=""> 猫窝 CatBox</h1>
 
+**猫窝：自己动手搭建你的 AI 工作台。**
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-zh-dark.png">
   <img alt="猫窝：一段旅行对话和它的行程页" src="docs/images/hero-zh.png">
 </picture>
 
-**猫窝，让你的 Gemini 和 Claude 友好相处。** 对话中可以随意切换 Antigravity、Claude Code、Codex 或任何 ACP 协议的 Agent，电脑手机都能用。免费开源（MIT）、免注册，一切由你掌控。支持 macOS 和 Windows（Linux 可在浏览器里用）。
+- **Gemini、Claude 随时切换**：Antigravity、Claude Code、Codex 或任何 ACP 协议的 Agent，同一段对话里随时换，换过去接着干。
+- **所有功能由你来定义**：每段对话都能长出自己的界面，连猫窝本身也能在对话里改。
+- **一切看得见**：Agent 在做什么、改了什么、后台挂着什么、额度还剩多少，都摆在界面上，发生的一切你都心里有数。
 
-**猫窝基于「对话即软件」的理念打造。** 猫窝的功能由你来定义，每一段和 AI 的对话都是一个软件，你甚至能在对话里直接修改猫窝本身。
+免费开源（MIT），免注册，支持 macOS 和 Windows（Linux 可在浏览器里用），手机也能连。
 
 ## 快速上手
 

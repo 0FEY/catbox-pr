@@ -30,6 +30,15 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const merge = !flags.includes('--no-merge');
 if (merge) {
   if (git('rev-parse', '--abbrev-ref', 'HEAD') !== 'main') { console.error(`${main} 现在不在 main 上，先切回去`); process.exit(1); }
+  const checkWorktree = expected => {
+    if (git('-C', wt, 'status', '--porcelain')) { console.error('工作树有未提交的改动，请提交后再合回'); process.exit(1); }
+    if (git('-C', wt, 'rev-parse', 'HEAD') !== expected || git('rev-parse', `refs/heads/${name}`) !== expected) {
+      console.error('工作树的提交已变动，请重新检查和测试后再合回');
+      process.exit(1);
+    }
+  };
+  const testedHead = git('rev-parse', `refs/heads/${name}`);
+  checkWorktree(testedHead);
   // 提交档测试：各测各的。改到 platform/ 的跑平台的，改到配了测试的模板的跑那个模板的；这份代码最近一次已经全过就不重跑，合回 main 后再入主记录
   const touched = git('diff', '--name-only', `main...${name}`).split('\n').filter(Boolean);
   const toPromote = [];
@@ -51,6 +60,7 @@ if (merge) {
         console.log(`${a.label}提交档测试：这份代码还没全过，现在跑`);
         const r = spawnSync(process.execPath, a.args, { cwd: wplat, stdio: 'inherit' });
         if (r.status !== 0) { console.error(`${a.label}提交档测试没过：先修好（是测试本身写错或不稳就修测试），再跑一次（什么都没合、没删）`); process.exit(1); }
+        checkWorktree(testedHead);
         done = findPendingRun(home, a.file, stamp, { patch }) || lastRuns(a.file)[0];
       }
       if (done?.ok && !recorded?.ok) toPromote.push({ file: a.file, dir: a.dir, entry: done, oldStamp: done.stamp, patch });
@@ -58,8 +68,9 @@ if (merge) {
       if (median > COMMIT_LIMIT_MS) console.log(`⚠️ 平台提交档核心那批最近不忙时的中位数 ${Math.round(median / 1000)} 秒，超过 ${COMMIT_LIMIT_MS / 1000} 秒：合完照规范优化到 ${COMMIT_GOAL_MS / 1000} 秒以下`);
     }
   }
-  const ffMerge = () => { git('merge', '--ff-only', name); console.log(`合回 main：${git('log', '--oneline', '-1')}`); };
-  try { ffMerge(); }
+  const ffMerge = head => { git('merge', '--ff-only', head); console.log(`合回 main：${git('log', '--oneline', '-1')}`); };
+  checkWorktree(testedHead);
+  try { ffMerge(testedHead); }
   catch (err) {
     const behind = spawnSync('git', ['-C', main, 'merge-base', '--is-ancestor', 'main', name], { stdio: 'ignore' }).status !== 0;
     if (!behind) { console.error(`合不上：${String(err.stderr || err.message || '').trim()}`); process.exit(1); }
@@ -70,7 +81,9 @@ if (merge) {
       process.exit(1);
     }
     console.log('main 上有新提交，已自动无冲突 rebase，直接合回（不重跑测试）');
-    try { ffMerge(); }
+    const rebased = git('rev-parse', `refs/heads/${name}`);
+    checkWorktree(rebased);
+    try { ffMerge(rebased); }
     catch (err2) { console.error(`自动 rebase 后仍合不上：${String(err2.stderr || err2.message || '').trim()}`); process.exit(1); }
   }
   for (const p of toPromote) {

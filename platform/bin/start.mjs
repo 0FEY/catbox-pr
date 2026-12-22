@@ -74,11 +74,20 @@ if (!VALID_CMDS.has(cmd)) {
   process.exit(2);
 }
 const markCaller = () => markRestartBy({ runDir: path.join(home, 'run'), env: process.env, cmd });
+// 通知桌面外壳看门狗这是计划内停起，避免把 start.sh main / all --wait 误判成服务异常崩溃
+const markRestarting = (ms = 60000, stopped = false) => {
+  try {
+    const dir = path.join(home, 'run');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'restarting.json'), JSON.stringify({ at: Date.now(), until: Date.now() + ms, cmd, stopped }));
+  } catch { /* ignore */ }
+};
 // 上一次退出的收工还没做完：等它做完再动，免得它把刚起的收掉
 for (let i = 0; i < 100 && await downRunning(plat); i++) await sleep(200);
 // 停、重启、收工：连模板起的按需服务、对话起的临时进程一起收（bin/down.mjs），不留在后台
 if (cmd === 'stop' || cmd === 'restart' || cmd === 'down' || cmd === 'boot') {
   await leaveTree();
+  markRestarting(60000, cmd === 'stop' || cmd === 'down');
   markCaller();
   downAll(cmd === 'stop' || cmd === 'restart');
   await stop(port); await stop(cport);
@@ -87,7 +96,7 @@ if (cmd === 'stop' || cmd === 'down') { console.log('CatBox 已停'); process.ex
 if (cmd === 'fresh') {
   if (await up(port) && await up(cport) && stale({ plat, home })) { console.error('代码比在跑的服务新，等对话空下来重启'); cmd = 'all'; } else cmd = '';
 }
-if (cmd === 'main') await stop(port);
+if (cmd === 'main') { markRestarting(); await stop(port); }
 if (cmd === 'all') {
   if (flag !== '--force' && process.env.CATBOX_FORCE !== '1') {
     const self = process.env.CATBOX_EDIT_ID || '';
@@ -100,6 +109,7 @@ if (cmd === 'all') {
     if (busy.length) { console.error(`以下对话正在运行或在后台等着，暂不重启对话服务（加 --wait 等待空闲再重启，或 --force 强制重启）：${busy.join('、')}`); process.exit(1); }
   }
   await leaveTree();
+  markRestarting();
   markCaller();
   await stop(port); await stop(cport);
 }
@@ -130,5 +140,5 @@ if (takenAfter) {
   console.error(`端口 ${port} 被${takenAfter.otherCatbox ? '另一套猫窝' : '别的程序'}占着，这一套没起来。先停掉它，或设环境变量 CATBOX_PORT（还有 CATBOX_CHAT_PORT、CATBOX_SITE_PORT）换几个没人用的端口再跑。`);
   process.exit(1);
 }
-if (await up(port) && await up(cport)) console.log(`CatBox：http://127.0.0.1:${port}/`);
+if (await up(port) && await up(cport)) { markRestarting(5000); console.log(`CatBox：http://127.0.0.1:${port}/`); }
 else { console.error(`没起来，看 ${path.join(home, 'logs')}`); process.exit(1); }

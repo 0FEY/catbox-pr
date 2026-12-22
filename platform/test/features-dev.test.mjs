@@ -34,6 +34,8 @@ test('开发数据：解析 Node 原生覆盖率、按端分类并记录 E2E 结
     'ℹ   host.mjs |  62.25 |    55.00 |   50.00 | 30-40',
     'ℹ all files  |  74.10 |    64.20 |   68.50 |',
     'ℹ end of coverage report',
+    'ℹ failing tests:',
+    '✖ iOS：断线恢复 (72ms)',
   ].join('\n');
 
   const parsed = parseTestOutput(sample);
@@ -43,6 +45,7 @@ test('开发数据：解析 Node 原生覆盖率、按端分类并记录 E2E 结
   assert.equal(parsed.tiers.mac.pass, 1);
   assert.equal(parsed.tiers.android.pass, 1);
   assert.equal(parsed.tiers.ios.fail, 1);
+  assert.equal(parsed.cases.filter(c => !c.ok).length, 1);
   assert.equal(parsed.coverage.line, 74.1);
   assert.equal(parsed.coverage.branch, 64.2);
   assert.equal(parsed.coverage.funcs, 68.5);
@@ -526,31 +529,40 @@ test('试用版、测试另起的一套不推送：跟正在用的那份共用�
   } finally { if (was == null) delete process.env.CATBOX_STAGING; else process.env.CATBOX_STAGING = was; }
 });
 
-test('推送在后台跑：配过对的手机也能推，点了马上回、推的时候 GET 看得到在推，推完记下结果并发 commits 事件；推失败把原因留着', async () => {
-  const top = await mkdtemp(path.join(tmpdir(), 'catbox-push-')), bare = path.join(top, 'remote.git'), repo = path.join(top, 'repo');
-  const git = (...a) => new Promise((res, rej) => execFile('git', a, { cwd: repo }, (e, out) => (e ? rej(e) : res(out))));
-  await mkdir(repo, { recursive: true });
-  await new Promise((res, rej) => execFile('git', ['init', '--bare', '-q', bare], e => (e ? rej(e) : res())));
-  await git('init', '-q', '-b', 'main'); await git('config', 'user.email', 't@example.com'); await git('config', 'user.name', 't'); await git('config', 'core.hooksPath', '/dev/null');
-  await writeFile(path.join(repo, 'a.txt'), '1'); await git('add', '.'); await git('commit', '-qm', 'one');
-  await git('remote', 'add', 'origin', bare); await git('push', '-q', '-u', 'origin', 'main');
-  await writeFile(path.join(repo, 'a.txt'), '2'); await git('commit', '-qam', 'two');
+test('推送交给对话来跑：发进指定对话实时看进度，对话服务未起或打不开时返回错误', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-push-'));
+  const sent = [];
   const emitted = [];
-  const dev = createDev({ home: top, selfDir: repo, tree: { nodes: async () => [] }, events: { emit: t => emitted.push(t), addWatcher: () => {} } });
-  const call = async (method, remote = false) => { let got = null; await dev.handle({ req: { method }, url: new URL('http://x/api/dev/push'), remote, send: (status, j) => { got = { status, ...j }; }, body: async () => ({}) }); return got; };
+  const chat = {
+    ensure: async id => ({ ok: true, kind: 'chat', id }),
+    term: async (ep, opts) => { sent.push({ ep, opts }); return { ok: true }; },
+  };
+  const dev = createDev({ home: top, selfDir: platRoot, tree: { nodes: async () => [] }, chat, events: { emit: t => emitted.push(t), addWatcher: () => {} } });
+  const call = async (method, body = {}, remote = false) => {
+    let got = null;
+    await dev.handle({ req: { method }, url: new URL('http://x/api/dev/push'), remote, send: (status, j) => { got = { status, ...j }; }, body: async () => body });
+    return got;
+  };
   try {
-    const r = await call('POST', true);
-    assert.equal(r.status, 200, '配过对的设备也能推');
-    assert.equal(r.running, true, '点了马上回，推送在后台');
-    let st; for (let i = 0; i < 100; i++) { st = await call('GET'); if (!st.running) break; await new Promise(x => setTimeout(x, 50)); }
-    assert.equal(st.ok, true, st.error);
-    assert.equal((await new Promise(res => execFile('git', ['--git-dir', bare, 'log', '-1', '--format=%s', 'main'], (e, out) => res(out.trim())))), 'two', '推上去了');
-    assert.ok(emitted.filter(t => t === 'commits').length >= 2, '开始和推完都发事件');
-    // 推失败：远端没了，原因留着
-    await git('remote', 'set-url', 'origin', path.join(top, 'gone.git')); await writeFile(path.join(repo, 'a.txt'), '3'); await git('commit', '-qam', 'three');
-    await call('POST');
-    for (let i = 0; i < 100; i++) { st = await call('GET'); if (!st.running) break; await new Promise(x => setTimeout(x, 50)); }
-    assert.equal(st.ok, false); assert.ok(st.error.length > 0);
+    const r = await call('POST', { id: 'catbox' }, true);
+    assert.equal(r.status, 200, '配过对的设备也能触发');
+    assert.equal(r.ok, true);
+    assert.equal(r.sent, true);
+    assert.equal(r.chat, 'catbox');
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].ep, 'agent/send');
+    assert.equal(sent[0].opts.id, 'catbox');
+    assert.match(sent[0].opts.body.text, /git push/);
+    assert.ok(emitted.includes('commits'));
+    const st = await call('GET');
+    assert.equal(st.sent, true);
+    // 对话服务未起：返回 502 错误
+    const devNoChat = createDev({ home: top, selfDir: platRoot, tree: { nodes: async () => [] } });
+    let errGot = null;
+    await devNoChat.handle({ req: { method: 'POST' }, url: new URL('http://x/api/dev/push'), send: (status, j) => { errGot = { status, ...j }; }, body: async () => ({}) });
+    assert.equal(errGot.status, 502);
+    assert.equal(errGot.ok, false);
+    assert.match(errGot.error, /对话服务没起来/);
   } finally { await rm(top, { recursive: true, force: true }); }
 });
 

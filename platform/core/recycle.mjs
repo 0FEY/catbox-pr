@@ -1,8 +1,10 @@
-// 归档（原回收站）：归档的项目（连同它的对话）先进这里，左栏底下「归档」能看、能恢复；30 天后从本地删掉，但留一条记录（gone），标「只在备份里有」，去备份里找（存在设置里选的地方）。
-// 数据目录 trash/：每删一次一个子目录（项目目录挪进去），index.json 记着删了什么、原来在哪、清单里那一条、对话记录（talks.json 里的那几条）。
-// 最上面一层的项目只从 roots.json 摘掉、目录不动（和以前一样），恢复就是放回去。
+// 归档：归档的对话（连同下级对话）先进这里，左栏底下「归档」能看、能恢复；30 天后从本地删掉，但留一条记录（gone），标「只在备份里有」，
+// 点「从备份取回」从快照里把目录取回归档（重新算 30 天），再「恢复到原处」。
+// 个人数据目录 archived/：每归档一次一个子目录 <tid>/（对话目录挪进去），index.json 记着删了什么、原来在哪、清单里那一条、对话记录（talks.json 里的那几条）。
+// 目录在哪只认 <归档目录>/<tid>/<目录名>，不认记下的绝对路径（归档目录搬过家，记下的就不对了）。
 // GET /api/trash → { days, items: [{ tid, id, name, at, until, moved, gone, from }] }
 // POST /api/trash/restore { tid } → 放回去；POST /api/trash/purge { tid } → 马上从本地删掉、留记录；已经只剩记录的再 purge 就把记录也拿掉
+// POST /api/trash/fetch { tid } → 只剩记录的从备份取回（后台跑，GET 里看 fetching / fetchError）
 import { randomBytes } from 'node:crypto';
 import { mkdir, rm } from 'node:fs/promises';
 import path from 'node:path';
@@ -11,21 +13,31 @@ import { readJson, readJsonStrict, writeJson } from '../lib/agent/jsonfile.mjs';
 export const TRASH_DAYS = 30;
 
 // marks：跟着对话走的左栏标记（隐藏、置顶）：归档时 take(ids) 拿走记在这一条里，恢复时 give(记下的) 放回去；新建的同名对话不沾旧的
-export function createRecycle({ home = '', dir = path.join(home, 'trash'), tree, talks, marks = null, days = TRASH_DAYS, now = Date.now, every = 6 * 3600e3, log = line => console.error(line) }) {
+export function createRecycle({ home = '', dir = path.join(home, 'archived'), tree, talks, marks = null, pull = null, days = TRASH_DAYS, now = Date.now, every = 6 * 3600e3, log = line => console.error(line) }) {
   const file = path.join(dir, 'index.json');
   const ttl = days * 86400e3;
   let queue = Promise.resolve(), timer = null;
   const read = async () => { const j = await readJson(file, []); return Array.isArray(j) ? j : []; };
+  const readIndex = () => readJsonStrict(file, [], { check: Array.isArray });
   // 改索引排着队来，不互相盖；索引文件损坏时拒绝覆写清空
   const change = fn => (queue = queue.catch(() => {}).then(async () => {
-    const list = await readJsonStrict(file, [], { check: Array.isArray });
+    const list = await readIndex();
     const out = await fn(list);
     await mkdir(dir, { recursive: true });
     await writeJson(file, list);
     return out;
   }));
-  // 只删自己归档目录里的东西
-  const inside = p => !!p && path.resolve(p).startsWith(path.resolve(dir) + path.sep);
+  // 归档的目录现在在哪：<归档目录>/<tid>/<原目录名>（记下的绝对路径只取目录名）
+  const here = e => (e?.trashed ? path.join(dir, e.tid, path.basename(e.trashed)) : '');
+  const jobs = new Map();
+  const active = new Set();
+  const busyMessage = '正在处理这条归档，请稍后再试';
+  async function withEntry(tid, fn) {
+    if (active.has(tid)) throw new Error(busyMessage);
+    active.add(tid);
+    try { return await fn(); }
+    finally { active.delete(tid); }
+  }
 
   async function put(id) {
     const n = (await tree.nodes()).find(x => x.id === id);
@@ -39,8 +51,8 @@ export function createRecycle({ home = '', dir = path.join(home, 'trash'), tree,
     await change(list => { list.push({ tid, id, name: n.name, at: now(), ids: res.ids, from: res.from || '', trashed: res.trashed || '', undo: res.undo || null, talks: kept, ...(marked ? { marks: marked } : {}) }); });
     return { ...res, tid };
   }
-  async function restore(tid) {
-    const list = await read(), e = list.find(x => x.tid === tid);
+  const restore = tid => withEntry(tid, async () => {
+    const list = await readIndex(), e = list.find(x => x.tid === tid);
     if (!e) throw new Error('归档里没有这一条');
     if (e.gone) throw new Error('本地已经删了，只在备份里有');
     const ids = (await tree.nodes()).map(x => x.id);
@@ -50,32 +62,59 @@ export function createRecycle({ home = '', dir = path.join(home, 'trash'), tree,
     if (upId && !ids.includes(upId)) {
       throw new Error(list.some(x => !x.gone && (x.ids || [x.id]).includes(upId)) ? '上级对话也在归档里，先恢复上级' : '上级对话已经不在了');
     }
-    await tree.restore(e);
+    await tree.restore({ ...e, trashed: here(e) });
     await talks.putBack(e.talks);
     if (e.marks) await marks?.give(e.marks).catch(() => {});
     await change(l => { const i = l.findIndex(x => x.tid === tid); if (i >= 0) l.splice(i, 1); });
-    if (inside(e.trashed)) await rm(path.join(dir, tid), { recursive: true, force: true }).catch(() => {});
+    if (e.trashed) await rm(path.join(dir, tid), { recursive: true, force: true }).catch(() => {});
     return { id: e.id, ids: e.ids };
-  }
-  // 从本地删掉：挪进来过的只留一条记录（标 gone，只在备份里有）；没挪过目录的（最上层只摘清单）或已经只剩记录的，整条拿掉
+  });
+  // 从本地删掉：挪进来过的只留一条记录（标 gone，只在备份里有；清单里那一条和左栏标记留着，取回后还能放回原处）；
+  // 没挪过目录的（外部目录或共用目录）或已经只剩记录的，整条拿掉
   const forget = (l, e) => {
     if (e.gone || !e.trashed) { l.splice(l.indexOf(e), 1); return; }
-    e.gone = now(); delete e.talks; delete e.undo; delete e.marks;
+    e.gone = now(); delete e.talks;
   };
-  async function purge(tid) {
-    const e = await change(l => { const x = l.find(y => y.tid === tid); if (x) forget(l, x); return x || null; });
+  // 从备份取回：候选路径依次是归档里现在的位置、归档目录改名前的位置、记下的位置、对话原来的位置；取回后重新算 30 天
+  const fetchBack = tid => withEntry(tid, async () => {
+    if (!pull) throw new Error('这里取不了备份');
+    const e = (await readIndex()).find(x => x.tid === tid);
     if (!e) throw new Error('归档里没有这一条');
-    await rm(path.join(dir, tid), { recursive: true, force: true }).catch(() => {});
+    if (!e.gone) throw new Error('本地还在，不用取回');
+    if (!e.trashed) throw new Error('这一条没有目录可取');
+    const base = path.basename(e.trashed), dest = here(e);
+    await rm(path.join(dir, tid), { recursive: true, force: true });
+    const originalBefore = Number.parseInt(tid.split('-')[0], 36) || e.at;
+    await pull(dest, [dest, path.join(path.dirname(dir), 'trash', tid, base), e.trashed], { original: e.from, originalBefore });
+    await change(l => { const x = l.find(y => y.tid === tid); if (x) { delete x.gone; x.at = now(); x.fetched = now(); } });
     return { ok: true };
+  });
+  function startFetch(tid) {
+    if (jobs.get(tid)?.running) return;
+    const job = { running: true, error: '' };
+    jobs.set(tid, job);
+    fetchBack(tid).then(() => jobs.delete(tid), err => { job.running = false; job.error = err.message || String(err); });
   }
+  const expired = e => !e.gone && now() - e.at > ttl;
+  const purge = (tid, { onlyExpired = false } = {}) => withEntry(tid, () => change(async list => {
+    const entry = list.find(e => e.tid === tid);
+    if (onlyExpired && (!entry || !expired(entry))) return null;
+    if (!entry) throw new Error('归档里没有这一条');
+    await rm(path.join(dir, tid), { recursive: true, force: true });
+    forget(list, entry);
+    jobs.delete(tid);
+    return { ok: true };
+  }));
   // 过期的从本地删掉，留记录
   async function sweep() {
-    const gone = await change(l => { const old = l.filter(x => !x.gone && now() - x.at > ttl); for (const x of old) forget(l, x); return old; });
-    for (const e of gone) await rm(path.join(dir, e.tid), { recursive: true, force: true }).catch(() => {});
+    const gone = [];
+    for (const e of (await readIndex()).filter(expired)) {
+      if (!active.has(e.tid) && await purge(e.tid, { onlyExpired: true })) gone.push(e);
+    }
     if (gone.length) log(`归档：过期从本地删掉 ${gone.map(x => x.name).join('、')}（只在备份里有）`);
     return gone.length;
   }
-  const items = async () => (await read()).sort((a, b) => b.at - a.at).map(e => ({ tid: e.tid, id: e.id, name: e.name, at: e.at, until: e.at + ttl, moved: !!e.trashed, gone: e.gone || 0, from: e.from || '', count: e.ids?.length || 1 }));
+  const items = async () => (await read()).sort((a, b) => b.at - a.at).map(e => ({ tid: e.tid, id: e.id, name: e.name, at: e.at, until: e.at + ttl, moved: !!e.trashed, gone: e.gone || 0, from: e.from || '', count: e.ids?.length || 1, canFetch: !!(pull && e.gone && e.trashed), ...(jobs.has(e.tid) ? { fetching: jobs.get(e.tid).running, fetchError: jobs.get(e.tid).error } : {}) }));
 
   async function handle({ req, url, send, body }) {
     const p = url.pathname;
@@ -83,11 +122,22 @@ export function createRecycle({ home = '', dir = path.join(home, 'trash'), tree,
     const fail = e => send(400, { error: e.message || String(e) });
     if (req.method === 'GET' && p === '/api/trash') { send(200, { days, items: await items() }); return true; }
     if (req.method === 'POST' && p === '/api/trash/restore') { try { send(200, await restore(String((await body()).tid || ''))); } catch (e) { fail(e); } return true; }
+    if (req.method === 'POST' && p === '/api/trash/fetch') {
+      const tid = String((await body()).tid || '');
+      const e = (await read()).find(x => x.tid === tid);
+      if (!e) { send(400, { error: '归档里没有这一条' }); return true; }
+      if (!pull) { send(400, { error: '这里取不了备份' }); return true; }
+      if (!e.gone) { send(400, { error: '本地还在，不用取回' }); return true; }
+      if (active.has(tid) && !jobs.get(tid)?.running) { send(400, { error: busyMessage }); return true; }
+      startFetch(tid);
+      send(200, { ok: true, fetching: true });
+      return true;
+    }
     if (req.method === 'POST' && p === '/api/trash/purge') { try { send(200, await purge(String((await body()).tid || ''))); } catch (e) { fail(e); } return true; }
     return false;
   }
   return {
-    put, restore, purge, sweep, items, handle, dir,
+    put, restore, purge, sweep, items, handle, dir, fetchBack,
     start() { if (!timer) { void sweep().catch(() => {}); timer = setInterval(() => void sweep().catch(() => {}), every); timer.unref?.(); } },
     stop() { clearInterval(timer); timer = null; },
   };

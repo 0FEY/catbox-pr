@@ -1,7 +1,7 @@
 // 模板与技能管理：
 //   ~/CatBox/templates/<名>/：模板（template.json + SKILL.md + 私有 skills/ + compat/），挂载到对话时把 SKILL.md 与私有技能按对话隔离软链。
 //   ~/CatBox/skills/<名>/：全局共享工具技能（必含 SKILL.md），统一同步软链到 ~/.claude/skills、~/.codex/skills、~/.gemini/skills。
-// GET /api/templates → 列出全部模板（含 requires / suggests / limit / tabs）；
+// GET /api/templates → 列出全部模板（含 requires（上级模板编号的数组）/ suggests / limit / tabs）；
 // GET /api/skills → 列出全部模板与共享技能；
 // POST /api/skills/sync → 同步共享技能软链到三家 Agent（主服务开机和技能目录变了时也自动同步）；
 // POST /api/skills/remove → 把共享技能目录挪进废纸篓并清掉三家软链。
@@ -58,6 +58,8 @@ async function dirSize(dir, depth = 0) {
   return total;
 }
 
+// 上级模板：requires 写一个编号或一组编号（几种上级都行），不写放哪都行
+export const requiresOf = cfg => normList(cfg?.requires);
 const normList = v => (Array.isArray(v) ? v : (typeof v === 'string' && v.trim() ? [v] : [])).map(s => String(s || '').trim()).filter(Boolean);
 
 export function createSkills({ skillsDir, templatesDir = '', selfDir = '', bundleDir = '', tree = null, home = homedir(), trash = path.join(homedir(), '.Trash'), onChange = () => {} }) {
@@ -194,7 +196,7 @@ export function createSkills({ skillsDir, templatesDir = '', selfDir = '', bundl
           icon: info.icon,
           dir: info.dir,
           hasSkillMd: !!md,
-          requires: typeof cfg.requires === 'string' ? cfg.requires.trim() : '',
+          requires: requiresOf(cfg),
           suggests: normList(cfg.suggests),
           requiresTemplates: normList(cfg.requiresTemplates),
           limit: Number(cfg.limit) > 0 ? Number(cfg.limit) : 0,
@@ -479,21 +481,33 @@ export function createSkills({ skillsDir, templatesDir = '', selfDir = '', bundl
     }
     return '';
   }
-  async function resolveAboutAsset(id, rel) {
-    const clean = String(rel || '').replace(/^\/+/, '');
-    if (!clean || clean.split('/').some(s => !s || s === '.' || s === '..')) return '';
-    if (!ICON_TYPES[path.extname(clean).toLowerCase()]) return '';
-    const nodes = tree ? await tree.nodes().catch(() => []) : [];
-    const n = nodes.find(x => x.id === id);
-    if (!n) return '';
-    const t = n.template ? await templateManifest(n.template) : null;
-    for (const dir of readmeDirsFor(id, t)) {
+  async function inDirs(dirs, clean) {
+    for (const dir of dirs) {
       const root = await realpath(dir).catch(() => '');
       if (!root) continue;
       const real = await realpath(path.join(root, clean)).catch(() => '');
       if (!real || !real.startsWith(root + path.sep)) continue;
       if (await stat(real).then(s => s.isFile(), () => false)) return real;
     }
+    return '';
+  }
+  // README 里的图：按对话（id）找，或按导出仓库名（repo，发布页预览各仓库 README 用）找
+  async function resolveAboutAsset(id, rel, repo = '') {
+    const clean = String(rel || '').replace(/^\/+/, '');
+    if (!clean || clean.split('/').some(s => !s || s === '.' || s === '..')) return '';
+    if (!ICON_TYPES[path.extname(clean).toLowerCase()]) return '';
+    if (repo) {
+      const dirs = await readmeDirsForRepo(repo);
+      if (!dirs.length) return '';
+      const base = dirs[1];
+      return (await inDirs(dirs, clean)) || await viaOss(base, clean, base === selfDir ? selfDir : path.dirname(base));
+    }
+    const nodes = tree ? await tree.nodes().catch(() => []) : [];
+    const n = nodes.find(x => x.id === id);
+    if (!n) return '';
+    const t = n.template ? await templateManifest(n.template) : null;
+    const hit = await inDirs(readmeDirsFor(id, t), clean);
+    if (hit) return hit;
     // README 里的路径照导出后的仓库写（图标这类只放一份的素材直接指过去）：在源码里看时按 oss.json 换回源码里的位置
     const ossDir = id === 'catbox' ? selfDir : t?.dir;
     return ossDir ? await viaOss(ossDir, clean, id === 'catbox' ? selfDir : (templatesDir || path.dirname(ossDir))) : '';
@@ -514,8 +528,8 @@ export function createSkills({ skillsDir, templatesDir = '', selfDir = '', bundl
     for (const e of tplDir ? await readdir(tplDir, { withFileTypes: true }).catch(() => []) : []) {
       if (e.name.startsWith('.') || !ID_OK.test(e.name) || !(e.isDirectory() || e.isSymbolicLink())) continue;
       const x = await templateManifest(e.name).catch(() => null);
-      const req = String(x?.config?.requires || '');
-      if (!x?.config || (all ? req : !tid || req !== tid)) continue;
+      const req = requiresOf(x?.config);
+      if (!x?.config || (all ? req.length : !tid || !req.includes(tid))) continue;
       subs.push({ id: x.id, name: String(x.config.name || x.id), icon: x.icon || '', tabs: (Array.isArray(x.config.tabs) ? x.config.tabs : []).filter(y => y?.name).map(y => String(y.name)) });
     }
     subs.sort((a, b) => a.name.localeCompare(b.name, 'zh', { numeric: true }));
@@ -612,7 +626,7 @@ export function createSkills({ skillsDir, templatesDir = '', selfDir = '', bundl
       return true;
     }
     if (req.method === 'GET' && p === '/api/about/asset') {
-      const file = await resolveAboutAsset(String(url.searchParams.get('id') || 'catbox'), String(url.searchParams.get('path') || ''));
+      const file = await resolveAboutAsset(String(url.searchParams.get('id') || 'catbox'), String(url.searchParams.get('path') || ''), String(url.searchParams.get('repo') || ''));
       if (!file) { send(404, { error: '没有这份图片' }); return true; }
       const buf = await readFile(file).catch(() => null);
       if (!buf) { send(404, { error: '没有这份图片' }); return true; }

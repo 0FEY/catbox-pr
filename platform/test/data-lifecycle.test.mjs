@@ -63,8 +63,8 @@ test('数据：关键状态文件（devices/chats/recycle/google-auth/theme）�
     await assert.rejects(() => chats.setAgent('demo', 'codex'), { code: 'ECORRUPT' });
     assert.equal(await readFile(chatFile, 'utf8'), broken);
 
-    // trash/index.json（启动 sweep 绝不覆写损坏索引）
-    const trashDir = path.join(dir, 'trash');
+    // archived/index.json（启动 sweep 绝不覆写损坏索引）
+    const trashDir = path.join(dir, 'archived');
     await mkdir(trashDir, { recursive: true });
     const trashFile = path.join(trashDir, 'index.json');
     await writeFile(trashFile, broken);

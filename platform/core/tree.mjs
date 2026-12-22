@@ -2,7 +2,7 @@
 // 一段对话只来自一个模板（templates/<名>/template.json），页（tabs）和服务（services）跟着模板走、固定不拼：
 //   tabs: [{ id?, name, url 或 file, empty?, keep?, mobile? }]
 //   services: [{ name, command?, cwd?, port, idle?, auto? }]（有 command 和 port 默认按需起停，闲 idle 分钟睡）
-//   requires: 需要的上级模板编号（不写放哪都行）
+//   requires: 需要的上级模板编号，或几种上级都行时写一组（不写放哪都行）
 //   requiresTemplates: 代码里要用到的别的模板编号（没装齐就不能用这个模板建对话）
 //   suggests: 推荐的下级模板编号（排在「+ 新对话」最前面）
 //   childrenIn: 下级对话建在哪个子目录（如自媒体的 videos）
@@ -21,6 +21,7 @@ import { readJson, writeJson } from '../lib/agent/jsonfile.mjs';
 import { execShell } from '../lib/os.mjs';
 import { backupSkipsName } from './snapshot-plan.mjs';
 import { ensureChatAgents } from './chat-agents.mjs';
+import { requiresOf } from './skills.mjs';
 
 const PART = /^[\p{L}\p{N}_-]{1,60}$/u;
 // 左栏图标动法（iconMotion）：不写 = wobble；写预设名（wobble / bounce / tilt / none）；或分层 { layers: [{ src }, { src, motion, origin?, clip? }] }
@@ -333,12 +334,11 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
       tplCfg = info?.config || null;
       // 没有这个模板（拼错、删了）：不悄悄建成空对话
       if (!info && skills.templateManifest) throw new Error('没有这个模板');
-      if (tplCfg?.requires) {
-        const req = String(tplCfg.requires).trim();
-        if (!p || p.template !== req) {
-          const reqInfo = await skills.templateManifest?.(req).catch(() => null);
-          throw new Error(`模板「${tplCfg.name || tplId}」需要放在「${reqInfo?.config?.name || req}」下面`);
-        }
+      const reqs = requiresOf(tplCfg);
+      if (reqs.length && (!p || !reqs.includes(p.template))) {
+        const names = [];
+        for (const r of reqs) names.push((await skills.templateManifest?.(r).catch(() => null))?.config?.name || r);
+        throw new Error(`模板「${tplCfg.name || tplId}」需要放在「${names.join('」或「')}」下面`);
       }
       // 代码要用别的模板（如引用它的程序）：那个模板没装就建不了，不然建出来的对话页面起不来
       const need = Array.isArray(tplCfg?.requiresTemplates) ? tplCfg.requiresTemplates.map(String) : [];

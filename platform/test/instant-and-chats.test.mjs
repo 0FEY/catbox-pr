@@ -1,7 +1,7 @@
 // 对话秒开缓存、后台预热排队、目录搬家自动续接与换 Agent 交接链路测试
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createTerm } from '../lib/term/service.mjs';
@@ -326,7 +326,7 @@ test('earlier()：Codex 会话匹配中文空格目录并按日期倒序命中�
   assert.equal(got?.native, '22222222-2222-2222-2222-222222222222');
 });
 
-test('换 Agent 交接（switch.mjs）：Claude → Codex 写交接稿并停放原会话，换回 Claude 接回原段', async () => {
+test('换 Agent 交接（switch.mjs）：Claude → Codex 写交接稿，换回 Claude 不复接旧会话而是在当前目录新开一段并带完整往来', async () => {
   const top = await mkdtemp(path.join(tmpdir(), 'catbox-switch-')), home = path.join(top, 'home');
   const self = path.join(top, 'self'), proj = path.join(top, 'proj'), handoffs = path.join(home, 'handoffs');
   await mkdir(home, { recursive: true }); await mkdir(self, { recursive: true }); await mkdir(proj, { recursive: true });
@@ -364,18 +364,32 @@ test('换 Agent 交接（switch.mjs）：Claude → Codex 写交接稿并停放�
   assert.deepEqual(r1, { agent: 'codex', moved: true });
   assert.deepEqual(opened, ['proj']);
   const park1 = await talks.parkedOf('proj');
-  assert.equal(park1.parked.claude.id, 'cccccccc-1111');
+  assert.deepEqual(park1.parked, {}, '跨 Agent 切换不再停放旧会话');
   assert.equal(park1.trail.length, 1);
   const handoffBody = await readFile(park1.trail[0].file, 'utf8');
   assert.match(handoffBody, /把登录修一下/);
   assert.match(handoffBody, /auth\.mjs/);
 
-  // Codex 记下新会话编号后再换回 Claude，应该 resume 原停放的 cccccccc-1111
+  // Codex 记下新会话编号后再换回 Claude：不再复接旧的 cccccccc-1111，在当前目录新开一段并带上完整往来
   await talks.setNative('proj', 'codex', 'dddddddd-2222', proj);
   items.push({ k: 'me', text: '顺手补了单测', at: Date.now() + 1000 });
   const r2 = await sw.move('proj', 'claude');
   assert.deepEqual(r2, { agent: 'claude', moved: true });
-  assert.equal((await talks.resolve('proj')).spec.resume, 'cccccccc-1111');
+  const resolved = await talks.resolve('proj');
+  assert.notEqual(resolved.spec.resume, 'cccccccc-1111', '不再复接旧停放会话');
+  assert.ok(resolved.spec.resume, '为新开一段分配了全新会话编号');
+  assert.equal(resolved.spec.clearedAt, 0, '换回先前用过的 Agent 时仍可向前翻历史');
+  const park2 = await talks.parkedOf('proj');
+  const handoffBody2 = await readFile(park2.trail.at(-1).file, 'utf8');
+  assert.match(handoffBody2, /把登录修一下/, '新交接稿包含完整近期往来');
+  assert.match(handoffBody2, /顺手补了单测/);
+});
+
+test('旧的清空记录仍能挡住旧消息，之后归档的会话编号不改变清空时间', async () => {
+  const { clearedOf } = await import('../core/chats.mjs');
+  const past = [{ at: 100, trail: [] }, { at: 200, natives: { codex: 'old-codex' } }];
+  assert.equal(clearedOf({ past }), 100);
+  assert.equal(clearedOf({ past, clearedAt: 150 }), 150);
 });
 
 test('在跑的这一轮记下开始时间（刷新页面计时接着数）；停下时再按一次直接收掉', async t => {
@@ -497,4 +511,122 @@ test('接不上原来那段：一句都没说过的不提「接不上」；说�
   };
   assert.deepEqual(await notes([]), [], '没说过话：不提');
   assert.ok((await notes([{ k: 'me', text: '你好', at: 1 }])).some(t => /接不上/.test(t)), '说过话：照样提');
+});
+
+test('发话期会话/轨迹失效（如 ACP session/load 乐观成功、session/prompt 才报 trajectory not found）：自动清旧编号、新开一段、带摘要重发，不露原始错误', async () => {
+  const boots = [], sent = [], natives = [];
+  const driver = (opts, emit) => {
+    const id = opts.resume || 'fresh-new-0001';
+    boots.push(opts.resume || '');
+    return {
+      kind: 'acp',
+      id: () => id,
+      async start() { if (!opts.resume) emit({ t: 'id', id }); },
+      async history() { return []; },
+      send(text) {
+        sent.push({ id, text });
+        emit({ t: 'turn', phase: 'run' });
+        if (opts.resume) {
+          queueMicrotask(() => emit({ t: 'turn', phase: 'error', error: `Failed to send user message: not_found: trajectory not found: ${opts.resume}: not found` }));
+        } else {
+          queueMicrotask(() => { emit({ t: 'ai', text: '已在新会话里接上继续做' }); emit({ t: 'turn', phase: 'done' }); });
+        }
+      },
+      interrupt() {}, close() {},
+    };
+  };
+  const earlier = [
+    { k: 'me', text: '之前做的事', at: 1 },
+    { k: 'ai', text: '之前做到这里了', at: 2 },
+  ];
+  const s = createSession({
+    id: 'media.demo',
+    agent: 'antigravity',
+    options: { cwd: '/tmp', resume: '052e4b48-dead', earlier, handoff: '先读交接稿 /tmp/h.md' },
+    drivers: { antigravity: driver },
+    onNative: n => natives.push(n),
+    log: () => {},
+  });
+  await s.start();
+  s.send('接着刚才没做完的事继续做');
+  await until(() => s.phase === 'done', '自动新开并收到新会话回复');
+  assert.deepEqual(boots, ['052e4b48-dead', ''], '先尝试旧编号，失效后自动以空 resume 新开');
+  assert.deepEqual(natives, ['', 'fresh-new-0001'], '先清掉旧编号，再记下新编号');
+  assert.equal(sent.length, 2, '原句自动重发给新会话');
+  assert.equal(sent[1].id, 'fresh-new-0001');
+  assert.match(sent[1].text, /先读交接稿 \/tmp\/h\.md/, '保留交接稿');
+  assert.match(sent[1].text, /之前做到这里了/, '附上本地最近往来摘要');
+  assert.equal(sent[1].text.match(/接着刚才没做完的事继续做/g)?.length, 1, '刚发的那句不重复拼两遍');
+  const notes = s.snapshot().items.filter(x => x.k === 'note').map(x => x.text);
+  assert.ok(notes.some(t => /已失效.*自动新开/.test(t)), '给用户温和中文提示');
+  assert.ok(!notes.some(t => /trajectory not found|Failed to send/i.test(t)), '不暴露原始英文报错');
+  assert.ok(s.snapshot().items.some(x => x.k === 'ai' && x.text === '已在新会话里接上继续做'));
+  s.close({ persist: false });
+});
+
+test('发话期会话失效防死循环：新开后仍报 trajectory not found 时最多重试一次，并转成中文提示', async () => {
+  let bootCount = 0;
+  const driver = (opts, emit) => {
+    bootCount++;
+    return {
+      kind: 'acp',
+      id: () => opts.resume || `new-${bootCount}`,
+      async start() {},
+      async history() { return []; },
+      send() {
+        emit({ t: 'turn', phase: 'run' });
+        queueMicrotask(() => emit({ t: 'turn', phase: 'error', error: 'Failed to send user message: not_found: trajectory not found: x: not found' }));
+      },
+      interrupt() {}, close() {},
+    };
+  };
+  const s = createSession({ id: 'x', agent: 'antigravity', options: { cwd: '/tmp', resume: 'dead-1' }, drivers: { antigravity: driver }, log: () => {} });
+  await s.start();
+  s.send('你好');
+  await until(() => s.phase === 'error', '重试一次仍失败后停在 error');
+  assert.equal(bootCount, 2, '只自动恢复一次，不死循环');
+  const notes = s.snapshot().items.filter(x => x.k === 'note').map(x => x.text);
+  assert.ok(!notes.some(t => /trajectory not found|Failed to send/i.test(t)), '兜底也不露原始英文错');
+  assert.ok(notes.some(t => /找不到了/.test(t)), '翻译成中文提示');
+  s.close({ persist: false });
+});
+
+test('发话期不把工具报错 ENOENT 误判成会话丢失', async () => {
+  let bootCount = 0;
+  const driver = (opts, emit) => {
+    bootCount++;
+    return {
+      kind: 'acp',
+      id: () => 'live-1',
+      async start() {},
+      async history() { return []; },
+      send() {
+        emit({ t: 'turn', phase: 'run' });
+        queueMicrotask(() => emit({ t: 'turn', phase: 'error', error: 'ENOENT: no such file or directory, open /tmp/missing.txt' }));
+      },
+      interrupt() {}, close() {},
+    };
+  };
+  const s = createSession({ id: 'x', agent: 'antigravity', options: { cwd: '/tmp', resume: 'live-1' }, drivers: { antigravity: driver }, log: () => {} });
+  await s.start();
+  s.send('读个文件');
+  await until(() => s.phase === 'error', '按普通出错结束');
+  assert.equal(bootCount, 1, '没有误触发会话重开');
+  s.close({ persist: false });
+});
+
+test('setNative 清空失效会话编号时同步清掉同编号的停放记录（parked）', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-park-lost-')), home = path.join(top, 'home'), self = path.join(top, 'self'), dir = path.join(top, 'proj');
+  await mkdir(home, { recursive: true }); await mkdir(self, { recursive: true }); await mkdir(dir, { recursive: true });
+  await writeFile(path.join(home, 'roots.json'), JSON.stringify([{ id: 'proj', dir }]));
+  const tree = createTree({ home, self: { id: 'catbox', dir: self, name: '平台' } });
+  const fakeAgents = { shell: async want => ({ id: want || 'antigravity', tune: {}, start: 'agy', resume: '' }) };
+  const file = path.join(home, 'talks.json');
+  await writeFile(file, JSON.stringify({ proj: { agent: 'antigravity', natives: { antigravity: 'dead-1111' }, parked: { antigravity: { id: 'dead-1111', at: 1 } } } }));
+  const talks = createTalks({ file, tree, agents: fakeAgents });
+  assert.equal(await talks.setNative('proj', 'antigravity', ''), true);
+  const park = await talks.parkedOf('proj');
+  assert.equal(park.parked?.antigravity, undefined, '失效的停放编号已清掉');
+  assert.equal((await talks.resolve('proj')).spec.resume, undefined, '不会再拿失效编号去 resume');
+  await rm(top, { recursive: true, force: true });
 });

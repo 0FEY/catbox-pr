@@ -57,7 +57,7 @@ try {
     dir: appDir, name: 'CatBox', executableName: 'CatBox', platform: 'win32', arch: 'x64', out: path.join(tmp, 'out'), overwrite: true, prune: true, quiet: true,
     icon: path.join(tmp, 'icon.ico'), appVersion: '0.2.1', appCopyright: 'CatBox contributors',
     win32metadata: { CompanyName: 'CatBox', FileDescription: 'CatBox', ProductName: 'CatBox', InternalName: 'CatBox', OriginalFilename: 'CatBox.exe' },
-    extraResource: [...(cross ? [] : [path.join(tmp, 'repo.json')]), path.join(tmp, 'icon.png')],
+    extraResource: [...(cross ? [] : [path.join(tmp, 'repo.json')]), path.join(tmp, 'icon.png'), path.join(tmp, 'icon.ico')],
     ignore: [/^\/node_modules\/\.cache/, /^\/node_modules\/\.package-lock\.json$/, /^\/\.gitignore$/, /^\/icon-render\.mjs$/],
   });
   if (cross) {

@@ -34,12 +34,13 @@ import javax.net.ssl.X509TrustManager;
 // 把页面里的图片、下载链接存到手机：图片进相册「Pictures/CatBox」，别的文件进「下载」。
 // 配过对的那台电脑：带上 WebView 里的登录凭据，局域网自签证书只认配对时记下的指纹；别的地址照系统证书、不带凭据。
 final class Saver {
+  // data: 地址整个在内存里，最多这么大；网上下的边下边写，不限
   static final long MAX = 200L * 1024 * 1024;
 
   static boolean zh() { return Locale.getDefault().getLanguage().startsWith("zh"); }
   static String t(String zh, String en) { return zh() ? zh : en; }
 
-  static final class Saved { final String name; final boolean image; Saved(String n, boolean i) { name = n; image = i; } }
+  static final class Saved { final String name; final boolean image, video; Saved(String n, boolean i, boolean v) { name = n; image = i; video = v; } }
 
   // data: 地址里不是 base64 的那种：按百分号逐字节解。「+」照原样（URLDecoder 会把它当成空格），%FF 这类不成 UTF-8 的字节也原样保留
   static byte[] percentBytes(String s) {
@@ -56,9 +57,12 @@ final class Saver {
     return out.toByteArray();
   }
 
-  // ours：这个地址是不是配过对的那台电脑（同源才带凭据、才认指纹）
+  // ours：这个地址是不是配过对的那台电脑（同源才带凭据、才认指纹）。
+  // 图片进相册「Pictures/CatBox」，视频进相册「Movies/CatBox」（发布用的 App 都从相册里挑视频），别的进「下载」；网上下的边下边写，不整个读进内存，大视频也存得下
   static Saved save(Context ctx, String url, String mime, String disposition, boolean ours, String pin) throws Exception {
-    byte[] data;
+    byte[] data = null;
+    InputStream in = null;
+    HttpURLConnection c = null;
     String type = mime == null ? "" : mime;
     if (url.startsWith("data:")) {
       int comma = url.indexOf(',');
@@ -66,58 +70,55 @@ final class Saver {
       String head = url.substring(5, comma), body = url.substring(comma + 1);
       if (type.isEmpty()) type = head.split(";")[0];
       data = head.endsWith(";base64") ? Base64.decode(body, Base64.DEFAULT) : percentBytes(body);
+      if (data.length > MAX) throw new IllegalStateException("too large");
     } else if (url.startsWith("https://") || url.startsWith("http://")) {
-      HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+      c = (HttpURLConnection) new URL(url).openConnection();
       c.setConnectTimeout(15000);
-      c.setReadTimeout(60000);
+      c.setReadTimeout(120000);
       if (ours) {
         String cookie = CookieManager.getInstance().getCookie(url);
         if (cookie != null) c.setRequestProperty("Cookie", cookie);
         if (c instanceof HttpsURLConnection && pin != null && !pin.isEmpty()) pinned((HttpsURLConnection) c, pin);
       }
       int code = c.getResponseCode();
-      if (code < 200 || code >= 300) throw new IllegalStateException("HTTP " + code);
+      if (code < 200 || code >= 300) { c.disconnect(); throw new IllegalStateException("HTTP " + code); }
       if (type.isEmpty() && c.getContentType() != null) type = c.getContentType().split(";")[0].trim();
       if (disposition == null || disposition.isEmpty()) disposition = c.getHeaderField("Content-Disposition");
-      try (InputStream in = c.getInputStream()) { data = readAll(in); }
-      finally { c.disconnect(); }
+      in = c.getInputStream();
     } else {
       throw new IllegalArgumentException("unsupported url");
     }
-    if (type.isEmpty()) type = "application/octet-stream";
-    String name = URLUtil.guessFileName(url.startsWith("data:") ? "" : url, disposition, type);
-    if (name == null || name.isEmpty() || name.equals("downloadfile.bin")) {
-      String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(type);
-      name = "catbox-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date()) + (ext != null ? "." + ext : "");
+    try {
+      if (type.isEmpty()) type = "application/octet-stream";
+      String name = URLUtil.guessFileName(url.startsWith("data:") ? "" : url, disposition, type);
+      if (name == null || name.isEmpty() || name.equals("downloadfile.bin")) {
+        String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(type);
+        name = "catbox-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date()) + (ext != null ? "." + ext : "");
+      }
+      boolean image = type.startsWith("image/"), video = type.startsWith("video/");
+      ContentResolver cr = ctx.getContentResolver();
+      ContentValues v = new ContentValues();
+      v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+      v.put(MediaStore.MediaColumns.MIME_TYPE, type);
+      v.put(MediaStore.MediaColumns.RELATIVE_PATH, image ? Environment.DIRECTORY_PICTURES + "/CatBox" : video ? Environment.DIRECTORY_MOVIES + "/CatBox" : Environment.DIRECTORY_DOWNLOADS);
+      v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+      Uri where = image ? MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        : video ? MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        : MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+      Uri item = cr.insert(where, v);
+      if (item == null) throw new IllegalStateException("insert failed");
+      try (OutputStream out = cr.openOutputStream(item)) {
+        if (data != null) out.write(data);
+        else { byte[] buf = new byte[256 * 1024]; for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n); }
+      } catch (Exception e) { cr.delete(item, null, null); throw e; }
+      ContentValues done = new ContentValues();
+      done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+      cr.update(item, done, null, null);
+      return new Saved(name, image, video);
+    } finally {
+      if (in != null) try { in.close(); } catch (Exception ignored) { }
+      if (c != null) c.disconnect();
     }
-    boolean image = type.startsWith("image/");
-    ContentResolver cr = ctx.getContentResolver();
-    ContentValues v = new ContentValues();
-    v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-    v.put(MediaStore.MediaColumns.MIME_TYPE, type);
-    v.put(MediaStore.MediaColumns.RELATIVE_PATH, image ? Environment.DIRECTORY_PICTURES + "/CatBox" : Environment.DIRECTORY_DOWNLOADS);
-    v.put(MediaStore.MediaColumns.IS_PENDING, 1);
-    Uri where = image ? MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) : MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
-    Uri item = cr.insert(where, v);
-    if (item == null) throw new IllegalStateException("insert failed");
-    try (OutputStream out = cr.openOutputStream(item)) { out.write(data); }
-    catch (Exception e) { cr.delete(item, null, null); throw e; }
-    ContentValues done = new ContentValues();
-    done.put(MediaStore.MediaColumns.IS_PENDING, 0);
-    cr.update(item, done, null, null);
-    return new Saved(name, image);
-  }
-
-  static byte[] readAll(InputStream in) throws Exception {
-    ByteArrayOutputStream bo = new ByteArrayOutputStream();
-    byte[] buf = new byte[64 * 1024];
-    long total = 0;
-    for (int n; (n = in.read(buf)) > 0; ) {
-      total += n;
-      if (total > MAX) throw new IllegalStateException("too large");
-      bo.write(buf, 0, n);
-    }
-    return bo.toByteArray();
   }
 
   // 系统证书认的照认；不认的只有指纹等于配对时记下的那一张才认（跟 WebView 的 onReceivedSslError 一个规矩）

@@ -22,6 +22,9 @@ test('安卓 App：声明浮窗权限、前台服务（特殊用途）和通知�
   assert.match(main, /INTENT_ACTION_VIDEO_CAMERA/, '打开相机直接进录像');
   const svc = await read('android/src/local/catbox/workbench/Prompter.java');
   assert.match(svc, /TYPE_APPLICATION_OVERLAY/);
+  assert.match(svc, /static void hide\(Context c\)[\s\S]{0,130}c\.stopService\(/, '回到猫窝时结束前台服务');
+  assert.match(svc, /void backToCatbox\(\)[\s\S]{0,230}stopSelf\(\)/, '关浮窗时结束前台服务');
+  assert.match(svc, /void onDestroy\(\)[\s\S]{0,100}stopForeground\(STOP_FOREGROUND_REMOVE\)/, '结束时撤下通知');
   assert.match(svc, /FLAG_NOT_FOCUSABLE/, '浮窗不抢输入，相机照常能点');
   assert.match(svc, /box\.setBackgroundColor\(Color\.TRANSPARENT\)/, '浮窗背景全透明');
   assert.match(svc, /INK = Color\.argb\(204, 255, 255, 255\)/, '字 80% 不透明');

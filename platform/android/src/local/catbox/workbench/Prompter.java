@@ -29,7 +29,7 @@ import android.widget.TextView;
 // 没有自动滚，手指拖着往下念。底下只有字号（A−、A+）和关闭（收起浮窗回猫窝）。字号记在本机；同一份稿子再浮出来接着上次念到的位置。
 // 猫窝回到前台时自动收起（不盖在猫窝上），页面上再点一下浮出来。
 public final class Prompter extends Service {
-  static final String SHOW = "show", HIDE = "hide", STOP = "stop";
+  static final String SHOW = "show";
   private static final String CHANNEL = "prompter";
   private static boolean running = false;
 
@@ -51,7 +51,7 @@ public final class Prompter extends Service {
   }
   static void hide(Context c) {
     if (!running) return;
-    c.startService(new Intent(c, Prompter.class).setAction(HIDE));
+    c.stopService(new Intent(c, Prompter.class));
   }
 
   @Override public IBinder onBind(Intent i) { return null; }
@@ -85,8 +85,6 @@ public final class Prompter extends Service {
 
   @Override public int onStartCommand(Intent intent, int flags, int id) {
     String act = intent == null ? null : intent.getAction();
-    if (STOP.equals(act)) { stopSelf(); return START_NOT_STICKY; }
-    if (HIDE.equals(act)) { detach(); return START_NOT_STICKY; }
     if (SHOW.equals(act)) {
       String s = intent.getStringExtra("text");
       if (s != null) setScript(s);
@@ -211,6 +209,7 @@ public final class Prompter extends Service {
   private void backToCatbox() {
     detach();
     startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
+    stopSelf();
   }
 
   private void savePos() { if (scroll != null) prefs.edit().putInt("pos", scroll.getScrollY()).apply(); }
@@ -227,6 +226,7 @@ public final class Prompter extends Service {
 
   @Override public void onDestroy() {
     detach();
+    stopForeground(STOP_FOREGROUND_REMOVE);
     running = false;
     super.onDestroy();
   }

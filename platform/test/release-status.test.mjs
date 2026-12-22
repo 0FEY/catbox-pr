@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { githubSlug, latestVersion, nextVersion, parseVersion, prepareClone, releaseStatus } from '../core/release.mjs';
+import { githubSlug, latestVersion, nextVersion, parseVersion, prepareClone, releaseStatus, tagHeads } from '../core/release.mjs';
 import { readFileSync } from 'node:fs';
 
 test('版本号：只认 v主.次.修订，下一版是给的标签里最大的那个加 0.0.1，没有就从 v0.0.1 起', () => {
@@ -20,6 +20,7 @@ test('版本号：只认 v主.次.修订，下一版是给的标签里最大的�
   assert.equal(githubSlug('https://github.com/someone/thing.git'), 'someone/thing');
   assert.equal(githubSlug('git@github.com:someone/thing'), 'someone/thing');
   assert.equal(githubSlug('/tmp/bare.git'), '');
+  assert.deepEqual([...tagHeads('a\trefs/tags/v0.0.1\nb\trefs/tags/v0.0.1^{}\nc\trefs/tags/v0.0.2\n')], [['v0.0.1', 'b'], ['v0.0.2', 'c']]);
 });
 
 const g = (dir, ...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } }).trim();
@@ -83,6 +84,11 @@ test('发之前先跟线上合并：线上改了别的文件就合进来并报�
     writeFileSync(path.join(dir, 'a.txt'), 'a1\n'); writeFileSync(path.join(dir, 'b.txt'), 'b1\n');
     g(dir, 'add', '-A'); g(dir, 'commit', '-qm', 'v0.0.1'); g(dir, 'push', '-q', 'origin', 'HEAD:main');
     assert.deepEqual(prepareClone(dir, 'v0.0.2'), { push: false, online: [], conflicts: [] }, '没改动、线上也没变：不推');
+    writeFileSync(path.join(dir, '待提交.txt'), '仍在本地');
+    const indexLock = path.join(dir, '.git', 'index.lock');
+    writeFileSync(indexLock, '');
+    try { assert.throws(() => prepareClone(dir, 'v0.0.2'), /没有提交成功/); }
+    finally { rmSync(indexLock); rmSync(path.join(dir, '待提交.txt')); }
     // 在网页上改了 a.txt；这次导出改了 b.txt
     execFileSync('git', ['clone', '-q', bare, web], { stdio: 'ignore' });
     writeFileSync(path.join(web, 'a.txt'), 'a-web\n'); g(web, 'commit', '-qam', 'web'); g(web, 'push', '-q', 'origin', 'HEAD:main');
@@ -102,4 +108,43 @@ test('发之前先跟线上合并：线上改了别的文件就合进来并报�
     assert.deepEqual(prepareClone(dir, 'v0.0.3'), { push: true, online: [], conflicts: [] });
     assert.equal(g(dir, 'merge-base', '--is-ancestor', 'origin/main', 'HEAD'), '', '线上的提交都在本机历史里，推上去不用强推');
   } finally { rmSync(top, { recursive: true, force: true }); }
+});
+
+test('发版说明素材：只挑上次发版以来、改到这个仓库导出目录的私有提交；没记过上次就按线上最新版本的时间', async () => {
+  const { noteSources } = await import('../core/release.mjs');
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const root = mkdtempSync(path.join(tmpdir(), 'notes-src-'));
+  const g = (...a) => execFileSync('git', ['-C', root, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...a], { encoding: 'utf8' }).trim();
+  const put = (f, msg, date) => { mkdirSync(path.join(root, path.dirname(f)), { recursive: true }); writeFileSync(path.join(root, f), msg); g('add', '-A'); execFileSync('git', ['-C', root, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', 'commit', '-qm', msg], { env: { ...process.env, GIT_COMMITTER_DATE: date, GIT_AUTHOR_DATE: date } }); return g('rev-parse', 'HEAD'); };
+  try {
+    g('init', '-q');
+    const first = put('app/a.txt', '上一版的改动', '2026-01-01T00:00:00Z');
+    put('other/b.txt', '别的仓库的改动', '2026-01-02T00:00:00Z');
+    const to = put('app/c.txt', '这一版修好的问题', '2026-01-03T00:00:00Z');
+    const include = [{ from: 'app', to: '.' }];
+    assert.deepEqual(noteSources({ root, include, from: first, to }).map(l => l.split(' ').slice(1).join(' ')), ['这一版修好的问题']);
+    assert.deepEqual(noteSources({ root, include, since: '2026-01-02T12:00:00Z', to }).map(l => l.split(' ').slice(1).join(' ')), ['这一版修好的问题']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('发版说明：没写、空的、上次导出前写的都不让推；发布脚本照它建 Release，推完记下每个仓库这一版锁的提交', async () => {
+  const { notesProblem } = await import('../core/release.mjs');
+  const { mkdtempSync, writeFileSync, rmSync, readFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const d = mkdtempSync(path.join(tmpdir(), 'notes-ok-'));
+  try {
+    const f = path.join(d, 'x.md');
+    assert.match(notesProblem(f, 0), /还没写/);
+    writeFileSync(f, '  \n');
+    assert.match(notesProblem(f, 0), /空的/);
+    writeFileSync(f, '修好了一处问题');
+    assert.match(notesProblem(f, Date.now() + 60e3), /上次导出前/);
+    assert.equal(notesProblem(f, Date.now() - 60e3), '');
+    const src = readFileSync(path.join(import.meta.dirname, '..', 'bin', 'release.mjs'), 'utf8');
+    assert.match(src, /'--notes-file', notesFile\(r\)/);
+    assert.match(src, /leak-scan\.mjs'\), scan/);
+    assert.match(src, /releases\[r\] = \{ version, commit: st\.commit \}/);
+  } finally { rmSync(d, { recursive: true, force: true }); }
 });

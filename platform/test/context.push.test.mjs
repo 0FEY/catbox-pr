@@ -120,7 +120,6 @@ test('简介里的文件视图与设计文档：普通对话只有模板+对话�
     await Promise.all(Array.from({ length: 1200 }, (_, i) => writeFile(path.join(demoChat, 'many', `f${i}.txt`), '')));
     const many = await fetch(`${base}/api/files?id=demo&scope=chat&path=many`).then(r => r.json());
     assert.deepEqual([many.entries.length, many.more, many.entries[0].name, many.entries[1].name, many.entries.at(-1).name], [1000, 201, 'zdir', 'f0.txt', 'f998.txt']);
-    await page.click('#file-list button:has-text("对话")').catch(() => {});
     await page.evaluate(() => document.querySelector('#file-crumbs button')?.click());
     await page.waitForSelector('#file-list button.frow:has-text("many")', { timeout: 5000 });
     await page.click('#file-list button.frow:has-text("many")');

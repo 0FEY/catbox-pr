@@ -27,7 +27,7 @@ test('等待页：点了启动，平台不让起（试用版）就写原因；�
   await page.route('**/api/procs?*', r => r.fulfill({ contentType: 'application/json', body: JSON.stringify({ services: [{ owner: 'x', name: '小站', port: 1, managed: true, asleep: false }] }) }));
   await page.route('**/api/procs/start', r => r.fulfill({ status: answer.status, contentType: 'application/json', body: JSON.stringify(answer.body) }));
   try {
-    await page.goto(`${base}/raw/catbox/tabs/wait/index.html?id=x&url=${encodeURIComponent('http://127.0.0.1:1/')}&lang=zh`);
+    await page.goto(`${base}/raw/catbox/tabs/wait/index.html?id=x&url=${encodeURIComponent('http://127.0.0.1:1/')}&lang=zh&pollMs=20`);
     await page.waitForSelector('#go:not([hidden])');
     await page.click('#go');
     await page.waitForSelector('#why:not([hidden])');

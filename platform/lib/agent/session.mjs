@@ -3,7 +3,7 @@
 // 状态五种：idle 空闲、run 在干、ask 等你、done 干完了、error 出错；驱动退出了是 gone。
 // 不让它卡死：在干活时好几分钟没动静（电脑睡着的时间不算）就告诉页面（stuck），页面给停下、重开；停下等它应答，等不到就收掉，
 // 下一句接着原来那段。Agent 报的错归成几种说清楚（plain.mjs），原话和它的退出、认不出的消息都记进日志（CatBox日志）。
-import { errorKind, explainError } from './plain.mjs';
+import { SESSION_LOST, errorKind, explainError } from './plain.mjs';
 import { agentEnv } from './proc.mjs';
 import { createClaudeDriver } from './drivers/claude.mjs';
 import { createCodexDriver } from './drivers/codex.mjs';
@@ -16,8 +16,8 @@ import { ACP_AGENTS } from './acp-agents.mjs';
 const RECAP_CHARS = 6000, RECAP_ONE = 1200;
 export const FILL = 50;
 const KEEP = 600, START_MS = 60000, STILL_MS = 5 * 60000, STOP_MS = 15000;
-// 要接的那段不存在、或绑死的旧目录已经不在了
-const LOST = /no conversation found|session[^\n]{0,40}not found|could not find session|no such file or directory|enoent|not a directory/i;
+// 启动期要接的那段不存在、或绑死的旧目录已经不在了；发话期只认 SESSION_LOST，不把工具报错的 ENOENT 误判成会话丢失
+const BOOT_LOST = new RegExp(`${SESSION_LOST.source}|no such file or directory|enoent|not a directory`, 'i');
 const NAMES = { antigravity: 'Antigravity', claude: 'Claude', codex: 'Codex', goose: 'Goose (本地)', ...Object.fromEntries(ACP_AGENTS.map(a => [a.id, a.name])) };
 
 // 每个底层 Agent 用哪个驱动、命令是什么。别家会说 ACP 的 Agent 加在 acp-agents.mjs 里
@@ -75,6 +75,8 @@ export function createSession({ id, agent, options = {}, drivers = DRIVERS, cach
   // 额度用完怎么认：先看驱动照 Agent 给的记号标的 kind（rate_limit_event、错误代号），没标才退回去看原话
   const seeLimit = (raw, kind = '') => { if ((kind || errorKind(raw)) === 'limit') { limitAt = Date.now(); onChange(); tellLimit(); } };
   let talked = false, resetAt = Number(limit?.resetAt) || 0, retried = false, stopping = false, stopTimer = null, runAt = options.prompt ? Date.now() : 0, stopAt = 0, stuck = false, quiet = 0, holdUntil = 0, tickAt = Date.now(), ticker = null;
+  // inFlight：本轮刚送给底层驱动、还没收到任何回复的原始用户文本；recoverTried：防发话期会话丢失死循环（每轮最多自动新开重发一次）
+  let inFlight = '', recoverTried = 0;
 
   const persist = (now = false) => {
     if (!onItems || warming) return;
@@ -161,6 +163,7 @@ export function createSession({ id, agent, options = {}, drivers = DRIVERS, cach
     // 驱动自己接不上原来那段、新开了（Codex、ACP）
     if (ev.t === 'fresh') { say(`接不上原来那段，新开了：${ev.text || ''}`); fresh = '原来那段对话接不上，新开了一段'; return; }
     if (ev.t === 'ai') {
+      inFlight = ''; recoverTried = 0;
       const lastOne = items.at(-1);
       if (ev.append && lastOne?.k === 'ai' && lastOne.key === ev.key) { lastOne.text += ev.text; put(items.length - 1, lastOne); return; }
       push({ k: 'ai', text: ev.text, key: ev.key, at: Date.now() });
@@ -168,6 +171,7 @@ export function createSession({ id, agent, options = {}, drivers = DRIVERS, cach
     }
     if (ev.t === 'me') { push({ k: 'me', text: ev.text, at: Date.now() }); return; }
     if (ev.t === 'tool') {
+      inFlight = ''; recoverTried = 0;
       const lastOne = items.at(-1);
       if (lastOne?.k === 'tools') { lastOne.list = [...lastOne.list, ev.label].slice(-30); lastOne.n++; put(items.length - 1, lastOne); }
       else push({ k: 'tools', list: [ev.label], n: 1, at: Date.now() });
@@ -183,7 +187,22 @@ export function createSession({ id, agent, options = {}, drivers = DRIVERS, cach
     }
     if (ev.t === 'turn') {
       let { phase: p, error: err = '' } = ev;
+      // 发话期会话/轨迹失效（如 ACP 的 session/load 乐观返回成功，到 session/prompt 才报 trajectory not found）：
+      // 自动清掉失效会话编号、新开一段并附上本地对话摘要重发刚才那句，不把原始错误露给用户
+      if (p === 'error' && !stopping && SESSION_LOST.test(err) && recoverTried < 1) {
+        recoverTried++;
+        say(`会话已失效，自动新开一段继续：${err}`);
+        options.resume = ''; options.sessionId = ''; options.last = false;
+        onNative('');
+        if (inFlight) { queue.unshift(inFlight); inFlight = ''; }
+        push({ k: 'note', text: '原来那段对话已失效，已自动新开一段继续', at: Date.now() });
+        setPhase('run');
+        void swap('会话已失效', '', { fresh: true });
+        return;
+      }
       if (p !== 'run') {
+        if (p === 'done') { inFlight = ''; recoverTried = 0; }
+        else inFlight = '';
         doneAt = Date.now(); retried = false; holdUntil = 0;
         // 这一轮完了，还挂着的提问没人等了，收起来（不然一直停在等你）
         for (const [i, x] of items.entries()) if (x.k === 'ask' && !x.done) { items[i] = { ...x, done: true }; put(i, items[i]); }
@@ -208,17 +227,18 @@ export function createSession({ id, agent, options = {}, drivers = DRIVERS, cach
   const flush = () => { const text = queue.splice(0).join('\n\n'); if (text) toAgent(text); };
   // 起来后第一次往 Agent 发话：前面附上按本地对话记录要补的（见 leadFrom），只附一次
   let lead = '';
-  const toAgent = text => { const t = lead ? `${lead}\n\n【用户这次说的】\n${text}` : text; lead = ''; driver.send(t); };
+  const toAgent = text => { inFlight = text; const t = lead ? `${lead}\n\n【用户这次说的】\n${text}` : text; lead = ''; driver.send(t); };
   // 本地对话记录里最后一次回复之后、还没人回的话：换过 Agent、上一家退出或被打断时，这家 Agent 多半没收到，原话补上；换过 Agent 的再写明交接稿在哪。
   // 它自己的记录（own）里已经有的不补：被打断的那一轮它收到过，再补一遍它会把那件事（比如一条重启命令）从头再做
-  function leadFrom(history, own = []) {
+  function leadFrom(history, own = [], { skipTexts = [], forceRecap = false } = {}) {
     const lastAi = history.findLastIndex(x => x?.k === 'ai' && String(x.text || '').trim());
     const heard = own.filter(x => x?.k === 'me').map(x => String(x.text || ''));
-    const missed = history.slice(lastAi + 1).filter(x => x?.k === 'me' && String(x.text || '').trim()).map(x => String(x.text).trim()).filter(t => !heard.some(h => h.includes(t)));
+    const skip = new Set(skipTexts.map(t => String(t || '').trim()).filter(Boolean));
+    const missed = history.slice(lastAi + 1).filter(x => x?.k === 'me' && String(x.text || '').trim()).map(x => String(x.text).trim()).filter(t => !skip.has(t) && !heard.some(h => h.includes(t)));
     const parts = [];
     if (options.handoff) parts.push(options.handoff);
-    // 新开的一段（原来那段接不上、没记下编号）又没有交接稿：它什么都不记得，把本地记录最近的往来附上，不然它会当成一段新对话（重启后说一声「做完了」就停）
-    if (!own.length && !options.handoff) { const r = recapOf(history.slice(0, lastAi + 1)); if (r) parts.push(r); }
+    // 新开的一段（原来那段接不上、没记下编号）又没有交接稿，或发话期会话失效被迫从零新开：把本地记录最近的往来附上，不然它会当成一段新对话
+    if ((!own.length && !options.handoff) || forceRecap) { const r = recapOf(history.slice(0, lastAi + 1)); if (r) parts.push(r); }
     if (missed.length) parts.push(`按本地对话记录，上次回复之后用户还说了这几句，还没人回（可能没送到你这里），一并处理：\n${missed.map((t, i) => `${i + 1}. ${t}`).join('\n')}`);
     return parts.length ? `【平台补充】\n${parts.join('\n\n')}` : '';
   }
@@ -318,19 +338,21 @@ export function createSession({ id, agent, options = {}, drivers = DRIVERS, cach
     gen++;
     driver?.close();
   }
-  function swap(why = '', label = '') {
-    const native = (asleep ? sleepNative : driver?.id?.()) || '';
+  function swap(why = '', label = '', { fresh: forceFresh = false } = {}) {
+    const native = forceFresh ? '' : ((asleep ? sleepNative : driver?.id?.()) || '');
     // 睡着的那个驱动已经收掉了，不用再关；收掉之前没真说过话的，醒来也不去接预分配的编号（叫醒它的那句不算）
     const old = asleep ? null : driver, said = asleep ? sleepTalked : talked;
     asleep = ''; sleepNative = '';
     const whyLabel = why || '换模型强度';
     if (!why) setSwitching({ label: label || tuneLabel || options.model || '新模型', state: 'switching' });
-    const hasTurns = !!(options.resume || said);
-    const nextOpts = native && hasTurns ? { ...options, resume: native, sessionId: '', last: false, prompt: '' } : { ...options, prompt: '' };
-    say(`${whyLabel}，重起接着 ${native || '原来那段'}`);
+    const hasTurns = !forceFresh && !!(options.resume || said);
+    const nextOpts = forceFresh
+      ? { ...options, resume: '', sessionId: '', last: false, prompt: '' }
+      : (native && hasTurns ? { ...options, resume: native, sessionId: '', last: false, prompt: '' } : { ...options, prompt: '' });
+    say(`${whyLabel}，重起${forceFresh ? '新开一段' : `接着 ${native || '原来那段'}`}`);
     swapping = boot(nextOpts)
       .catch(e => {
-        if (!nextOpts.resume || !LOST.test(String(e?.message || e)) || phase === 'gone') throw e;
+        if (!nextOpts.resume || !BOOT_LOST.test(String(e?.message || e)) || phase === 'gone') throw e;
         say(`${whyLabel}接不上 ${nextOpts.resume}：${e.message}；新开一段`);
         driver?.close();
         return boot({ ...options, resume: '', sessionId: '', last: false, prompt: '' }).then(forgetLost);
@@ -340,13 +362,14 @@ export function createSession({ id, agent, options = {}, drivers = DRIVERS, cach
         // 重起后落到了新的一段（接不上新开、或它自己换了编号）：它的记录是空的，下一句前附上最近的往来
         const own = await driver.history().catch(() => []);
         if (phase === 'gone') { swapping = null; driver?.close(); return; }
-        if (!own.length && items.some(x => x?.k === 'ai')) lead = leadFrom(items.slice(), own);
+        if (!own.length && (items.some(x => x?.k === 'ai') || options.handoff)) lead = leadFrom(items.slice(), own, { skipTexts: queue, forceRecap: forceFresh });
         swapping = null;
         // 重起的时候又换了一次或配置又改了：再重起一次
         if (laterTune) { const lbl = tuneLabel; laterTune = false; laterReload = false; reloadReason = ''; return swap('', lbl); }
         if (laterReload) { const r = reloadReason; laterReload = false; reloadReason = ''; return swap(r); }
         if (!switching?.external) { tuneLabel = ''; setSwitching(null); }
         if (queue.length) flush();
+        else if (forceFresh && phase === 'run') setPhase('idle');
       }, e => { swapping = null; if (!switching?.external) { tuneLabel = ''; setSwitching(null); } say(`${whyLabel}后起不来：${e.message || e}`); driver?.close(); setPhase('gone', plain(e.message || e)); });
     old?.close();
     return swapping;
@@ -373,7 +396,7 @@ export function createSession({ id, agent, options = {}, drivers = DRIVERS, cach
       try {
         try { await boot({ ...options }); } catch (e) {
           // 要接的那段找不到了或旧目录已不在：新开一段，告诉你，新编号由宿主记下
-          if (!options.resume || !LOST.test(String(e.message || e)) || phase === 'gone') throw e;
+          if (!options.resume || !BOOT_LOST.test(String(e.message || e)) || phase === 'gone') throw e;
           say(`接不上 ${options.resume}：${e.message}；新开一段`);
           driver.close();
           fresh = '原来那段对话找不到了，新开了一段';
@@ -433,6 +456,7 @@ export function createSession({ id, agent, options = {}, drivers = DRIVERS, cach
     send(text) {
       text = String(text || '').trim();
       if (!text || phase === 'gone') return false;
+      recoverTried = 0;
       const msg = { k: 'me', text, at: Date.now() };
       talked = true;
       if (limitAt) { limitAt = 0; tellLimit(); }

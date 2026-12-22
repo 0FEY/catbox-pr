@@ -41,7 +41,7 @@
     const days = Math.floor(hrs / 24), remH = hrs % 24;
     return `${days}${d}${remH ? `${remH}${h}` : ''}`;
   }
-  // 额度：一个圆，外圈 5 小时（一道环），里面紧挨着是每周（实心扇形），圈的长短是还剩多少；颜色看剩的比例除以时间剩的比例（paceColor）：0 红、一半黄、相等绿、两倍及以上 #00ff99
+  // 额度：一个圆，外圈 5 小时（一道环），里面紧挨着是每周（实心扇形），圈的长短是还剩多少；颜色看剩的比例除以时间剩的比例（paceColor）：0 红、2/3 黄、相等绿、两倍及以上 #00ff99
   // 生图只知道能不能用（Antigravity）：能用一个绿点，用完了红点，悬停看几点恢复
   function dotOf(w) {
     const out = w.left != null && w.left <= 0, rl = out ? resetLabel('image', w.resetAt) : '';
@@ -51,9 +51,9 @@
     return d;
   }
   // 额度颜色看「剩的比例」除以「这一段时间剩的比例」（r）：一眼看出该省还是能烧。
-  // r = 0 红，0.5 黄，1 绿，2 及以上 #00ff99，中间平滑过渡（0～1 按色相走红→黄→绿；1～2 由绿混到 #00ff99）。
+  // r = 0 红，2/3 黄，1 绿，2 及以上 #00ff99，中间平滑过渡（0～1 按色相走红→黄→绿；1～2 由绿混到 #00ff99）。
   // 不知道几点恢复就退回只看剩多少；用完了一律红
-  const GREEN = 145, YELLOW = 90, RED = 25, PLENTY = '#00ff99';
+  const GREEN = 145, YELLOW = 90, RED = 25, PLENTY = '#00ff99', MID = 2 / 3;
   const mix = (a, b, t) => a + (b - a) * Math.max(0, Math.min(1, t));
   // 这一段剩的比例除以时间剩的比例；不知道几点恢复给 null
   function paceRatio(w, key) {
@@ -68,8 +68,8 @@
     if (left <= 0) return RED;
     const r = paceRatio(w, key);
     if (r == null) return Math.round(RED + left * 1.2);
-    if (r >= 0.5) return Math.round(mix(YELLOW, GREEN, (r - 0.5) * 2));
-    return Math.round(mix(RED, YELLOW, r * 2));
+    if (r >= MID) return Math.round(mix(YELLOW, GREEN, (r - MID) / (1 - MID)));
+    return Math.round(mix(RED, YELLOW, r / MID));
   }
   function paceColor(w, key) {
     const base = `oklch(0.72 0.17 ${paceHue(w, key)})`;
@@ -148,13 +148,16 @@
 
   // models：[{ agent, group, model, name, efforts }]；draft：{ agent, model, effort }（点了就改它）；
   // usage(agent)：{ windows, byModel, authNeeded } 或 null；loaded：各家额度读完没有；
-  // prefer(agent)：切到这一家时先选哪个模型、强度（{ model, effort }）；login(agent, label)：没登录时的「去登录」按钮（不给就不画）；
+  // prefer(agent)：切到这一家时置顶并选中的模型、强度（{ model, effort }）；login(agent, label)：没登录时的「去登录」按钮（不给就不画）；
   // badge(agent, model)：模型右边要不要多一个小号码（选备用模型时的先后）；pickModel(m)：点模型时另有打算（不给就是选它）；
   // pickEffort(effort)：点强度时另有打算；onChange()：改了以后重画
   function card({ models, draft, usage = () => null, loaded = true, prefer = () => ({}), login = null, badge = null, pickModel = null, pickEffort = null, onChange = () => {} }) {
     const modelsOf = agent => models.filter(x => x.agent === agent);
     const agents = [...new Map(models.map(x => [x.agent, x.group])).entries()];
     const list = modelsOf(draft.agent);
+    const preferred = prefer(draft.agent)?.model;
+    const preferredIndex = list.findIndex(m => m.model === preferred);
+    if (preferredIndex > 0) list.unshift(...list.splice(preferredIndex, 1));
     const curModel = list.find(x => x.model === draft.model) || list[0];
     if (curModel) draft.model = curModel.model;
     const efforts = curModel?.efforts?.length ? curModel.efforts : [''];

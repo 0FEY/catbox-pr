@@ -235,6 +235,21 @@ test('工作树测试不污染主图：半路失败不写进主记录，通过�
     assert.equal(git(repo, 'log', '--oneline', '-1').includes('broken'), false, 'main 没合入坏提交');
     assert.equal(existsSync(mainRecord), false, '并树被拦也不写红柱');
 
+    const templateDir = path.join(wt, 'templates', 'demo');
+    const checkFile = path.join(templateDir, 'check.mjs');
+    writeFileSync(checkFile, 'process.exit(0);\n');
+    const dirtyMerge = spawnSync(process.execPath, [path.join(repo, 'platform', 'bin', 'worktree-done.mjs'), 'feat'], { cwd: repo, env, encoding: 'utf8' });
+    assert.notEqual(dirtyMerge.status, 0);
+    assert.match(dirtyMerge.stderr, /工作树有未提交的改动/);
+    assert.equal(git(repo, 'log', '-1', '--format=%s'), 'init');
+
+    writeFileSync(checkFile, `import { writeFileSync } from 'node:fs';\nwriteFileSync('check.mjs', 'process.exit(1);\\n');\n`);
+    git(wt, 'commit', '-qam', 'change during test');
+    const staleRun = spawnSync(process.execPath, ['bin/test.mjs', '--template', 'demo'], { cwd: path.join(wt, 'platform'), env, encoding: 'utf8' });
+    assert.notEqual(staleRun.status, 0);
+    assert.match(staleRun.stderr, /测试期间代码有变动/);
+    assert.equal(findPendingRun(env.CATBOX_HOME, 'dev-tests/demo.json', '', { patch: patchStamp(templateDir) }), null);
+
     // 2. 修好测试再跑：先暂存、还没写进主记录；worktree-done 合回 main 后才写入绿柱且不重跑
     writeFileSync(path.join(wt, 'templates', 'demo', 'check.mjs'), 'console.log("✔ 演示通过 (1ms)");\n');
     git(wt, 'commit', '-qam', 'fixed');

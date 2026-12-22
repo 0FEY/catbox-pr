@@ -28,11 +28,11 @@ const reportDevError = (source, error, detail = '') => {
 window.addEventListener('error', e => reportDevError('开发页面脚本', e.error || e.message, `${e.filename || ''}:${e.lineno || 0}:${e.colno || 0}`));
 window.addEventListener('unhandledrejection', e => reportDevError('开发页面异步脚本', e.reason));
 const isPlatform = scopeId === 'catbox';
-// 「系统 › 任务」（view=todo）单独一页；「开发」里放代码、后台（在跑的 Agent、服务、临时进程）、数据库、日志、依赖。
+// 「系统 › 任务」（view=todo）单独一页；「开发」里放代码、后台（在跑的 Agent、临时进程）、资源（独享的设备谁占着谁在等、共用的服务）、数据库、日志、依赖。
 // 旧地址 view=procs 打开「开发」停在「后台」
 const view = params.get('view') === 'todo' ? 'todo' : '';
 const single = !!view;
-const allowedTabs = view ? [view] : ['tests', 'procs', 'dbs', 'logs', 'deps'];
+const allowedTabs = view ? [view] : ['tests', 'procs', 'res', 'dbs', 'logs', 'deps'];
 const tabKey = isPlatform ? 'catbox-dev-tab' : `catbox-proj-dev-tab:${scopeId}`;
 
 const hashTab = params.get('view') === 'procs' ? 'procs' : location.hash.slice(1);
@@ -78,6 +78,7 @@ let runErr = '';
 let runningDispatch = '';
 let pushing = false;
 let pushErr = null;
+let pushSent = false;
 
 // 看大图：弹窗一律交给外壳，盖在整个 App 上
 function showLightbox(src) {
@@ -932,12 +933,12 @@ function appendCommitsSection(body, j) {
   left.append(el('span', '', '提交历史'), el('small', '', metaParts.join(' · ')));
 
   const right = el('span', 'gname-right');
-  // 推送在服务端后台跑（钩子先跑推送档测试，可能要很久）：照服务端给的 push 状态画，推完它发 commits 事件再重画
+  // 推送交给对话来跑：用户能在对话里实时看到钩子测试与推送进度；推完刷新提交数
   const job = j.push || {};
   const busyPush = pushing || !!job.running;
-  if (job.running) pushErr = null;   // 又在推了：上一回的失败不再挂着
+  if (job.running) { pushErr = null; pushSent = false; }
   if (p.commits > 0 || busyPush) {
-    const pushBtn = el('button', 'btn main sm', busyPush ? '推送中…' : '推送远端');
+    const pushBtn = el('button', 'btn main sm', busyPush ? '发送中' : '推送远端');
     if (!busyPush) pushBtn.append(` (${p.commits})`);   // 个数单独一段，「推送远端」整句才翻得到
     pushBtn.type = 'button';
     pushBtn.disabled = busyPush;
@@ -945,10 +946,12 @@ function appendCommitsSection(body, j) {
       if (pushing || job.running) return;
       pushing = true;
       pushErr = null;
+      pushSent = false;
       drawTests(lastData);
-      const r = await post('/api/dev/push', {}).catch(e => ({ ok: false, error: e.message }));
+      const r = await post('/api/dev/push', { id: scopeId || 'catbox' }).catch(e => ({ ok: false, error: e.message }));
       pushing = false;
       if (!r?.ok) pushErr = r?.error || '';
+      else if (r?.sent) pushSent = true;
       await refreshDevPartial('commits');
     };
     right.append(pushBtn);
@@ -956,13 +959,14 @@ function appendCommitsSection(body, j) {
   ch.append(left, right);
   cg.append(ch);
   const pushMsg = busyPush ? null : pushErr ?? (job.ok === false ? job.error : null);
-  if (pushMsg != null) {   // 卡片里平铺一行，不再套圆角框；「推送失败」单独一段好翻译，后面是原因（钩子里哪条没过）
+  if (pushMsg != null) {   // 卡片里平铺一行，不再套圆角框；「推送失败」单独一段好翻译，后面是原因
     const row = el('div', 'push-err');
     row.append(el('b', '', '推送失败'));
     if (pushMsg) row.append(el('span', '', pushMsg));
     cg.append(row);
   }
-  if (job.running) cg.append(el('div', 'push-note', '推送前先跑推送档测试，这一版没整档测过时要跑一阵；推完自己刷新'));
+  if (pushSent && p.commits > 0 && !pushMsg) cg.append(el('div', 'push-note', '已交给对话执行，进度在对话中实时查看'));
+  else if (job.running) cg.append(el('div', 'push-note', '推送前先跑推送档测试，这一版没整档测过时要跑一阵；推完自己刷新'));
   const list = j.recent || [];
   if (!list.length) {
     cg.append(el('div', 'empty', '暂无提交记录'));
@@ -1303,7 +1307,81 @@ async function drawProcsOnce() {
   const runsBox = el('div');
   body.append(runsBox);
   drawRuns(runsBox, r);
-  // 按项目分组：上级看得到下级所有的服务，每个项目一组，组名是项目名
+}
+
+
+// 资源：上面一组是一次只能一段对话用的（Windows 实机、USB 手机、模拟器，core/locks.mjs 管锁），写谁占着、在干什么、多久、谁在排队，能强制放开；
+// 下面是各对话共用的服务（按项目分组，原来在「后台」）
+let drawingRes = null, resAgain = false;
+function drawRes() {
+  if (drawingRes) { resAgain = true; return drawingRes; }
+  drawingRes = (async () => { do { resAgain = false; await drawResOnce(); } while (resAgain && activeTab === 'res'); })().finally(() => { drawingRes = null; });
+  return drawingRes;
+}
+const since = at => {
+  const m = Math.max(0, Math.round((Date.now() - at) / 60000)), en = window.catboxLang === 'en';
+  if (m < 1) return T0('刚刚');
+  return m < 60 ? (en ? `${m} min` : `${m} 分钟`) : (en ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.floor(m / 60)} 小时 ${m % 60} 分钟`);
+};
+async function drawResOnce() {
+  const cards = $('cards'); cards.textContent = ''; cards.hidden = true;
+  waitBody('res');
+  const [lk, j, tr] = await Promise.all([
+    fetch('/api/locks').then(x => (x.ok ? x.json() : null)).catch(() => null),
+    fetch(`/api/procs?id=${encodeURIComponent(scopeId)}`).then(x => x.json()).catch(() => null),
+    fetch('/api/tree').then(x => (x.ok ? x.json() : null)).catch(() => null),
+  ]);
+  if (activeTab !== 'res') return;
+  const body = $('body');
+  if (!lk && !j) { if (!body.querySelector('.svc')) body.replaceChildren(offline(() => void drawRes())); return; }
+  body.textContent = '';
+  const names = new Map((tr?.nodes || []).map(n => [n.id, n.name]));
+  const who = id => { const b = el('button', 'btn sm link', id ? names.get(id) || id : T0('别的进程')); b.type = 'button'; b.translate = !id; if (id) b.onclick = () => pickTalk(id); else b.disabled = true; return b; };
+  const plain = t => { const x = el('span', '', t); x.translate = false; return x; };
+  // 独享
+  const held = new Map((lk?.locks || []).map(l => [l.name, l]));
+  const list = [...(lk?.resources || [])];
+  for (const name of held.keys()) if (!list.some(r => r.name === name)) list.push({ name, label: name });
+  const own = el('section', 'group');
+  own.append(el('div', 'gname', T0('独享')));
+  if (!list.length) own.append(el('div', 'empty', T0('没有独享的资源')));
+  for (const r of list) {
+    const l = held.get(r.name), row = el('div', 'svc res');
+    row.dataset.name = r.name;
+    if (l?.holder) row.dataset.up = '1';
+    const what = el('div', 'what');
+    const title = el('b', '', r.label ? T0(r.label) : r.name); title.translate = false;
+    const line = el('small', 'resline');
+    if (l?.holder) {
+      line.append(who(l.holder.chat), el('span', '', T0('在用')));
+      if (l.holder.what) line.append(' · ', plain(l.holder.what));
+      line.append(' · ', el('span', '', since(l.holder.since)));
+      if (l.queue.length) { line.append(' · ', el('span', '', T0('在等'))); l.queue.forEach(q => line.append(who(q.chat))); }
+    } else {
+      if (r.note) line.append(plain(r.note), ' · ');
+      line.append(el('span', '', T0('空闲')));
+      if (l?.queue?.length) { line.append(' · ', el('span', '', T0('在等'))); l.queue.forEach(q => line.append(who(q.chat))); }
+    }
+    what.append(title, line);
+    const acts = el('div', 'acts');
+    if (l?.holder) {
+      const b = el('button', 'btn sm', T0('强制放开')); b.type = 'button';
+      b.onclick = async () => { if (!confirm(T0('还被占着，强制放开后排队的会马上接着用，占着的那头可能正在半路。确定？'))) return; b.disabled = true; await post('/api/locks/give', { name: r.name, force: true }); await drawRes(); };
+      acts.append(b);
+    }
+    row.append(el('span', 'lamp'), what, acts);
+    own.append(row);
+  }
+  body.append(own);
+  // 共用的服务
+  const shared = el('div', 'resshared');
+  shared.append(el('div', 'reshead', T0('共用服务')));
+  body.append(shared);
+  drawServices(shared, j);
+}
+
+// 各项目的服务：按项目分组，上级看得到下级所有的服务，每个项目一组，组名是项目名
+function drawServices(body, j) {
   const groups = new Map();
   for (const s of j?.services || []) { if (!groups.has(s.owner)) groups.set(s.owner, []); groups.get(s.owner).push(s); }
   if (!groups.size) { const g = el('section', 'group'); g.append(el('div', 'empty', '这段对话没有服务')); body.append(g); return; }
@@ -1325,7 +1403,7 @@ async function drawProcsOnce() {
         b.onclick = async () => {
           b.disabled = true;
           try { await job(); } catch (e) { alert(e.message); }
-          await drawProcs();
+          await drawRes();
         };
         acts.append(b);
       };
@@ -1446,6 +1524,7 @@ const onDevEvent = (topic, d) => {
   else if (topic === 'logs' && (isPlatform || !d.id || d.id === scopeId || d.id.startsWith(`${scopeId}.`)) && activeTab === 'logs') void drawLogs();
   else if (topic === 'tests' && (!d.id || d.id === scopeId)) void refreshDevPartial('tests');
   else if (topic === 'procs' && activeTab === 'procs') void drawProcs();
+  else if (topic === 'procs' && activeTab === 'res') void drawRes();
   else if (topic === 'schedules' && activeTab === 'todo') redrawSched?.();
   else if ((topic === 'tools' || topic === 'skills') && activeTab === 'deps') void deps.render();
 };
@@ -1470,6 +1549,7 @@ function draw(j) {
   $('cards').hidden = activeTab !== 'tests';
   if (activeTab === 'todo') { drawTodo(j); bodyTab = 'todo'; }
   else if (activeTab === 'procs') void drawProcs();
+  else if (activeTab === 'res') void drawRes();
   else if (activeTab === 'dbs') void drawDbs();
   else if (activeTab === 'logs') void drawLogs();
   else if (activeTab === 'deps') { waitBody('deps'); void deps.render(); }
@@ -1489,10 +1569,13 @@ $('subtabs').addEventListener('click', e => {
   if (!b || b.hidden || b.dataset.tab === activeTab) return;
   activeTab = b.dataset.tab;
   try { localStorage.setItem(tabKey, activeTab); } catch { /* 忽略 */ }
+  // 一打开停在「后台」「资源」的没读过开发数据：别的页签照样要切得过去
   if (lastData) draw(lastData);
+  else { syncTabs(); if (activeTab === 'procs') void drawProcs(); else if (activeTab === 'res') void drawRes(); else load(); }
 });
 $('refresh').onclick = () => {
   if (activeTab === 'procs') { void drawProcs(); return; }
+  if (activeTab === 'res') { void drawRes(); return; }
   if (activeTab === 'dbs') { void drawDbs(true); return; }
   if (activeTab === 'logs') { void drawLogs(); return; }
   if (activeTab === 'deps') { void deps.render({ refreshTools: true }); return; }
@@ -1500,5 +1583,5 @@ $('refresh').onclick = () => {
   void load();
 };
 syncTabs();
-// 「后台」不用等开发数据（测试、提交那些），直接画
-if (activeTab === 'procs') void drawProcs(); else load();
+// 「后台」「资源」不用等开发数据（测试、提交那些），直接画
+if (activeTab === 'procs') void drawProcs(); else if (activeTab === 'res') void drawRes(); else load();

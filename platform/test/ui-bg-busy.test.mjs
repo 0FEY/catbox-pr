@@ -78,23 +78,21 @@ test('左栏：前台在干活底色流光，后台有活名字黄色轻轻起�
       };
     });
     const bg = await look('.node[data-id="a.b"]'), fg = await look('.node[data-id="a.c"]'), idle = await look('.node[data-id="a"]');
-    // 同一行拿掉后台忙标记后的底色（同一层、同样选没选中），用来对比底色有没有被改
-    const plainBg = await page.$eval('.node[data-id="a.b"]', e => { e.removeAttribute('data-bg'); const c = getComputedStyle(e).backgroundColor; e.setAttribute('data-bg', '1'); return c; });
     const plainFg = await page.$eval('.node[data-id="a.c"]', e => { e.removeAttribute('data-phase'); const c = getComputedStyle(e).backgroundColor; e.setAttribute('data-phase', 'run'); return c; });
-    assert.equal(bg.text, 'bgpulse', '后台忙：名字是黄色、只轻轻起伏');
+    assert.equal(fg.rowAnim, 'runmove', '前台忙：底色扫光');
+    assert.equal(fg.rowBg, true, '前台忙：有底色光带');
+    assert.notEqual(fg.rowColor, plainFg, '前台忙：底色变暖');
+    assert.equal(fg.text, 'none', '只前台忙：名字不动');
+    assert.equal(bg.text, 'bgpulse', '后台忙：名字暖金闪烁');
     // 一直是黄色：动画两头的颜色都是蜂蜜色混一点墨色（偏黄、不偏红绿），不回到平常的灰
     const yellow = c => { const n = c.match(/-?[\d.]+/g).map(Number); return c.startsWith('oklab') ? n[2] > 0.06 && Math.abs(n[1]) < 0.06 : n[0] > n[2] + 40 && n[1] > n[2] + 20; };
     const ends = await page.$eval('.node[data-id="a.b"] .label', e => e.getAnimations()[0].effect.getKeyframes().map(k => k.color));
     const resolve = cs => page.evaluate(list => list.map(c => { const x = document.createElement('span'); x.style.color = c; document.body.append(x); const v = getComputedStyle(x).color; x.remove(); return v; }), cs);
     for (const c of await resolve(ends)) assert.ok(yellow(c), `后台忙的名字一直是黄色：${c}`);
-    assert.equal(bg.rowAnim, 'none', '后台忙：底色不扫光');
-    assert.equal(bg.rowBg, false, '后台忙：没有底色光带');
-    assert.equal(bg.rowColor, plainBg, '后台忙：底色和闲着时一样');
-    assert.equal(fg.text, 'none', '只前台忙：名字不动（名字只表示后台）');
-    assert.equal(fg.rowAnim, 'runmove', '前台忙：底色一起扫光');
-    assert.notEqual(fg.rowColor, plainFg, '前台忙：底色变暖');
+    assert.equal(bg.rowAnim, 'none', '只后台忙：底色不扫光');
+    assert.equal(bg.rowBg, false, '只后台忙：没有底色光带');
     assert.equal(idle.text, 'none', '闲着的名字不动');
-    // 名字只变字的颜色（不把背景裁成文字，那样每帧要重画整块背景、手机发热），动画都卡在每秒 30 帧
+    // 名字只变字的颜色和透明度（不把背景裁成文字，那样每帧要重画整块背景、手机发热），动画都卡在低帧率
     for (const x of [bg, fg]) { assert.notEqual(x.clip, 'text', '名字不用背景裁字'); assert.notEqual(x.fill, 'rgba(0, 0, 0, 0)', '字不是透明的'); }
     assert.match(await page.$eval('.node[data-id="a.c"]', e => getComputedStyle(e, '::before').animationTimingFunction), /^steps\(/, '光带按步走');
     // 光带只在显卡上平移（transform），不靠挪背景位置每帧重画
@@ -122,25 +120,27 @@ test('左栏：前台在干活底色流光，后台有活名字黄色轻轻起�
     // 以前把走到哪也算进去，只有动画还没开跑时才对得上，机器忙、动画已经跑起来就挂
     assert.ok(o.aligned < 1, '光带按窗口对齐（几行是同一道）：' + o.aligned.toFixed(2));
     assert.ok(o.clock === 0 || o.clock === null, '光带从同一个时钟起步：' + o.clock);
-    // 前台、后台都忙：底色扫光，名字也是后台的黄色起伏，两样各显示各的
+    // 前台、后台都忙：底色扫光，名字闪烁，两样各显示各的
     await page.$eval('.node[data-id="a.c"]', e => e.setAttribute('data-bg', '1'));
     const both = await look('.node[data-id="a.c"]');
     assert.deepEqual([both.rowAnim, both.text], ['runmove', 'bgpulse'], '两样都有就两样都显示');
     await page.$eval('.node[data-id="a.c"]', e => e.removeAttribute('data-bg'));
 
-    // 收起甲：藏起来的乙后台忙，只有甲的个数胶囊里数字流光；甲这一行自己的名字、底色都不动
+    // 收起父对话：只在个数胶囊上显示藏起来的子对话状态
     const chip = () => page.$eval('.node[data-id="a"]', e => {
       const c = e.querySelector('.count');
-      return { kids: c?.dataset.kids || '', anim: !c ? '' : c.dataset.kids === 'run' ? getComputedStyle(c, '::before').animationName : getComputedStyle(c).animationName, row: e.dataset.phase || e.dataset.bg || '', label: getComputedStyle(e.querySelector('.label')).animationName };
+      return { glow: getComputedStyle(c, '::before').animationName, pulse: getComputedStyle(c.firstElementChild).animationName, row: getComputedStyle(e, '::before').animationName, label: getComputedStyle(e.querySelector('.label')).animationName };
     });
     await page.click('.node[data-id="a"] .caret');
     await page.waitForSelector('.node[data-id="a"] .count');
-    assert.deepEqual(await chip(), { kids: 'bg', anim: 'bgpulse', row: '', label: 'none' }, '下级后台忙：胶囊数字黄色轻轻起伏，父对话自己不动');
-    // 测试跑完、丙前台干起活来：胶囊换成底色流光
+    assert.deepEqual(await chip(), { glow: 'none', pulse: 'bgpulse', row: 'none', label: 'none' }, '下级后台忙：胶囊数字闪烁');
     await page.route('**/api/tree*', async r => { const res = await r.fetch(); const j = await res.json(); for (const n of j.nodes || []) if (n.id === 'a.c') n.phase = 'run'; await r.fulfill({ response: res, json: j }); });
+    await page.reload();
+    await page.waitForSelector('.node[data-id="a"] .count[data-kids~="run"]');
+    assert.deepEqual(await chip(), { glow: 'runmove', pulse: 'bgpulse', row: 'none', label: 'none' }, '下级前后台都忙：胶囊同时显示两种动画');
     await writeFile(path.join(home, 'tests-live.json'), '{}');
     await page.waitForFunction(() => document.querySelector('.node[data-id="a"] .count')?.dataset.kids === 'run', null, { timeout: 20000 });
-    assert.deepEqual(await chip(), { kids: 'run', anim: 'runmove', row: '', label: 'none' }, '下级前台忙：胶囊底色流光，父对话自己不动');
+    assert.deepEqual(await chip(), { glow: 'runmove', pulse: 'none', row: 'none', label: 'none' }, '下级前台忙：胶囊底色流光');
     // 展开：胶囊没了，乙的后台忙标记已撤掉
     await page.click('.node[data-id="a"] .caret');
     await page.waitForSelector('.node[data-id="a.b"]');

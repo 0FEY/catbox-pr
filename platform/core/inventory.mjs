@@ -30,6 +30,12 @@ const runCmd = (cmd, args, { cwd, timeout = 15000, shell = false, signal } = {})
   timer = setTimeout(stop, timeout);
   signal?.addEventListener('abort', stop, { once: true });
 });
+// spawnCommand 已经能直接运行 Windows 批处理。按名称交给 Git Bash 会选到同名的另一份启动脚本。
+export async function agentVersion(cmd, bin, run) {
+  const opts = { timeout: 8000 };
+  const direct = /\.ps1$/i.test(bin) ? '' : await run(bin, ['--version'], opts);
+  return direct || (/\.(cmd|bat)$/i.test(bin) ? '' : await run(`${cmd} --version`, [], { ...opts, shell: true }));
+}
 const exists = p => stat(p).then(() => true, () => false);
 const list = p => readdir(p).then(n => n.filter(x => !x.startsWith('.')), () => []);
 async function limited(jobs, n = 4) { const out = []; let i = 0; await Promise.all(Array.from({ length: n }, async () => { while (i < jobs.length) { const k = i++; out[k] = await jobs[k](); } })); return out; }
@@ -125,12 +131,12 @@ export function createInventory({ home, tree, codeDir = '', toolsDir = h('CatBox
     const tools = [], storage = [];
     const group = (box, name) => { let g = box.find(x => x.name === name); if (!g) box.push(g = { name, items: [] }); return g; };
     // 各家 Agent 命令行：装在哪、什么版本
-    // 按系统找命令（Windows 上是 npm 的 .cmd，不经 Git Bash，免得拿到 /c/Users/… 这种路径）；直接跑不了的（.cmd）经 shell 问版本
+    // 按系统找命令（Windows 上是 npm 的 .cmd，不经 Git Bash，免得拿到 /c/Users/… 这种路径）；批处理也走已定位的路径
     for (const [cmd, name] of AGENTS) {
       const at = findCommand(cmd) || (await run(`command -v ${cmd}`, [], { shell: true })).trim().split('\n')[0];
       if (!at) continue;
       const real = await realpath(at).catch(() => at);
-      const ver = ((/\.(cmd|bat|ps1)$/i.test(real) ? '' : await run(real, ['--version'], { timeout: 8000 })) || (await run(`${cmd} --version`, [], { timeout: 8000, shell: true }))).trim().split('\n')[0].slice(0, 60);
+      const ver = (await agentVersion(cmd, real, run)).trim().split('\n')[0].slice(0, 60);
       const root = installRoot(real);
       group(tools, 'Agent 命令行').items.push({ name, use: ver, path: root === real ? await shimTarget(real) : root });
     }

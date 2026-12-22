@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { REMOTE_DIR, readConfig, remote, snapshotBundle } from './win-check.mjs';
 import { ps1File } from '../lib/os.mjs';
+import { withLock } from '../lib/lock-client.mjs';
 
 // 导出的仓库装在那台电脑的哪里（相对用户目录）
 export const PLACES = { catbox: 'CatBox', travelcat: 'CatBox\\templates\\trip-planner', catmoney: 'CatBox\\skills\\catmoney', cupcat: 'CupCat' };
@@ -91,8 +92,12 @@ const runInDesktop = app => [
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // 返回 { skipped } 或 { ok, notes: [...] }
-export async function winDeploy(dirs, { config = readConfig(), log = console.log, waitMs = 15 * 60e3 } = {}) {
+// 换装和测试抢同一台电脑：先拿平台的「windows」锁，有人占着就排队（core/locks.mjs）
+export async function winDeploy(dirs, { config = readConfig(), log = console.log, waitMs = 15 * 60e3, lock = withLock } = {}) {
   if (!config) return { skipped: '没配 Windows 实机' };
+  return lock('windows', '换装猫窝', () => deployNow(dirs, { config, log, waitMs }));
+}
+async function deployNow(dirs, { config, log, waitMs }) {
   const { ps, scp, ssh, hello } = remote(config);
   const down = await hello();
   if (down) return { ok: false, notes: [`连不上：${down}`] };

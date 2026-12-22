@@ -9,23 +9,36 @@ import { excludeArgs, keepCopies, restoreKeeps } from '../core/snapshot-plan.mjs
 
 const put = (f, text = 'x') => { mkdirSync(path.dirname(f), { recursive: true }); writeFileSync(f, text); };
 
-test('个人数据搬出 runtime：对话清单、归档的对话、没了的对话的档案搬进 chats/.catbox；目标已有的不覆盖；钥匙和运行态留在 runtime', async () => {
+test('个人数据搬出 runtime、老名字改新名：对话清单、归档的对话（trash→archived）、没了的对话的聊天记录（archive→history）搬进 chats/.catbox；目标已有的不覆盖；钥匙和运行态留在 runtime', async () => {
   const top = mkdtempSync(path.join(tmpdir(), 'tiers-'));
   try {
     const home = path.join(top, 'runtime'), data = path.join(top, 'chats', '.catbox');
     put(path.join(home, 'roots.json'), '[{"id":"a"}]');
-    put(path.join(home, 'trash', 'index.json'), '[]'); put(path.join(home, 'trash', 'k1', 'a.md'));
+    put(path.join(home, 'trash', 'index.json'), '[{"tid":"k1"}]'); put(path.join(home, 'trash', 'k1', 'a.md'));
     put(path.join(home, 'archive', 'gone', '2026-01', 'talk.jsonl'));
     put(path.join(home, 'devices.json'), '{}'); put(path.join(home, 'connections', 'google', 'token.json'));
     put(path.join(data, 'archive', 'old', '2025-01', 'talk.jsonl'));
+    put(path.join(data, 'trash', 'index.json'), '[{"tid":"k2"}]'); put(path.join(data, 'trash', 'k2', 'b.md'));
     const moved = await movePersonal(home, data, () => {});
-    assert.ok(moved.includes('roots.json') && moved.includes('trash') && moved.includes('archive/gone'), moved.join(','));
+    assert.ok(moved.includes('roots.json') && moved.length > 1, moved.join(','));
     assert.equal(readFileSync(path.join(data, 'roots.json'), 'utf8'), '[{"id":"a"}]');
-    assert.ok(existsSync(path.join(data, 'trash', 'k1', 'a.md')) && existsSync(path.join(data, 'archive', 'gone', '2026-01', 'talk.jsonl')) && existsSync(path.join(data, 'archive', 'old')));
-    assert.ok(!existsSync(path.join(home, 'roots.json')) && !existsSync(path.join(home, 'archive')));
+    assert.ok(existsSync(path.join(data, 'archived', 'k1', 'a.md')) && existsSync(path.join(data, 'archived', 'k2', 'b.md')));
+    assert.deepEqual(JSON.parse(readFileSync(path.join(data, 'archived', 'index.json'), 'utf8')).map(x => x.tid).sort(), ['k1', 'k2'], '两边的归档索引合在一起');
+    assert.ok(existsSync(path.join(data, 'history', 'gone', '2026-01', 'talk.jsonl')) && existsSync(path.join(data, 'history', 'old')));
+    for (const old of ['trash', 'archive']) assert.ok(!existsSync(path.join(data, old)) && !existsSync(path.join(home, old)), `老名字 ${old} 不留`);
+    assert.ok(!existsSync(path.join(home, 'roots.json')));
     assert.ok(existsSync(path.join(home, 'devices.json')) && existsSync(path.join(home, 'connections', 'google', 'token.json')), '钥匙和运行态不动');
     assert.deepEqual(await movePersonal(home, data, () => {}), [], '再起一次什么都不搬');
-    assert.deepEqual(await movePersonal(home, home, () => {}), [], '试用版和测试（两个目录一样）不搬');
+  } finally { rmSync(top, { recursive: true, force: true }); }
+});
+
+test('试用版和测试（运行目录就是个人数据目录）也把老名字改成新名', async () => {
+  const top = mkdtempSync(path.join(tmpdir(), 'tiers-same-'));
+  try {
+    put(path.join(top, 'trash', 'k1', 'a.md')); put(path.join(top, 'archive', 'x', '2026-01', 'talk.jsonl'));
+    await movePersonal(top, top, () => {});
+    assert.ok(existsSync(path.join(top, 'archived', 'k1', 'a.md')) && existsSync(path.join(top, 'history', 'x')));
+    assert.ok(!existsSync(path.join(top, 'trash')) && !existsSync(path.join(top, 'archive')));
   } finally { rmSync(top, { recursive: true, force: true }); }
 });
 

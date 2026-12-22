@@ -1,7 +1,7 @@
 // 发布状态：要公开的各仓库在本机导出克隆（runtime/oss/<仓库>）和 GitHub 上各到哪一版，最近一次导出锁的是哪个提交、过没过、正在导出没有。
 // bin/release.mjs 的 status 和「发布」页（GET /api/dev/release）都用它；只读，不改任何东西。
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { readLive } from './test-plan.mjs';
 
@@ -10,6 +10,23 @@ const run = (cmd, args, { cwd, timeout = 20000 } = {}) => new Promise(resolve =>
 });
 const git = (dir, ...args) => run('git', ['-C', dir, ...args]);
 const readJson = (f, d) => { try { return JSON.parse(readFileSync(f, 'utf8')); } catch { return d; } };
+
+// 发版说明的素材：这个仓库上次发版锁的提交（from，没记过就按它线上最新版本的时间 since）到这次锁的提交 to 之间、
+// 改到它导出目录（清单 include 的 from）的私有提交说明。说明写得细、带内部细节，只给 Agent 归纳用，不原样发出去
+export function noteSources({ root, include, from, since, to }) {
+  const range = from ? [`${from}..${to}`] : [to, ...(since ? [`--since=${since}`] : [])];
+  try {
+    const out = execFileSync('git', ['-C', root, '-c', 'core.quotePath=false', 'log', '--no-merges', '--format=%h %s', ...range, '--', ...include.map(i => i.from)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 16 << 20 });
+    return out.split('\n').filter(Boolean);
+  } catch { return []; }
+}
+// 发版说明能不能用：要有、要写在这次导出开始之后（上一版留下的不算），回问题，没问题回 ''
+export function notesProblem(file, exportedAt) {
+  if (!existsSync(file)) return '还没写发版说明';
+  if (statSync(file).mtimeMs < exportedAt) return '发版说明是上次导出前写的，照这次的改动重写';
+  if (!readFileSync(file, 'utf8').trim()) return '发版说明是空的';
+  return '';
+}
 
 // 版本号：v主.次.修订；不是这个样子的标签不算
 export function parseVersion(tag) {
@@ -25,6 +42,19 @@ export function latestVersion(tags) {
 export function nextVersion(tags) {
   const top = parseVersion(latestVersion(tags));
   return top ? `v${top[0]}.${top[1]}.${top[2] + 1}` : 'v0.0.1';
+}
+
+// git ls-remote 可能同时给出附注标签对象和它指向的提交。
+export function tagHeads(output) {
+  const tags = new Map();
+  for (const line of String(output || '').split('\n')) {
+    const [head, ref] = line.split('\t');
+    if (!ref?.startsWith('refs/tags/')) continue;
+    const peeled = ref.endsWith('^{}');
+    const version = ref.slice('refs/tags/'.length).replace(/\^\{\}$/, '');
+    if (parseVersion(version) && (peeled || !tags.has(version))) tags.set(version, head);
+  }
+  return tags;
 }
 
 // 克隆的 origin 是 GitHub 的话拆出 owner/仓库名
@@ -57,7 +87,7 @@ export async function remoteRepo(dir, slug, { gh = true } = {}) {
   const lines = ls.split('\n').filter(Boolean).map(l => l.split('\t'));
   out.reachable = true;
   out.head = lines.find(([, r]) => r === 'HEAD')?.[0] || '';
-  const tags = lines.map(([, r]) => r.replace(/^refs\/tags\//, '').replace(/\^\{\}$/, '')).filter(t => parseVersion(t));
+  const tags = [...tagHeads(ls).keys()];
   out.version = latestVersion(tags);
   out.tags = [...new Set(tags)];
   if (gh && slug) {
@@ -76,6 +106,7 @@ const readJsonText = s => { try { return JSON.parse(s); } catch { return null; }
 // 工作树（.worktrees/<名>）里跑的也找主目录下的导出克隆
 export const mainOf = root => (path.basename(path.dirname(root)) === '.worktrees' ? path.dirname(path.dirname(root)) : root);
 export async function releaseStatus({ root, home, repos, clones = path.join(mainOf(root), 'runtime', 'oss'), gh = true, alive = () => true }) {
+  const state = readJson(path.join(home, 'release', 'state.json'), {});
   const list = await Promise.all(repos.map(async name => {
     const local = await localRepo(path.join(clones, name));
     const remote = local.exists ? await remoteRepo(local.dir, local.slug, { gh }) : { reachable: false };
@@ -88,10 +119,9 @@ export async function releaseStatus({ root, home, repos, clones = path.join(main
       else sync = (await git(local.dir, 'merge-base', '--is-ancestor', remote.head, 'HEAD')) != null ? 'ahead' : 'behind';
     }
     // 这个仓库有要发的改动才有下一版，按它自己的标签加 0.0.1
-    const next = sync === 'pending' || sync === 'ahead' ? nextVersion([...(remote.tags || []), local.version || ''].filter(Boolean)) : '';
+    const next = state.pending?.[name]?.version || (sync === 'pending' || sync === 'ahead' ? nextVersion(remote.reachable ? remote.tags : [local.version]) : '');
     return { name, local, remote, sync, next };
   }));
-  const state = readJson(path.join(home, 'release', 'state.json'), {});
   const runs = readJson(path.join(home, 'export-tests.json'), { runs: [] }).runs || [];
   const last = runs[0] ? { at: runs[0].at, ok: !!runs[0].ok, failed: runs[0].failed || [], partial: !!runs[0].partial, commit: runs[0].commit || '' } : null;
   const live = readLive(home, alive).export || null;
@@ -117,13 +147,19 @@ export function prepareClone(dir, version) {
   const remote = g('rev-parse', '--verify', '-q', 'origin/main');
   if (existsSync(path.join(dir, '.git', 'MERGE_HEAD'))) {
     if (unresolved().length) return { push: false, online: [], conflicts: unresolved() };
-    g('add', '-A'); g('commit', '-q', '--no-edit');
+    if (g('add', '-A') == null || g('commit', '-q', '--no-edit') == null) throw new Error('合并提交没有写成');
   }
-  if (g('status', '--porcelain')) { g('add', '-A'); g('commit', '-q', '-m', version); }
+  const dirty = g('status', '--porcelain');
+  if (dirty == null) throw new Error('读不到导出克隆的工作区状态');
+  if (dirty && (g('add', '-A') == null || g('commit', '-q', '-m', version) == null)) {
+    throw new Error('导出的改动没有提交成功');
+  }
   let online = [];
   if (remote && g('merge-base', '--is-ancestor', remote, 'HEAD') == null) {
     online = (g('diff', '--name-only', g('merge-base', 'HEAD', remote) || remote, remote) || '').split('\n').filter(Boolean);
     if (g('merge', '--no-edit', '-q', '-m', `合并线上的改动（${version}）`, 'origin/main') == null) return { push: false, online, conflicts: unresolved().length ? unresolved() : ['合并失败'] };
   }
-  return { push: g('rev-parse', 'HEAD') !== remote, online, conflicts: [] };
+  const head = g('rev-parse', 'HEAD');
+  if (!head) throw new Error('读不到导出克隆的提交');
+  return { push: head !== remote, online, conflicts: [] };
 }

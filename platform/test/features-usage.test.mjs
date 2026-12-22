@@ -260,7 +260,7 @@ test('Antigravity 生图只显示能不能用：能用绿点、用完红点带�
   const [ring] = P.ringsOf([{ key: 'five', label: '5 小时', left: 40, resetAt: 0 }, { key: 'week', label: '每周', left: 26, resetAt: 0 }]);
   assert.equal(ring.className, 'ring', 'Codex 这种有数的照常画圈');
 });
-test('额度颜色看剩的比例除以时间剩的比例：0 红，一半黄，相等绿，两倍及以上 #00ff99', async () => {
+test('额度颜色看剩的比例除以时间剩的比例：0 红，2/3 黄，相等绿，两倍及以上 #00ff99', async () => {
   const src = await readFile(path.join(platRoot, 'lib/agent/model-picker.js'), 'utf8');
   const mk = tag => ({ tag, className: '', style: { setProperty(k, v) { this[k] = v; } }, dataset: {}, classList: { add() {} }, children: [], append(...c) { this.children.push(...c); }, setAttribute() {}, set textContent(v) { this.text = v; } });
   const win = {};
@@ -272,9 +272,9 @@ test('额度颜色看剩的比例除以时间剩的比例：0 红，一半黄，
   const color = (left, timeLeft) => P.paceColor(week(left, timeLeft), 'week');
   assert.equal(hue(50, 50), 145, '剩的和时间一样：绿');
   assert.equal(color(50, 50), 'oklch(0.72 0.17 145)');
-  assert.equal(hue(30, 60), 90, '剩的是时间的一半：黄');
-  assert.ok(hue(45, 60) > 90 && hue(45, 60) < 145, '一半到相等之间：黄绿之间');
-  assert.ok(hue(15, 60) > 25 && hue(15, 60) < 90, '不到一半：黄转红');
+  assert.equal(hue(40, 60), 90, '剩的是时间的 2/3：黄');
+  assert.ok(hue(50, 60) > 90 && hue(50, 60) < 145, '2/3 到相等之间：黄绿之间');
+  assert.ok(hue(20, 60) > 25 && hue(20, 60) < 90, '不到 2/3：黄转红');
   assert.equal(hue(1, 100) <= 27, true, '接近 0：红');
   assert.equal(color(80, 40), '#00ff99', '两倍：#00ff99');
   assert.equal(color(100, 20), '#00ff99', '两倍以上也是 #00ff99');

@@ -170,3 +170,16 @@ test('Codex：干活期间的推理/命令输出增量通知发出 alive，避�
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('ACP：要接的旧会话绑定在旧目录（项目搬家/改名）时，不强行 session/load，直接新开一段并报新编号', async () => {
+  const t = await drive(() => ({ resume: 'other' }));
+  try {
+    await t.d.start();
+    assert.equal(t.d.id(), 'new-1', '换成新开的会话编号');
+    assert.ok(t.evs.some(e => e.t === 'fresh' && /旧目录/.test(e.text)), '发出 fresh 事件说明绑定在旧目录');
+    assert.ok(t.evs.some(e => e.t === 'id' && e.id === 'new-1'), '报出新会话编号给宿主更新');
+    const calls = await t.calls();
+    assert.equal(calls.some(c => c.method === 'session/load'), false, '不调 session/load 复用绑定了旧目录的会话');
+    assert.equal(calls.some(c => c.method === 'session/new'), true, '走 session/new 在当前新目录开新会话');
+  } finally { await t.done(); }
+});

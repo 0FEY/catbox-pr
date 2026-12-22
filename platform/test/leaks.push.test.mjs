@@ -8,20 +8,23 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir, availableParallelism } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { testHome } from '../core/dev.mjs';
+import { orderByDuration, readDurations } from '../core/test-plan.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url)), plat = path.dirname(here);
 const LINGER_MS = 5000, FILE_MAX_MS = 5 * 60000;
 
 test('提交档每个测试文件测完几秒内自己退出，不留服务、子进程、定时器', { timeout: 60 * 60000 }, async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'catbox-leaks-')), out = path.join(dir, 'after.jsonl');
-  const files = readdirSync(here).filter(f => f.endsWith('.test.mjs') && !f.endsWith('.push.test.mjs')).sort();
+  const rawFiles = readdirSync(here).filter(f => f.endsWith('.test.mjs') && !f.endsWith('.push.test.mjs')).sort();
+  const files = orderByDuration(rawFiles, readDurations(testHome(plat)));
   const exits = new Map();
   const one = f => new Promise(resolve => {
     const child = spawn(process.execPath, ['--import', pathToFileURL(path.join(here, '_leak-hook.mjs')).href, path.join(here, f)], { cwd: plat, env: { ...process.env, CATBOX_TEST: '1', CATBOX_LEAK_OUT: out }, stdio: 'ignore', windowsHide: true });
     const cap = setTimeout(() => child.kill('SIGKILL'), FILE_MAX_MS);
     child.on('exit', () => { clearTimeout(cap); exits.set(path.join(here, f), Date.now()); resolve(); });
   });
-  const queue = [...files], n = Math.max(2, Math.min(4, Math.floor(availableParallelism() / 2)));
+  const queue = [...files], n = Math.max(4, Math.min(8, availableParallelism() - 2));
   try {
     await Promise.all(Array.from({ length: n }, async () => { while (queue.length) await one(queue.shift()); }));
     const ends = new Map();

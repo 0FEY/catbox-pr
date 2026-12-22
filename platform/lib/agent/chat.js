@@ -457,8 +457,10 @@ function altsOf(s) {
   }
   return alts.map((a, i) => ({ label: cutLabel(a, 30), send: a, rec: i === rec }));
 }
-// 「1. 题：」下面挂「- A（推荐）：…」「- **B**. …」「- **1a（推荐）**：…」的写法：每道编号题一组，下面的字母子项是它的选项（结尾最多再跟两行别的话）
-function nestedAsks(lines0) {
+// 「1. 题：」下面挂「- A（推荐）：…」「- **B**. …」「- **1a（推荐）**：…」的写法：每道编号题一组，下面的字母子项是它的选项。
+// 比选项缩进更深的行是选项的说明，比题号缩进深的别的行是题的说明，都跳过；没给选项的题是开放题，出一组只有「其他」框的（至少得有一题给了两个以上选项）。
+// 题目这一段得在回复末尾（后面最多再跟两行别的话）；前一行明说「要你定的问题 / 几件事要你定」的，后面再跟附注也认
+function nestedAsks(rows0) {
   const REC_OPT = '(?:[（(]\\s*(?:推荐|recommended)(?:\\s*[，,：:—-][^）)\\n]{1,24})?\\s*[)）])';
   const normLine = l => {
     // 编号题行首被加粗包住：**1. 题干？** → 1. 题干？
@@ -472,32 +474,51 @@ function nestedAsks(lines0) {
     if (oWhole) return `${oWhole[1] || ''}${oWhole[2]}${oWhole[3] || ''}：${oWhole[4]}${oWhole[5]}`;
     return l;
   };
-  const lines = lines0.map(normLine);
+  const rows = rows0.map(r => ({ ind: r.ind, t: normLine(r.t) }));
   const Q = /^(\d{1,2})[.、)）]\s+(.+)$/;
   const O = new RegExp(`^(?:[-*]\\s*)?((?:\\d+)?[A-Ea-e])\\s*(${REC_OPT})?\\s*[：:.、)）]\\s*(.+)$`, 'i');
-  const hit = l => Q.test(l) || O.test(l);
-  let k = lines.length - 1, skipped = 0;
-  while (k >= 0 && !hit(lines[k]) && skipped < 2) { k--; skipped++; }
-  if (k < 0 || !hit(lines[k])) return null;
-  let st = k;
-  while (st > 0 && hit(lines[st - 1])) st--;
-  const groups = [];
-  for (let i = st; i <= k; i++) {
-    const o = O.exec(lines[i]);
-    if (o && /^[-*]/.test(lines[i]) || (o && groups.length && !Q.test(lines[i]))) {
-      if (!groups.length) return null;
-      const rawT = o[3].replace(/[。.；;]+$/, '').trim();
-      const rec = !!o[2] || REC_MARK.test(rawT);
-      const t = rawT.replace(REC_MARK, '').replace(/^[：:，,\s]+|[：:，,\s]+$/g, '').trim() || rawT;
-      groups.at(-1).options.push({ label: cutLabel(`${o[1]}：${t}`, 30), send: `${o[1]}：${t}`, rec });
-      continue;
-    }
-    const q = Q.exec(lines[i]);
-    if (!q) return null;
-    groups.push({ title: titleOf(q[2]), key: q[1], options: [] });
+  // 找最后一段题：从一道编号题起，往下是题、选项或比题号缩进深的说明行
+  let block = null;
+  for (let i = 0; i < rows.length;) {
+    if (!Q.test(rows[i].t)) { i++; continue; }
+    const qInd = rows[i].ind;
+    let j = i + 1;
+    while (j < rows.length && ((rows[j].ind === qInd && Q.test(rows[j].t)) || rows[j].ind > qInd || O.test(rows[j].t))) j++;
+    block = { st: i, end: j, qInd };
+    i = j;
   }
-  if (!groups.length || groups.some(g => g.options.length < 2)) return null;
-  return groups;
+  if (!block) return null;
+  const head = rows[block.st - 1]?.t || '';
+  if (rows.length - block.end > 2 && !TASKS.test(head)) return null;
+  const groups = [];
+  let optInd = -1;
+  for (let i = block.st; i < block.end; i++) {
+    const { ind, t } = rows[i];
+    const q = ind === block.qInd && Q.exec(t);
+    if (q) { groups.push({ title: titleOf(q[2]), key: q[1], options: [], ask: /[？?]/.test(q[2]), raw: q[2] }); optInd = -1; continue; }
+    let o = O.exec(t);
+    // 题本身是问句时，下面不带字母的「- **做法（推荐）**：说明」「- 做法。」也是选项：加粗的那段（没加粗取冒号前）当选项
+    if (!o && groups.at(-1).ask && (optInd < 0 || ind === optInd)) {
+      const b = /^[-*•]\s+(?:\*\*([^*]{1,40})\*\*|([^：:*]{1,40}?)(?:[：:]|[。.；;]?$))/.exec(t);
+      const lbl = (b?.[1] || b?.[2] || '').replace(/[。.；;：:]+$/, '').trim();
+      if (lbl) o = [t, '', REC_MARK.test(lbl) ? '（推荐）' : '', lbl.replace(REC_MARK, '').trim()];
+    }
+    // 选项缩进跟这题第一个选项一样；更深的是选项的说明
+    if (!o || (optInd >= 0 && ind > optInd)) continue;
+    if (optInd < 0) optInd = ind;
+    const rawT = o[3].replace(/[。.；;]+$/, '').trim();
+    const rec = !!o[2] || REC_MARK.test(rawT);
+    const txt = rawT.replace(REC_MARK, '').replace(/^[：:，,\s]+|[：:，,\s]+$/g, '').trim() || rawT;
+    const said = o[1] ? `${o[1]}：${txt}` : txt;
+    groups.at(-1).options.push({ label: cutLabel(said, 30), send: said, rec });
+  }
+  if (groups.some(g => g.options.length === 1) || !groups.some(g => g.options.length >= 2)) return null;
+  // 没给选项、问的是行不行的题：出「可以 / 先不要」
+  for (const g of groups) {
+    const asks = g.options.length ? [] : asksOf(g.raw.replace(/\*\*/g, ''));
+    if (asks.length && asks.every(isYesNo)) g.options = [{ label: '可以', send: '可以' }, { label: '先不要', send: '先不要' }];
+  }
+  return groups.map(({ ask, raw, ...g }) => g);
 }
 // 回复结尾的参考 / 来源链接不算选项：「参考：」这一行连同后面的链接列表、末尾只放链接的行都先拿掉，再把 [字](网址) 换成字
 const REF_HEAD = /^(?:#+\s*)?(?:\*\*)?(?:参考(?:资料|链接)?|来源|出处|资料|引用|相关链接|链接|sources?|references?|links?)(?:\*\*)?\s*[：:]?(?:\*\*)?$/i;
@@ -528,11 +549,19 @@ function quickRepliesFor(raw) {
   // 保留缩进：更深的子行是上一项的说明，收选项时跳过
   const rows = raw0.map(l => ({ ind: l.length - l.trimStart().length, t: l.trim() }));
   if (SELF_TALK.test(rows.at(-1).t)) return [];
-  const nested = nestedAsks(rows.map(r => r.t));
+  const nested = nestedAsks(rows);
   if (nested) return nested;
   const lines = rows.map(r => ({ ind: r.ind, t: optLine(r.t) }));
   const ASK = /[？?]|选哪|哪一个|哪个好|哪一种|哪个编号|挑一版|回个?(?:数字|编号|序号)|选一个编号|确认一下|choose|which option|prefer/i;
-  if (!ASK.test(lines.slice(-12).map(l => l.t).join('\n'))) return [];
+  // 明说「要你定的问题 / 几件事要你定」、紧跟着编号列表的：这个列表就是要问的，后面再跟附注也认（取最后这样一段）
+  let askedEnd = -1;
+  for (let i = lines.length - 2; i >= 0 && askedEnd < 0; i--) {
+    if (!TASKS.test(lines[i].t) || !ENTRY.test(lines[i + 1].t)) continue;
+    const ind = lines[i + 1].ind;
+    askedEnd = i + 1;
+    for (let j = i + 2; j < lines.length && (lines[j].ind > ind || (lines[j].ind === ind && ENTRY.test(lines[j].t))); j++) if (lines[j].ind === ind) askedEnd = j;
+  }
+  if (askedEnd < 0 && !ASK.test(lines.slice(-12).map(l => l.t).join('\n'))) return [];
   const lastLine = lines.at(-1).t;
   const lastAlts = altsOf(lastLine);
   // 编号列表得在回复末尾：后面最多再跟两行（通常是问话，更深的说明行不算）；隔了大段别的话的列表是在交代事情，不是在问
@@ -542,6 +571,7 @@ function quickRepliesFor(raw) {
     if (!lines[end].ind && ++tail > 2) { end = -1; break; }
     end--;
   }
+  if (end < 0 || end < askedEnd) end = askedEnd;
   const base = end >= 0 ? lines[end].ind : 0;
   let st = end + 1;
   for (let i = end; i >= 0 && entries.length < 9; i--) {
@@ -930,7 +960,7 @@ if (HOME) fetch('/api/agents').then(r => (r.ok ? r.json() : null)).catch(() => n
 function loadApps(again = false) {
   welcomeApps = null; if (again) syncWelcome();
   return fetch('/api/templates').then(r => (r.ok ? r.json() : null)).catch(() => null).then(j => {
-    welcomeApps = Array.isArray(j?.templates) ? j.templates.filter(x => x && !x.requires).map(x => ({ id: String(x.id), name: String(x.name || x.id) })) : false;
+    welcomeApps = Array.isArray(j?.templates) ? j.templates.filter(x => x && !(Array.isArray(x.requires) ? x.requires.length : x.requires)).map(x => ({ id: String(x.id), name: String(x.name || x.id) })) : false;
     syncWelcome();
   });
 }
@@ -1006,7 +1036,7 @@ function syncWorking(p) {
 // 一轮刚干完时后台任务可能还没记上：没看到在等的，过一会儿再看两眼（BG_RETRY）
 var bgTimer = 0, bgPhase = null, bgSeq = 0;
 // 测试可以先在页面上放 window.CATBOX_BG_RETRY 把间隔调短
-var BG_NAME = { wake: '定时回来', relay: '等回话' }, BG_RETRY = Array.isArray(window.CATBOX_BG_RETRY) ? window.CATBOX_BG_RETRY : [2000, 6000];
+var BG_NAME = { wake: '定时回来', relay: '等回话', lock: '等资源' }, BG_RETRY = Array.isArray(window.CATBOX_BG_RETRY) ? window.CATBOX_BG_RETRY : [2000, 6000];
 // 在外壳里开一个盖住整个 App 的弹窗装这个页面；单独打开时开新标签
 function openPopupPage(title, url) {
   if (window.parent && window.parent !== window) window.parent.postMessage({ catbox: 'popup', title, url }, '*');
@@ -1050,8 +1080,8 @@ async function loadWaiting(retry = []) {
         box.append(one);
         return;
       }
-      // 能点开的：等回话的直接跳到那段对话，其余打开运行详情弹窗并定位到这一项
-      const go = it.kind === 'relay' && it.chat
+      // 能点开的：等回话的、等资源的直接跳到那段对话（等资源的跳到占着它的那段），其余打开运行详情弹窗并定位到这一项
+      const go = (it.kind === 'relay' || it.kind === 'lock') && it.chat
         ? e => { e.stopPropagation(); window.parent?.postMessage({ catbox: 'go', id: it.chat }, '*'); }
         : e => { e.stopPropagation(); openRunDetail(idx); };
       const one = el('button', 'bgitem link');
@@ -1063,7 +1093,7 @@ async function loadWaiting(retry = []) {
         const tag = el('b', '', kind);
         one.append(tag);
       }
-      const rawWhat = it.kind === 'relay' ? it.name : it.task;
+      const rawWhat = it.kind === 'relay' ? it.name : it.kind === 'lock' ? [it.name, it.task].filter(Boolean).join(' · ') : it.task;
       const what = it.kind === 'test' && rawWhat && window.catboxT
         ? rawWhat.split('、').map(s => window.catboxT(s)).join(document.documentElement.lang === 'en' ? ', ' : '、')
         : rawWhat;
@@ -1560,7 +1590,6 @@ function drawPick() {
 }
 function choose(want) {
   for (const b of [vendorBox, modelBox]) b.disabled = true;
-  if (tune) (tune.tunes ||= {})[want.agent] = { model: want.model, effort: want.effort || '' };
   const picked = tune?.models?.find(x => x.agent === want.agent && x.model === want.model);
   const lbl = picked ? `${want.agent !== tune?.agent ? `${picked.group} ` : ''}${picked.name}${want.effort ? ` · ${EFFORT[want.effort] || want.effort}` : ''}` : (want.model || want.agent || '');
   const busy = phase === 'run' || phase === 'ask';
@@ -1575,7 +1604,7 @@ function choose(want) {
   } else waitUsage();
   window.parent.postMessage({ catbox: 'pick', ...want }, '*');
 }
-// 换厂商：用这一段在它下面选过的模型强度，没选过用它第一个模型
+// 换厂商：用最近在任意对话确认的模型和强度，没选过用第一个模型
 // 换厂商要停下这一段、交接给另一家：先问一句，不换就把下拉放回去
 const sure = $('sure');
 function ask(title, text, yes = '换') {
@@ -1855,7 +1884,7 @@ function openModelDialog(anchorBtn) {
     if (popFor?.sel !== 'dialog' || !dialogDraft) return;
     const mainCard = window.catboxPicker.card({
       models: tune.models, draft: dialogDraft, usage: agentUsageInfo, loaded: allUsageLoaded, login: loginBtn,
-      prefer: ag => (ag === tune.agent ? { model: tune.model, effort: tune.effort } : (tune.tunes?.[ag] || {})),
+      prefer: ag => tune.tunes[ag],
       onChange: render,
     });
 
@@ -1992,6 +2021,7 @@ function applyTune(d) {
     drawUsage(wins, !!cached.authNeeded);
   } else if (tune.models.length) waitUsage();
   under.hidden = !tune.models.length;
+  dialogRender?.();
 }
 // 刷新后第一帧就把底下的模型和额度画出来：用这一段上次的模型清单（本页存）和外壳存的各家额度（同源 catbox.usageCache），
 // 外壳的新数据到了再原地换掉，不等、不闪、不跳

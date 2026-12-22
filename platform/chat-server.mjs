@@ -8,6 +8,7 @@ import { createTerm as createService } from './lib/term/service.mjs';
 import { idOk } from './core/tree.mjs';
 import { holdsBack } from './lib/start-plan.mjs';
 import { homeDir, personalDir } from './server.mjs';
+import { HISTORY } from './core/personal.mjs';
 
 // 收闲着的对话之前问主服务：后台还等着东西（后台命令、Monitor、回来时间）的不收，只等别的对话回话的照收；问不到当它在等
 export const waitingProbe = main => async id => { try { const r = await fetch(`${main}/api/chat/waiting?id=${encodeURIComponent(id)}`, { signal: AbortSignal.timeout(10000) }); if (!r.ok) return true; return holdsBack((await r.json()).items); } catch { return true; } };
@@ -18,11 +19,11 @@ export function createChat({ mainPort = Number(process.env.CATBOX_PORT || 4500),
   const onNative = (id, agent, native, cwd) => fetch(`${main}/api/chat/native`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify({ id, agent, native, cwd }), signal: AbortSignal.timeout(10000) }).catch(() => {});
   // 贴进来的图和文件统一存进平台运行目录的 uploads/<项目>/（定期自动清理），不污染项目目录
   const uploadDir = (_cwd, id) => path.join(homeDir(), 'uploads', String(id || 'misc').replace(/[^\p{L}\p{N}_.-]+/gu, '_'));
-  // 平台自己的对话档案：记在对话自己目录的 .catbox/history/<YYYY-MM>/；不知道目录的才放 <运行目录>/archive/<编号>/（见 lib/agent/archive.mjs）
+  // 平台自己的对话档案：记在对话自己目录的 .catbox/history/<YYYY-MM>/；对话已经没了的放个人数据目录的 history/<编号>/（见 lib/agent/archive.mjs）
   // 一段对话因为额度用完停下：马上告诉主服务（core/limits.mjs），不用等它下一回来看
   const onLimit = (id, limit) => fetch(`${main}/api/limits/hit`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify({ id, ...limit }), signal: AbortSignal.timeout(10000) }).catch(() => {});
   const stillWaiting = waitingProbe(main);
-  return createService({ idOk, resolve, onNative, onLimit, uploadDir, stillWaiting, archiveDir: path.join(personalDir(), 'archive'), ...opts });
+  return createService({ idOk, resolve, onNative, onLimit, uploadDir, stillWaiting, archiveDir: path.join(personalDir(), HISTORY), ...opts });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {

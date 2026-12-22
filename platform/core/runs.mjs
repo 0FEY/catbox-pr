@@ -2,10 +2,10 @@
 // 一律经这里起（POST /api/runs，命令行 bin/catbox-run.mjs）或认领已经起好的（/api/runs/adopt），记着是哪段对话起的；不许 nohup / & 甩到后台。
 // 什么时候收：起它的对话闲了 idle 分钟（默认 15，0 = 不按闲收）、那段对话或项目没了、工作目录没了；进程自己退了就划掉。
 // 兜底清扫（主服务每分钟一次）：没登记、父进程已是 1（被甩到后台的）、工作目录或脚本落在 CatBox 根目录或临时目录下的，算「没人认领」：
-//   脚本已经不在了、或工作目录在工作树 / 临时目录下且已经不在了 → 直接收；无头模拟器（-no-window，不管父进程）没人认领、又没有对话在忙满 3 分钟 → 收；
+//   脚本已经不在了、工作目录或命令里指着的目录在工作树 / 临时目录下且已经不在了、起它的 Agent 已经没了（Agent 包在命令外面的那层 shell 成了孤儿，连同一进程组）→ 直接收；无头模拟器（-no-window，不管父进程）没人认领、又没有对话在忙满 3 分钟 → 收；
 //   其余列在猫窝「开发 › 后台」，用户点了才停。平台自己管的服务（procs.json 里的、项目声明的端口上在听的）、主服务、对话服务，
 //   以及大家共用的常驻工具（adb 服务、ollama）不算。
-import { closeSync, existsSync } from 'node:fs';
+import { closeSync, existsSync, realpathSync } from 'node:fs';
 import { mkdir, open, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -19,7 +19,11 @@ export const EMULATOR = /(?:^|\/)(?:qemu-system-\S+|emulator)\s.*-no-window\b/;
 const SCRIPT = /\.(?:mjs|cjs|js|ts|py|sh)$/;
 // 共用的常驻工具：谁起的都不算没人认领（收了会断掉手机连接、本地模型）
 const SHARED = /(?:^|\/)adb\b.*\bfork-server\b|(?:^|\/)ollama\s+serve\b/;
+// Agent 命令行跑后台命令时套在外面的那层 shell：Claude 的命令都先 source 它自己存的 shell 快照
+const AGENT_WRAP = /[\\/]\.claude[\\/]shell-snapshots[\\/]snapshot-/;
 const IDLE_MIN = 15, EMU_GRACE_MS = 3 * 60e3;
+// 临时目录的真实路径（Mac 上 /var 是 /private/var 的软链，命令行里常写的是真实路径）
+const realTmp = () => { try { return realpathSync(tmpdir()); } catch { return tmpdir(); } };
 
 // 已跑时长（ps 的 [[dd-]hh:]mm:ss）→ 毫秒
 export const etimeMs = s => Math.max(0, etimeOs(s));
@@ -49,6 +53,16 @@ export function findOrphans({ rows, claimed, cwd, roots, soft = roots, exists = 
   const absolute = t => /^(?:\/|[A-Za-z]:[\\/])/.test(t);
   // 跑的是哪个脚本：前三段里先找脚本文件（node 本身常是绝对路径，不能当成脚本），没有再看第一段是不是绝对路径的程序
   const script = r => { const t = r.cmd.split(/\s+/).slice(0, 3).map(x => x.replace(/^"|"$/g, '')).filter(absolute); return t.find(x => SCRIPT.test(x)) || (t[0] === r.cmd.split(/\s+/)[0].replace(/^"|"$/g, '') ? t[0] : '') || ''; };
+  // Agent 命令行包在外面的那层 shell（Claude 的后台命令都套着它）成了孤儿：起它的 Agent 已经没了，这一层和同一进程组里的都是没主的
+  const orphanOf = r => r.ppid === 1 || !byPid.has(r.ppid);
+  const deadAgent = new Set(rows.filter(r => AGENT_WRAP.test(r.cmd) && orphanOf(r) && !isOwned(r)).map(r => r.pgid).filter(g => g > 1));
+  // 命令里指着工作树或临时目录下的某个目录（服务一个临时目录的页面、处理一个临时工程），那一层目录已经没了：手里的活早没了
+  const goneArg = r => r.cmd.split(/\s+/).map(x => x.replace(/^["']|["']$/g, '')).filter(absolute).some(t => {
+    const v = norm(t), root = soft.map(norm).filter(x => v.startsWith(x.endsWith('/') ? x : `${x}/`)).sort((a, b) => b.length - a.length)[0];   // 最贴近的那个根：临时目录在 /private/var/folders/…/T 下
+    if (!root) return false;
+    const first = v.slice(root.replace(/\/$/, '').length + 1).split('/')[0];
+    return !!first && !exists(`${root.replace(/\/$/, '')}/${first}`);
+  });
   const out = [], inFamily = new Set();
   for (const r of rows) {
     if (r.pid <= 1 || (uid >= 0 && r.uid !== undefined && r.uid !== uid) || isOwned(r) || inFamily.has(r.pid) || SHARED.test(r.cmd) || systemProgram(r.cmd.split(/\s+/)[0])) continue;
@@ -59,7 +73,7 @@ export function findOrphans({ rows, claimed, cwd, roots, soft = roots, exists = 
     const ours = emu || under(dir) || under(bin);
     if (!ours) continue;
     if (!servers && /[\\/](server|chat-server)\.mjs$/.test(bin) && exists(bin.replace(/[^\\/]+$/, `core${bin.includes('\\') ? '\\' : '/'}runs.mjs`))) continue;
-    const gone = (under(bin) && !exists(bin)) || (inside(dir, soft) && !exists(dir));
+    const gone = (under(bin) && !exists(bin)) || (inside(dir, soft) && !exists(dir)) || deadAgent.has(r.pgid) || goneArg(r);
     const fam = family(r.pid);
     for (const k of fam) inFamily.add(k);
     const mb = [r.pid, ...fam].reduce((s, p) => s + (byPid.get(p)?.mb || 0), 0);
@@ -80,7 +94,7 @@ export function createRuns({
   alerts = null,
 }) {
   const book = path.join(home, 'runs.json'), logs = path.join(home, 'logs');
-  const temps = [tmpdir(), '/tmp', '/private/tmp', '/private/var/folders'].map(p => path.resolve(p));
+  const temps = [tmpdir(), realTmp(), '/tmp', '/private/tmp', '/private/var/folders'].map(p => path.resolve(p));
   const roots = [...new Set([rootDir, ...temps].filter(Boolean).map(p => path.resolve(p)))];
   const soft = [...new Set([rootDir && path.join(path.resolve(rootDir), '.worktrees'), ...temps].filter(Boolean))];
   const idleSince = new Map(), emuSeen = new Map(), stopping = new Set();

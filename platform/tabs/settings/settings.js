@@ -1,4 +1,4 @@
-// 设置页四个 Tab：通用（皮肤/语言）、Agent（对话模型勾选 + 生图模型选择）、连接（设备、网页版、备份与仓库、各平台账号）、数据（本地需要备份的数据各多大）。
+// 设置页四个 Tab：通用（皮肤/语言）、Agent（对话模型勾选 + 生图模型选择）、连接（设备、网页版、备份与仓库、各平台账号）、备份（存在哪、占多大、怎么涨、本地要备的数据各多大；页签编号仍是 data）。
 import { drawDevices } from './devices.js';
 import { drawWebAccess } from './web-access.js';
 import { drawHosts } from './hosts.js';

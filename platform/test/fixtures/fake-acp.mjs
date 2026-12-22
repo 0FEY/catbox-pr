@@ -14,7 +14,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   const p = m.params || {};
   switch (m.method) {
     case 'initialize': return reply({ agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } } });
-    case 'session/list': return reply({ sessions: [{ sessionId: 'old-1', cwd: `file://${encodeURI(p.cwd)}`, updatedAt: '2026-12-01' }, { sessionId: 'other', cwd: '/elsewhere', updatedAt: '2026-12-09' }] });
+    case 'session/list': return reply({ sessions: [{ sessionId: 'old-1', cwd: `file://${encodeURI(p.cwd || process.cwd())}`, updatedAt: '2026-12-01' }, { sessionId: 'other', cwd: '/elsewhere', updatedAt: '2026-12-09' }] });
     case 'session/load':
       if (p.sessionId === 'gone-1') return send({ id: m.id, error: { code: -32002, message: '找不到这段' } });
       if (p.sessionId === 'late-1') {

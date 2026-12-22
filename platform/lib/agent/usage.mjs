@@ -120,15 +120,23 @@ function runCmd(bin, args) {
   });
 }
 
-// 问 codex app-server 一次额度，问完收掉
+// 问 codex app-server 一次额度，问完收掉。
+// 令牌过期时 Codex 自己会拿续期令牌换新的、写回 auth.json，但要一会儿：头一回撞上过期先等它续上再问一次，别马上收掉进程（收早了永远续不上，一直显示未登录）
+export const EXPIRED = /token_expired|expired|401/i;
+export async function readCodexLimits(rpc, { wait = ms => new Promise(r => setTimeout(r, ms)), refreshMs = 4000 } = {}) {
+  await rpc.call('initialize', { clientInfo: { name: 'catbox', title: 'CatBox', version: '1' } });
+  rpc.notify('initialized');
+  try { return (await rpc.call('account/rateLimits/read', {}))?.rateLimits || null; }
+  catch (e) {
+    if (!EXPIRED.test(String(e?.message || e))) throw e;
+    await wait(refreshMs);
+    return (await rpc.call('account/rateLimits/read', {}))?.rateLimits || null;
+  }
+}
 async function codexLimits() {
   const rpc = createRpc({ command: 'codex', args: ['app-server'], cwd: tmpdir(), env: agentEnv(), jsonrpc: false });
   const timer = setTimeout(() => rpc.kill(), RUN_MS);
-  try {
-    await rpc.call('initialize', { clientInfo: { name: 'catbox', title: 'CatBox', version: '1' } });
-    rpc.notify('initialized');
-    return (await rpc.call('account/rateLimits/read', {}))?.rateLimits || null;
-  } finally { clearTimeout(timer); rpc.kill(); }
+  try { return await readCodexLimits(rpc); } finally { clearTimeout(timer); rpc.kill(); }
 }
 
 // CodeBuddy 每次回话的记录里带着这个模型的额度：rawUsage.quota = { model, percent（用了百分之几）, reset_at（秒）, shared_models }

@@ -10,8 +10,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { readJson, renameRetry, writeJson } from '../lib/agent/jsonfile.mjs';
 import { platformDrive } from './drive.mjs';
 import { expandRel, sizeOf } from './snapshot-plan.mjs';
+import { ARCHIVED, HISTORY } from './personal.mjs';
+import { runSnapshot } from './snapshot-run.mjs';
 import { historyOf, safeId } from '../lib/agent/archive.mjs';
-import { applyTarget, targetStatus } from './backup-target.mjs';
+import { applyTarget, belongsToBackupRepo, targetFile, targetStatus } from './backup-target.mjs';
 import { EXPORT_REVIEW, listTests, readDurations, readLive, templateTests } from './test-plan.mjs';
 import { alive, shellDataDir, spawnShell } from '../lib/os.mjs';
 import { jsonFrom } from '../lib/agent/agents.mjs';
@@ -100,12 +102,14 @@ export function parseTestOutput(text = '') {
   const cases = [];
   const tiers = { mac: { pass: 0, fail: 0 }, android: { pass: 0, fail: 0 }, ios: { pass: 0, fail: 0 } };
   let inCov = false;
+  let inFailureSummary = false;
   let coverage = null;
   const covFiles = [];
   const dirStack = [];
 
   for (const line of clean.split('\n')) {
-    const m = line.match(/^\s*([✔✖])\s+(.+?)\s+\(([\d.]+)\s*(ms|s)\)\s*$/);
+    if (/^ℹ\s+failing tests:/i.test(line)) { inFailureSummary = true; continue; }
+    const m = inFailureSummary ? null : line.match(/^\s*([✔✖])\s+(.+?)\s+\(([\d.]+)\s*(ms|s)\)\s*$/);
     if (m) {
       const ms = m[4] === 's' ? Math.round(Number(m[3]) * 1000) : Math.round(Number(m[3]) * 10) / 10;
       const ok = m[1] === '✔';
@@ -164,7 +168,7 @@ function sumNumstat(out) {
 
 // 测试分四类，各记一份、测试页一框四排，每类一个技能写怎么跑（skills/<skill>/SKILL.md）：
 // 提交、推送是自动跑的脚本（提交：npm test，核心那批两分钟内，合回 main 时自动跑；推送：npm run test:push，全部自动测试，推私有仓库时钩子自动跑）；
-// 审核、模拟是用户叫起才跑的 Agent 活（审核：审规范、对齐规范和代码、审代码；模拟：AI 当人类测试员换着法子用、截图找问题），进度用 bin/test-log.mjs 记
+// 优化、模拟是用户叫起才跑的 Agent 活，进度用 bin/test-log.mjs 记。
 export const TEST_TIERS = [
   { id: 'commit', name: '提交', command: 'npm test', skill: 'catbox-test-commit', file: 'dev-tests.json' },
   { id: 'push', name: '推送', command: 'npm run test:push', skill: 'catbox-test-push', file: 'push-tests.json' },
@@ -255,14 +259,14 @@ const CHAT_FILES = ['chat.json', 'AGENTS.md', 'docs', 'tabs', 'schedules.json', 
 export async function backupSizes(data, nodes) {
   const sum = async list => { let n = 0; for (const f of list) n += await sizeOf(f); return n; };
   const platform = [
-    { name: '对话清单与归档的对话', size: await sum(['roots.json', 'trash'].map(f => path.join(data, f))) },
+    { name: '对话清单与归档的对话', size: await sum(['roots.json', ARCHIVED].map(f => path.join(data, f))) },
     { name: '各对话的上下文、文档、定时、待办', size: await sum(nodes.flatMap(n => [...CHAT_FILES.map(f => path.join(n.dir, '.catbox', f)), ...(existsSync(path.join(n.dir, '.git')) ? [] : [path.join(n.dir, 'AGENTS.md')])])) },
   ];
   const names = new Map(nodes.map(n => [safeId(n.id), n.name || n.id]));
-  // 聊天记录：各对话目录的 .catbox/history/，加上个人数据目录 archive/ 里留着的（对话已经没了的）
+  // 聊天记录：各对话目录的 .catbox/history/，加上个人数据目录 history/ 里留着的（对话已经没了的）
   const archive = [];
   const places = [...nodes.filter(n => n.dir && !n.missing).map(n => [safeId(n.id), historyOf(n.dir)])];
-  for (const id of await readdir(path.join(data, 'archive')).catch(() => [])) if (!places.some(([k]) => k === id)) places.push([id, path.join(data, 'archive', id)]);
+  for (const id of await readdir(path.join(data, HISTORY)).catch(() => [])) if (!places.some(([k]) => k === id)) places.push([id, path.join(data, HISTORY, id)]);
   for (const [id, dir] of places) {
     const months = (await readdir(dir).catch(() => [])).filter(m => /^\d{4}-\d{2}(?:\.tar\.gz)?$/.test(m));
     if (!months.length) continue;
@@ -1887,28 +1891,53 @@ try {
       send(r.status || 200, r);
       return true;
     }
-    // 推送：配过对的手机、平板也能推（它们本来就能叫 Agent 跑 git push，拦着没用）。
-    // 推之前钩子要跑推送档测试（这份代码没整档测过时要跑很久），所以在后台推：点了马上回，推完发 commits 事件，进度看 GET
+    // 推送：交给对话（默认猫窝 catbox）来跑 git push，用户在对话里能实时看到推送档测试进度和在忙什么，挂了也能直接排查修好。
     if (p === '/api/dev/push' && req.method === 'GET') { send(200, pushJob); return true; }
     if (req.method === 'POST' && p === '/api/dev/push') {
       // 试用版和测试另起的一套跟正在用的那份共用同一个仓库：在里面点（或测试乱点）不能把真仓库推出去
       if (process.env.CATBOX_STAGING) { send(403, { ok: false, error: '试用版不推送' }); return true; }
-      if (!pushJob.running) {
-        const repo = await repoRoot();
-        pushJob = { running: true, at: now(), ok: null, error: '', output: '' };
-        events?.emit('commits');
-        execFile('git', ['-C', repo, 'push'], { timeout: PUSH_MAX_MS, maxBuffer: 16 << 20, windowsHide: true }, (e, out, err) => {
-          const tail = t => String(t || '').trim().slice(-300);
-          pushJob = e ? { running: false, at: pushJob.at, ok: false, error: pushError(err || e.message), output: '' } : { running: false, at: pushJob.at, ok: true, error: '', output: tail(out || err) };
-          events?.emit('commits');
-        });
+      const b = await body().catch(() => ({}));
+      const execId = String(b?.id || 'catbox');
+      if (!chat) { send(502, { ok: false, error: '对话服务没起来' }); return true; }
+      const r = await chat.ensure(execId).catch(e => ({ ok: false, error: e.message }));
+      if (!r.ok || r.kind !== 'chat') {
+        const error = r.busy ? '这段对话正开在 Claude 应用里，没发进去' : `对话打不开：${r.error || r.kind || r.status || ''}`.replace(/：$/, '');
+        send(502, { ok: false, error });
+        return true;
       }
-      send(200, { ok: true, ...pushJob });
+      const repo = await repoRoot();
+      const text = [
+        `【推送远端】用户已明确指示推送仓库（${repo}）。`,
+        '请在本机执行 `git push`（pre-push 钩子会自动跑推送档测试与 Windows 实机校验），推进过程中简洁汇报各阶段进度；若测试或推送失败，按规矩排查根因修好合回 main 后再推送，全部推完汇报结果。',
+      ].join('\n');
+      const sent = await chat.term('agent/send', { method: 'POST', id: execId, body: { text } }).catch(() => null);
+      if (!sent?.ok) { send(502, { ok: false, error: '没能发进对话' }); return true; }
+      pushJob = { running: false, at: now(), ok: true, sent: true, chat: execId, error: '', output: '' };
+      events?.emit('commits');
+      send(200, { ok: true, sent: true, chat: execId });
       return true;
     }
-    // 「设置 › 数据」：快照要备的个人数据各有多大（范围见 core/snapshot-plan.mjs）
+    // 「设置 › 备份」：快照要备的个人数据各有多大（范围见 core/snapshot-plan.mjs）
     if (req.method === 'GET' && p === '/api/dev/backup-local') {
       send(200, await localBackupSizes());
+      return true;
+    }
+    // 「设置 › 备份」：存在哪、上次几次跑得怎样、仓库多大、留着哪些快照、占用怎么涨（bin/snapshot.mjs 每次拍完、清理完写的 backup-stats.json）
+    if (req.method === 'GET' && p === '/api/dev/backup-stats') {
+      const drive = await platformDrive({ home, rootDir: await repoRoot() }).catch(() => null);
+      const target = await targetStatus({ dataDir, driveAuthorized: !!(await drive?.status().catch(() => null))?.authorized });
+      const runs = await readJson(path.join(home, 'snapshot-status.json'), {});
+      const stats = await readJson(path.join(dataDir, 'backup-stats.json'), null);
+      const selectedAt = (await stat(targetFile(dataDir)).catch(() => null))?.mtimeMs || 0;
+      const current = entry => belongsToBackupRepo(entry, target.repo, selectedAt) ? entry : null;
+      const tilde = f => { const h = os.homedir(); return f && h && f.startsWith(h + path.sep) ? `~${f.slice(h.length)}` : String(f || ''); };
+      send(200, { target: { kind: target.kind, configured: target.configured, folder: tilde(target.folder) }, runs: { backup: current(runs.backup), prune: current(runs.prune), drill: current(runs.drill) }, stats: current(stats) });
+      return true;
+    }
+    if (req.method === 'POST' && p === '/api/dev/backup-stats') {
+      if (process.env.CATBOX_STAGING) { send(403, { error: '试用版不碰备份' }); return true; }
+      const r = await runSnapshot(['stats'], { timeoutMs: 5 * 60e3 });
+      send(r.ok ? 200 : 502, r.ok ? { ok: true } : { error: r.error || '没算成' });
       return true;
     }
     if (req.method === 'GET' && p === '/api/dev/integrations') {
@@ -1924,12 +1953,13 @@ try {
       // 上次快照的结果（bin/snapshot.mjs 写的）：成没成、什么时候
       const last = await readFile(path.join(home, 'snapshot-status.json'), 'utf8').then(JSON.parse).then(j => j.backup || null).catch(() => null);
       const target = await targetStatus({ dataDir, driveAuthorized: driveConfigured });
+      const selectedAt = (await stat(targetFile(dataDir)).catch(() => null))?.mtimeMs || 0;
       const tilde = p => { const h = os.homedir(); return p && h && (p === h || p.startsWith(h + path.sep)) ? `~${p.slice(h.length)}` : String(p || ''); };
       send(200, {
         backup: {
           kind: target.kind,
           folder: tilde(target.folder),
-          last: target.kind === 'drive' || target.kind === 'folder' ? last : null,
+          last: belongsToBackupRepo(last, target.repo, selectedAt) ? last : null,
           configured: target.configured,
           driveAuthorized: driveConfigured,
           authDir: tilde(authDir),

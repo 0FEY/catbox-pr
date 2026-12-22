@@ -10,7 +10,8 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const WAIT = /\.waitForTimeout\(\d+\)|\bsleep\(\d+\)|setTimeout\(\(?(r|res|resolve|done|ok)\)?, ?\d+\)/;
 const LOOP = /\b(for|while) \(/;
-const fixed = line => WAIT.test(line) && !LOOP.test(line);
+const UNCAPPED_CATCH = /\.(?:click|waitFor|waitForSelector|waitForFunction|fill|tap)\(.+\)\.catch\(/;
+const fixed = line => (WAIT.test(line) && !LOOP.test(line)) || (UNCAPPED_CATCH.test(line) && !/timeout\s*:/.test(line));
 
 // 平台 test/ 和各模板里所有 test/ 目录下的脚本
 function testFiles() {

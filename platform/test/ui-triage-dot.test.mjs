@@ -36,12 +36,23 @@ test('新的待议：系统页签和「待办」挂黄点，看过就灭，下�
     assert.equal(await sysDot(), false, '正看着待办，不亮');
     // 切到「开发」，下级对话来了新的待议：亮
     await page.locator('.setnav [data-skey="dev"]:visible').click();
-    const r = await fetch(`${base}/api/dev/todos`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify({ id: 'life.trip', from: 'life.trip', action: 'add', kind: 'triage', text: '订哪天的票？选项：A 周五；B 周六。推荐 B。' }) });
+    const addTriage = text => fetch(`${base}/api/dev/todos`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify({ id: 'life.trip', from: 'life.trip', action: 'add', kind: 'triage', text }) });
+    const r = await addTriage('订哪天的票？选项：A 周五；B 周六。推荐 B。');
     assert.equal(r.status, 200);
     await page.waitForFunction(() => document.querySelector('#tabs [data-tkey="settings"]')?.hasAttribute('data-new'), null, { timeout: 5000 });
     assert.equal(await page.locator('.setnav [data-skey="todo"]:visible').evaluate(b => b.hasAttribute('data-new')), true, '子菜单「待办」也亮');
     // 去看「待办」：灭
     await page.locator('.setnav [data-skey="todo"]:visible').click();
+    await page.waitForFunction(() => !document.querySelector('#tabs [data-tkey="settings"]')?.hasAttribute('data-new'));
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('#mtop button[data-pane="mid"]').click();
+    await page.waitForFunction(() => document.body.dataset.pane === 'mid');
+    const seenAt = await page.evaluate(() => localStorage.getItem('catbox.todoSeen.life'));
+    assert.equal((await addTriage('确认集合时间。')).status, 200);
+    await page.waitForFunction(() => document.querySelector('#tabs [data-tkey="settings"]')?.hasAttribute('data-new'), null, { timeout: 5000 });
+    assert.equal(await page.evaluate(() => localStorage.getItem('catbox.todoSeen.life')), seenAt);
+    await page.locator('#mtop button[data-pane="right"]').click();
     await page.waitForFunction(() => !document.querySelector('#tabs [data-tkey="settings"]')?.hasAttribute('data-new'));
   } finally { await page.close(); box.server.close(); await rm(top, { recursive: true, force: true }); }
 });

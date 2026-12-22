@@ -117,36 +117,31 @@ body { display: flex; flex-direction: column; height: 100dvh; }
 .node[data-depth="0"] .name { height: 38px; padding-left: 12px; font-size: 16px; font-weight: 700; letter-spacing: .02em; }
 .node[data-depth="0"]:hover { background: light-dark(#e1e5ee, #272b37); }
 
-/* 统一选中态（猫窝顶栏、一级项目、子项目）：直角蜂蜜边框（上边一道 2.5px 蜂蜜线 + 左竖线，猫窝与一级项目左上冒两只空心猫耳），顶线下面一层蜂蜜光晕往下淡出（::before 的 --selfade），底边一截不贯通的短线（约两只猫耳长）；
+/* 统一选中态（猫窝顶栏、一级项目、子项目）：直角蜂蜜边框（上边一道 2.5px 蜂蜜线 + 左竖线，猫窝与一级项目左上冒两只空心猫耳），底边一截不贯通的短线（约两只猫耳长），不给背景加阴影或光晕；
    线和耳朵画在 ::after 上（蜂蜜色底 + 遮罩：耳朵、断开耳朵底的顶线、左竖线三层）。没选中的一级项目文字略收一档 */
 .home[aria-current="true"],
-.node[aria-current="true"] { --sel: var(--side); --selbg: transparent; background: transparent; color: var(--ink); border-radius: 0; }
+.node[aria-current="true"] { --sel: var(--side); --selbg: transparent; background: var(--selbg); color: var(--ink); border-radius: 0; }
 .home[aria-current="true"],
 .node[data-depth="0"][aria-current="true"] { --sel: light-dark(#eaedf3, #1f222c); --selbg: var(--sel); }
 /* 猫窝这一行跟标题栏同一个底色 */
-.home[aria-current="true"] { --sel: var(--bar); }
+.home[aria-current="true"] { --sel: var(--bar); --selbg: var(--sel); }
 .home[aria-current="true"][data-phase="run"],
-.tree .node[data-depth][aria-current="true"][data-phase="run"] { --selbg: color-mix(in oklab, var(--honey) 8%, var(--sel)); background: transparent; }
+.tree .node[data-depth][aria-current="true"][data-phase="run"] { --selbg: color-mix(in oklab, var(--honey) 8%, var(--sel)); background: var(--selbg); }
 .home[aria-current="true"] > *, .node[aria-current="true"] > * { position: relative; z-index: 1; }
 .home[aria-current="true"]::before,
 .tree .node[data-depth][aria-current="true"]::before {
   content: ""; position: absolute; z-index: 0; left: 0; right: 0; top: -8px; bottom: 0; pointer-events: none; animation: none;
-  /* 选中：顶线下面跟一层蜂蜜色光晕，往下淡出到这一行的底色；上面 8px 猫耳那一截填光晕最浓的颜色；
-     横着跟顶线一样，到右头才渐隐，最后一点没有颜色 */
-  --fadeat: 8px;
-  --selfade: linear-gradient(180deg, color-mix(in oklab, var(--honey) 30%, var(--sel)) 0 var(--fadeat), color-mix(in oklab, var(--honey) 30%, var(--sel)) var(--fadeat), color-mix(in oklab, var(--honey) 4%, var(--sel)) 75%, var(--sel));
-  --endfade: linear-gradient(90deg, transparent calc(100% - 36px), var(--sel) calc(100% - 12px));
-  background: var(--endfade), var(--selfade);
+  background: transparent;
   --earfill: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='44' height='10' viewBox='0 0 44 10'%3E%3Cpath d='M10 10 L10 8.8 L11.5 4 Q11.9 3 12.8 3.6 L20 8.8 L20 10 Z M28 10 L28 8.8 L35.2 3.6 Q36.1 3 36.5 4 L38 8.8 L38 10 Z' fill='%23000'/%3E%3C/svg%3E");
   -webkit-mask: var(--earfill) 0 0 / 44px 10px no-repeat, linear-gradient(#000 0 0) 0 8px / 100% 100% no-repeat;
   mask: var(--earfill) 0 0 / 44px 10px no-repeat, linear-gradient(#000 0 0) 0 8px / 100% 100% no-repeat;
 }
 .home[aria-current="true"][data-phase="run"]::before,
 .tree .node[data-depth][aria-current="true"][data-phase="run"]::before {
-  background: var(--glow) 0 0 / var(--glow-w) 100% repeat-x fixed, var(--endfade), var(--selfade);
+  background: var(--glow) 0 0 / var(--glow-w) 100% repeat-x fixed;
   animation: runsel 1.2s steps(36) infinite;
 }
-@keyframes runsel { from { background-position: 0 0, 0 0, 0 0; } to { background-position: var(--glow-w) 0, 0 0, 0 0; } }
+@keyframes runsel { from { background-position: 0 0; } to { background-position: var(--glow-w) 0; } }
 .home[aria-current="true"],
 .node[data-depth="0"][aria-current="true"] { border-top-color: transparent; border-bottom-color: light-dark(#dde1ea, #2d313d); }
 .home[aria-current="true"] { border-bottom-color: var(--bar-line); }
@@ -163,13 +158,13 @@ body { display: flex; flex-direction: column; height: 100dvh; }
   mask: var(--ears) 0 0 / 44px 10px no-repeat, var(--top) 0 8px / 100% 2.5px no-repeat, linear-gradient(#000 0 0) 0 8px / 3.5px 100% no-repeat, var(--bot) 0 100% / 88px 2.5px no-repeat;
 }
 /* 猫耳只给猫窝和一级项目；子项目选中只有顶线和左竖线，不往上伸 */
-.tree .node[data-depth]:not([data-depth="0"])[aria-current="true"]::before { top: 0; --fadeat: 0px; -webkit-mask: none; mask: none; }
+.tree .node[data-depth]:not([data-depth="0"])[aria-current="true"]::before { top: 0; -webkit-mask: none; mask: none; }
 .node:not([data-depth="0"])[aria-current="true"]::after {
   top: 0;
   -webkit-mask: linear-gradient(90deg, #000 calc(100% - 36px), transparent calc(100% - 12px)) 0 0 / 100% 2.5px no-repeat, linear-gradient(#000 0 0) 0 0 / 3.5px 100% no-repeat, var(--bot) 0 100% / 88px 2.5px no-repeat;
   mask: linear-gradient(90deg, #000 calc(100% - 36px), transparent calc(100% - 12px)) 0 0 / 100% 2.5px no-repeat, linear-gradient(#000 0 0) 0 0 / 3.5px 100% no-repeat, var(--bot) 0 100% / 88px 2.5px no-repeat;
 }
-.home[aria-current="true"]:hover, .node[aria-current="true"]:hover { background: transparent; }
+.home[aria-current="true"]:hover, .node[aria-current="true"]:hover { background: var(--selbg); }
 .node[aria-current="true"] .label { font-weight: 700; color: var(--ink); }
 .home:not([aria-current="true"]) .hname, .node[data-depth="0"]:not([aria-current="true"]) .label { color: color-mix(in oklab, var(--ink) 80%, var(--mute)); }
 .addroot { display: block; width: 100%; height: 34px; margin-top: 14px; padding: 0 10px; border: 0; border-radius: 9px; background: none; color: var(--mute); text-align: left; white-space: nowrap; }
@@ -211,8 +206,7 @@ body { display: flex; flex-direction: column; height: 100dvh; }
 .home[data-phase="ask"] .dot, .node[data-phase="ask"] .dot,
 .home[data-phase="done"] .dot, .node[data-phase="done"] .dot { display: block; background: var(--honey); }
 .home[data-phase="ask"] .stage, .home[data-phase="done"] .stage { margin-left: 6px; }
-/* Agent 在干活：柔和暖金底 + 温润斜向缓扫，与无黄底的静止选中框自然区分但不晃眼 */
-/* 在干活的光带：所有行共用这一格 */
+/* 前台在干活的光带：所有行共用这一格 */
 .home, .tree .node[data-depth] { --glow-w: 116px; --glow: linear-gradient(90deg, transparent 0%, color-mix(in oklab, var(--honey) 30%, transparent) 50%, transparent 100%); }
 .home[data-phase="run"], .tree .node[data-depth][data-phase="run"] { position: relative; background: color-mix(in oklab, var(--honey) 8%, var(--wash)); }
 .home[data-phase="run"] > *, .tree .node[data-depth][data-phase="run"] > * { position: relative; z-index: 1; }
@@ -231,18 +225,17 @@ body { display: flex; flex-direction: column; height: 100dvh; }
   animation: runmove 1.2s steps(36) infinite;
 }
 @keyframes runmove { from { transform: translateX(0); } to { transform: translateX(var(--glow-w)); } }
-/* 两种忙各有各的地方：底色（光带）只表示前台在干活（run），名字只表示后台有活（data-bg）：一直是黄色、只轻轻起伏。
-   前台在干活但后台没活的，名字照常；两样都有就两样都显示。只改颜色，不逐字错开、不用背景裁成文字 */
+/* 两种忙各有各的地方：背景光带表示前台在干活，文字闪烁表示后台有活；两样都有就两样都显示，互不压制 */
 .home .hname, .tree .node[data-depth] .label { --namec: color-mix(in oklab, var(--ink) 80%, var(--mute)); }
 .home[aria-current="true"] .hname, .node[aria-current="true"] .label { --namec: var(--ink); }
-:root { --bgname: color-mix(in oklab, var(--honey) 85%, var(--ink)); }
-.home[data-bg] .hname, .tree .node[data-depth][data-bg] .label { color: var(--bgname); animation: bgpulse 2.4s steps(12) infinite; }
-/* 后台忙：一直是黄色，只在两种很接近的黄之间轻轻起伏 */
-@keyframes bgpulse { 0%, 100% { color: var(--bgname); } 50% { color: color-mix(in oklab, var(--honey) 70%, var(--ink)); } }
-/* 收起的对话下面有在忙的：只动个数胶囊。前台在干活 = 胶囊暖金底上走光带；只后台忙 = 胶囊里的数字一直是黄色、底色不动（和整行的两种忙同一套） */
-.count[data-kids="run"] { position: relative; overflow: clip; isolation: isolate; background: color-mix(in oklab, var(--honey) 24%, var(--wash)); color: var(--ink); }
-.count[data-kids="run"]::before { content: ""; position: absolute; z-index: -1; top: 0; bottom: 0; right: 0; left: calc(-1 * var(--glow-w) - var(--gx, 0px)); pointer-events: none; background: var(--glow) 0 0 / var(--glow-w) 100% repeat-x; will-change: transform; animation: runmove 1.2s steps(36) infinite; }
-.count[data-kids="bg"] { background: var(--wash); color: var(--bgname); animation: bgpulse 2.4s steps(12) infinite; }
+:root { --bgname: color-mix(in oklab, var(--honey) 88%, var(--ink)); }
+.home[data-bg] .hname, .tree .node[data-depth][data-bg] .label { color: var(--bgname); animation: bgpulse 1.4s steps(14) infinite; }
+/* 后台忙：暖金文字明显呼吸闪烁（两端都是蜂蜜黄，透明度 1 ↔ 0.3 起伏，深浅主题下都一眼可见） */
+@keyframes bgpulse { 0%, 100% { color: var(--bgname); opacity: 1; } 50% { color: var(--honey); opacity: 0.3; } }
+/* 收起的对话下面有在忙的：只动个数胶囊。前台忙时胶囊底色流光，后台忙时胶囊数字闪烁（和整行的两种忙同一套） */
+.count[data-kids~="run"] { position: relative; overflow: clip; isolation: isolate; background: color-mix(in oklab, var(--honey) 24%, var(--wash)); color: var(--ink); }
+.count[data-kids~="run"]::before { content: ""; position: absolute; z-index: -1; top: 0; bottom: 0; right: 0; left: calc(-1 * var(--glow-w) - var(--gx, 0px)); pointer-events: none; background: var(--glow) 0 0 / var(--glow-w) 100% repeat-x; will-change: transform; animation: runmove 1.2s steps(36) infinite; }
+.count[data-kids~="bg"] > span { color: var(--bgname); animation: bgpulse 1.4s steps(14) infinite; }
 /* 手机上左栏没露出来（停在对话或页面那一栏）时，左栏里的动画全停：看不见的不画 */
 @media (max-width: 760px) { body:not([data-pane="left"]) #left *, body:not([data-pane="left"]) #left *::before { animation-play-state: paused !important; } }
 /* 分组角标：图标右下角一个小圆，外面描一圈这一行的底色，压在图标上也分得清 */
@@ -588,7 +581,13 @@ body.full { background: #000; }
 @keyframes wobble { 0%, 100% { rotate: 0deg; translate: 0 0; } 15% { rotate: -8deg; translate: 0 -1px; } 35% { rotate: 7deg; translate: 0 0; } 55% { rotate: -5deg; translate: 0 -1px; } 75% { rotate: 3deg; translate: 0 0; } }
 @keyframes bounce { 0%, 100% { translate: 0 0; scale: 1 1; } 30% { translate: 0 -4px; scale: .96 1.04; } 55% { translate: 0 0; scale: 1.06 .94; } 75% { translate: 0 -1.5px; scale: 1 1; } }
 @keyframes tilt { 0%, 100% { rotate: 0deg; } 35% { rotate: -12deg; } 70% { rotate: 3deg; } }
-@media (prefers-reduced-motion: reduce) { .home[data-phase="run"] .hname, .tree .node[data-depth][data-phase="run"] .label, .home[data-bg] .hname, .tree .node[data-depth][data-bg] .label, .count[data-kids] { animation: none; color: color-mix(in oklab, var(--honey) 70%, var(--ink)); } .home[data-phase="run"]::before, .tree .node[data-depth][data-phase="run"]::before { animation: none; transform: none; background: color-mix(in oklab, var(--honey) 16%, transparent); } .home[aria-current="true"][data-phase="run"]::before, .tree .node[data-depth][aria-current="true"][data-phase="run"]::before { animation: none; background: color-mix(in oklab, var(--honey) 16%, var(--selbg)); } .node .fold { transition: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .home[data-bg] .hname, .tree .node[data-depth][data-bg] .label, .count[data-kids~="bg"] > span { animation: none; }
+  .home[data-phase="run"]::before, .tree .node[data-depth][data-phase="run"]::before,
+  .home[data-phase="run"][aria-current="true"]::before, .tree .node[data-depth][data-phase="run"][aria-current="true"]::before,
+  .count[data-kids~="run"]::before { animation: none; background: none; }
+  .node .fold { transition: none; }
+}
 
 /* 在 Mac 应用里（没有系统标题栏）：三栏顶上那一条能拖窗口；左栏的「平台」放在红绿灯下面一行 */
 .app .grip, .app .bar, .app .tabs { -webkit-app-region: drag; }
@@ -597,6 +596,17 @@ body.full { background: #000; }
 /* 全屏时没有红绿灯：顶上不用让 */
 .app.full .grip { padding-top: 14px; }
 .app .cols.wide .tabs { padding-left: 80px; }
+
+/* 在 Windows 应用里（没有系统标题栏）：最顶上一条拖动条，和顶栏同一个底色、中间不画分界，跟下面的顶栏连成一整块；右上角浮着系统的三个按钮
+   （app/os-shell.mjs 的 TITLE_H、titleOverlay 跟这里同高同色）。爪印跟 Mac 窗口模式一个走法：贴着这条的下沿走过左栏，过了分隔条往上拐进这条，越走越浅 */
+.wtop { display: none; }
+.wco .wtop { --wl: min(var(--left), max(150px, 100vw - 582px)); display: block; flex: none; position: relative; z-index: 3; height: 36px; background: var(--bar); -webkit-app-region: drag; }
+.wco .wpaws { position: absolute; left: 8px; width: calc(var(--wl) - 8px); top: 22.8px; height: 13px; pointer-events: none; background: color-mix(in oklab, var(--honey) 55%, transparent); opacity: .6; -webkit-mask: var(--paw) 0 0 / 42px 13px repeat-x; mask: var(--paw) 0 0 / 42px 13px repeat-x; }
+.wco .wtop::after { content: ""; position: absolute; left: calc(var(--wl) + 2px); top: 0; width: 180px; height: 36px; pointer-events: none; background: color-mix(in oklab, var(--honey) 55%, transparent); opacity: .6; -webkit-mask: var(--pawarc) 0 0 / 180px 36px no-repeat; mask: var(--pawarc) 0 0 / 180px 36px no-repeat; }
+.wco .grip { padding-top: 0; }
+.wco .grip .paws, .wco .grip::after, .wco .mid > .bar::before { display: none; }
+body.full .wtop { background: #000; }
+body.full .wtop::after, body.full .wpaws { display: none; }
 
 /* 全局弹窗：盖在整个 App 上，里面装一个本站页面 */
 .popup { width: min(880px, calc(100vw - 32px)); height: min(680px, calc(100dvh - 48px)); padding: 0; border: 1px solid var(--line); border-radius: 16px; background: var(--paper); color: var(--ink); overflow: hidden; box-shadow: 0 24px 60px rgb(0 0 0 / .28); }

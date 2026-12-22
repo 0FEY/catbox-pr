@@ -31,6 +31,11 @@ export async function readTarget(dataDir) {
 // 快照仓库地址：drive / folder 有，别的没有
 export const repoOf = t => (t?.kind === 'drive' ? DRIVE_REPO : t?.kind === 'folder' && t.folder ? path.join(t.folder, FOLDER_SUB) : '');
 
+// 老记录没有仓库字段，只能归给记录当时已选中的目标。
+export function belongsToBackupRepo(entry, repository, selectedAt = 0) {
+  return !!(entry && repository && (entry.repository === undefined ? Date.parse(entry.at) >= selectedAt : entry.repository === repository));
+}
+
 // 文件夹选得对不对：绝对路径、在、能写、不在 CatBox 里面（不然快照把自己也备进去）
 // 「~/备份」这种写法换成用户主目录下的
 // ~/ 开头的换成用户主目录下的；斜杠按这台系统的写法规整（Windows 上不出现 C:\\Users\\x/备份 这种混着的）

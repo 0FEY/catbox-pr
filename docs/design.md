@@ -2,6 +2,13 @@
 
 [中文](design.zh.md)
 
+## Design principle: in your control, in plain sight
+
+1. **In your control** (everything can be customized): features, UI, which agent to use and your data are all up to you — change, switch or stop anything, and your data stays on your own machine.
+2. **In plain sight**: what the agent is doing, what it has done and how much is left are visible right in the UI — no digging through logs, no guessing.
+
+Check every feature and UI change against these two. If something falls short, fix it; if it can't be fixed, say so clearly in the UI.
+
 ## 1. A thin platform; agents do the work
 
 The work is done by the agent CLIs you already use (Claude Code, Codex, Antigravity, or any ACP agent). CatBox only manages the chat list, the UI, session switching, on-demand services, schedules and cross-chat messaging.

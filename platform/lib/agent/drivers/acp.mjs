@@ -1,7 +1,20 @@
 // ACP（Agent Client Protocol）驱动：任何会说 ACP 的 Agent 都走这一个（Antigravity 的 agy acp、Goose，和 acp-agents.mjs 里列的 CodeBuddy 等）。
 // 用本机装好、用户自己登录好的命令；要权限是它发来的 session/request_permission。续接用 session/load，它会把历史重放一遍。
+import { realpathSync } from 'node:fs';
+import { IS_WIN } from '../../os.mjs';
 import { createRpc, exitLine } from '../proc.mjs';
 import { strangeAsk } from '../plain.mjs';
+
+const dirOf = c => {
+  const t = String(c || '').replace(/^file:\/\//, '').replace(/[\\/]+$/, '');
+  try { return decodeURIComponent(t); } catch { return t; }
+};
+const realOf = p => { const d = dirOf(p); if (!d) return ''; try { return realpathSync(d); } catch { return d; } };
+const sameDir = (a, b) => {
+  const x = realOf(a), y = realOf(b);
+  if (!x || !y) return true;
+  return IS_WIN ? x.toLowerCase() === y.toLowerCase() : x === y;
+};
 
 const cut = (t, n) => { t = String(t || '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 // 想法、工具进度、计划、命令清单这些不用记成条目，但干活时收到了要报 alive 防止 5 分钟误判卡住
@@ -138,27 +151,39 @@ export function createAcpDriver({ cwd, resume = '', last = false, model, effort,
       if (!sessionId && last && caps.sessionCapabilities?.list) {
         const list = await rpc.call('session/list', { cwd }).catch(() => null);
         // 有的 Agent（agy）报回来的目录是网址编码过的（中文是 %E8…），解开再比
-        const dirOf = c => { const t = String(c || '').replace(/^file:\/\//, ''); try { return decodeURIComponent(t); } catch { return t; } };
-        sessionId = (list?.sessions || []).filter(s => !s.cwd || dirOf(s.cwd) === cwd).sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0]?.sessionId || '';
+        sessionId = (list?.sessions || []).filter(s => !s.cwd || sameDir(s.cwd, cwd)).sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0]?.sessionId || '';
       }
       let ok = false;
       if (sessionId && (caps.loadSession || caps.load_session)) {
-        loading = true;
-        ok = await rpc.call('session/load', { sessionId, cwd, mcpServers: [] }).then(r => { keep(r); return true; }, e => { emit({ t: 'fresh', text: `${sessionId}：${e.message}` }); return false; });
-        // agy 等 ACP Agent 会在 session/load 返回后继续异步推完尾部历史重放：
-        // 保持 loading=true 直到连续 loadDrainMs 没有新通知（上限 loadDrainMaxMs），避免紧接着自动发送「接着做。」或用户发话时把旧历史当成实时消息一条条刷出来
-        if (ok && loadDrainMs > 0) {
-          await new Promise(resolve => {
-            let quiet = null;
-            const done = () => { clearTimeout(quiet); clearTimeout(cap); loadTouch = null; loadEnd = null; resolve(); };
-            const bump = () => { clearTimeout(quiet); quiet = setTimeout(done, loadDrainMs); quiet.unref?.(); };
-            const cap = setTimeout(done, loadDrainMaxMs); cap.unref?.();
-            loadTouch = bump; loadEnd = done;
-            bump();
-          });
+        // agy 等 ACP Agent 的 session/load 不会覆盖旧会话创建时写死的命令工作目录：
+        // 项目改名/搬家后（如 projects/ -> chats/），继续 load 旧会话会导致所有命令报 no such directory；
+        // 续接前先核对 session/list 里它绑定的 cwd，不一致就直接新开一段（由 session.mjs 附上本地摘要接上）
+        let cwdMismatch = '';
+        if (cwd && caps.sessionCapabilities?.list) {
+          const list = await rpc.call('session/list', {}).catch(() => null);
+          const hit = (list?.sessions || []).find(s => s.sessionId === sessionId);
+          if (hit?.cwd && !sameDir(hit.cwd, cwd)) cwdMismatch = dirOf(hit.cwd);
         }
-        loading = false;
-        if (!ok) history = [];
+        if (cwdMismatch) {
+          emit({ t: 'fresh', text: `${sessionId} 绑定在旧目录 ${cwdMismatch}` });
+        } else {
+          loading = true;
+          ok = await rpc.call('session/load', { sessionId, cwd, mcpServers: [] }).then(r => { keep(r); return true; }, e => { emit({ t: 'fresh', text: `${sessionId}：${e.message}` }); return false; });
+          // agy 等 ACP Agent 会在 session/load 返回后继续异步推完尾部历史重放：
+          // 保持 loading=true 直到连续 loadDrainMs 没有新通知（上限 loadDrainMaxMs），避免紧接着自动发送「接着做。」或用户发话时把旧历史当成实时消息一条条刷出来
+          if (ok && loadDrainMs > 0) {
+            await new Promise(resolve => {
+              let quiet = null;
+              const done = () => { clearTimeout(quiet); clearTimeout(cap); loadTouch = null; loadEnd = null; resolve(); };
+              const bump = () => { clearTimeout(quiet); quiet = setTimeout(done, loadDrainMs); quiet.unref?.(); };
+              const cap = setTimeout(done, loadDrainMaxMs); cap.unref?.();
+              loadTouch = bump; loadEnd = done;
+              bump();
+            });
+          }
+          loading = false;
+          if (!ok) history = [];
+        }
       }
       if (!ok) {
         const got = await rpc.call('session/new', { cwd, mcpServers: [] });

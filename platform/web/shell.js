@@ -110,7 +110,14 @@ window.catboxRelaunch = async (what = 'app') => {
   return true;
 };
 // 在 Mac 外壳里（红绿灯嵌进页面）：给红绿灯让位置、顶上当拖动条；有系统标题栏的外壳（Windows）带 CatboxFramed，不用
-if (/CatboxApp/.test(navigator.userAgent) && !/CatboxFramed/.test(navigator.userAgent)) document.documentElement.classList.add('app');
+if (/CatboxApp/.test(navigator.userAgent) && !/CatboxFramed|CatboxOverlay/.test(navigator.userAgent)) document.documentElement.classList.add('app');
+// 在 Windows 外壳里（CatboxOverlay：没有系统标题栏，最小化、最大化、关闭浮在右上角）：页面最顶上垫一条拖动条，染顶栏的颜色，那串爪印挪到这条上
+if (/CatboxOverlay/.test(navigator.userAgent)) {
+  document.documentElement.classList.add('wco');
+  const strip = document.createElement('div'); strip.className = 'wtop'; strip.setAttribute('aria-hidden', 'true');
+  strip.append(Object.assign(document.createElement('div'), { className: 'wpaws' }));
+  document.body.prepend(strip);
+}
 // 全屏时没有红绿灯：Mac 外壳进出全屏时调它（窗口拉满整块屏幕不算全屏，红绿灯还在）
 window.catboxFull = on => document.documentElement.classList.toggle('full', !!on);
 let themeMode = 'system';
@@ -203,10 +210,14 @@ const byId = id => nodes.find(n => n.id === id);
 let showVeiled = false;
 const veiled = n => { for (let p = n; p; p = byId(p.parent)) if (p.hidden) return true; return false; };
 // 收起的对话下面藏着的子孙在忙：只让个数胶囊动，这一行自己的名字和底色不动（那是留给它自己忙的）。前台在干活 = 胶囊底色流光，只后台忙 = 数字黄色轻轻起伏
-const kidsBusy = (cnt, id) => {
+const updateKidCount = (cnt, id, count) => {
+  if (!cnt.firstElementChild) cnt.append(el('span'));
+  cnt.firstElementChild.textContent = String(count);
   const under = nodes.filter(k => k.id.startsWith(`${id}.`) && (showVeiled || !veiled(k)));
-  const b = under.some(k => k.phase === 'run') ? 'run' : under.some(k => k.bg) ? 'bg' : '';
-  if (b) cnt.dataset.kids = b; else delete cnt.dataset.kids;
+  const busy = [];
+  if (under.some(k => k.phase === 'run')) busy.push('run');
+  if (under.some(k => k.bg)) busy.push('bg');
+  if (busy.length) cnt.dataset.kids = busy.join(' '); else delete cnt.dataset.kids;
 };
 const kidsOf = id => nodes.filter(n => n.parent === id && (showVeiled || !veiled(n)));
 
@@ -249,13 +260,12 @@ function drawTree() {
       if (nextPhase) top.dataset.phase = nextPhase; else top.removeAttribute('data-phase');
     }
     if (pick === 'catbox') top.setAttribute('aria-current', 'true'); else top.removeAttribute('aria-current');
-    // 后台忙（这段没在说话，但后台还有东西在跑或在等）：名字一直是黄色、只轻轻起伏，底色不动；前台在干活（run）名字和底色一起流光
-    if (home.bg && home.phase !== 'run') top.dataset.bg = '1'; else delete top.dataset.bg;
+    if (home.bg) top.dataset.bg = '1'; else delete top.dataset.bg;
     markPicked(top, 'catbox');
     // 猫窝下面也能有自己的子项目（个人数据，在 projects/猫窝/ 下）：和别的一级项目一样，点右边小箭头收起/展开，收起时带个数、替下面亮黄点
     const homeKids = kidsOf('catbox').length, homeShut = closed.has('catbox');
     let cnt = top.querySelector('.count');
-    if (homeKids && homeShut) { if (!cnt) { cnt = el('span', 'count'); top.querySelector('.hname').after(cnt); } cnt.textContent = String(homeKids); kidsBusy(cnt, 'catbox'); } else cnt?.remove();
+    if (homeKids && homeShut) { if (!cnt) { cnt = el('span', 'count'); top.querySelector('.hname').after(cnt); } updateKidCount(cnt, 'catbox', homeKids); } else cnt?.remove();
     if (homeKids) top.setAttribute('aria-expanded', String(!homeShut)); else top.removeAttribute('aria-expanded');
     if (!nextPhase && homeShut) {
       const under = nodes.filter(k => k.id.startsWith('catbox.') && (showVeiled || !veiled(k))).map(phaseOf);
@@ -291,7 +301,7 @@ function drawTree() {
       p = under.includes('ask') ? 'ask' : under.includes('done') ? 'done' : '';
     }
     if (p) row.dataset.phase = p;
-    if (n.bg && n.phase !== 'run') row.dataset.bg = '1';
+    if (n.bg) row.dataset.bg = '1';
     if (n.missing) row.dataset.missing = '1';
     if (n.id === pick) row.setAttribute('aria-current', 'true');
     markPicked(row, n.id);
@@ -310,7 +320,7 @@ function drawTree() {
     // 别的分组（没有角标的）：靠这一行右边标一个小字，不另画分隔
     if (n.group && !badge) { const t = el('span', 'tag', n.group); t.dataset.group = n.group; name.append(t); }
     name.setAttribute('aria-label', `${n.group ? `${n.group}：` : ''}${n.name}${kids && shut ? `（折叠了 ${kids} 个）` : ''}`);
-    if (kids && shut) { const cnt = el('span', 'count', String(kids)); kidsBusy(cnt, n.id); name.append(cnt); }
+    if (kids && shut) { const cnt = el('span', 'count'); updateKidCount(cnt, n.id, kids); name.append(cnt); }
     if (kids) name.setAttribute('aria-expanded', String(!shut));
     let hold = 0, held = false, sx = 0, sy = 0;
     row.addEventListener('pointerdown', e => {
@@ -360,7 +370,7 @@ function drawTree() {
 }
 // 前台在干活的行跟着同一道光带：光带往右走一个 --glow-w 一圈，按窗口横坐标对齐（几行缩进不同也是同一道）。
 // 光带（shell.css 的 runmove）是行里伸出去的一格，--gx 拨成这一行左边距窗口对齐点的余数
-const BUSY_ROWS = '.home[data-phase="run"], .tree .node[data-depth][data-phase="run"], .count[data-kids="run"]';
+const BUSY_ROWS = '.home[data-phase="run"], .tree .node[data-depth][data-phase="run"], .count[data-kids~="run"]';
 function glowChars() {
   const frac = (x, w) => x / w - Math.floor(x / w);
   let w = 0;
@@ -758,8 +768,9 @@ function ask(want, template = '') {
       const was = sk.value, p = byId(where.value);
       const pTpl = p?.template || '', sug = Array.isArray(p?.suggests) ? p.suggests : [];
       const byName = (a, b) => a.name.localeCompare(b.name, 'zh', { numeric: true });
-      const avail = allTemplates.filter(t => !t.requires || t.requires === pTpl);
-      const own = avail.filter(t => sug.includes(t.id) || (pTpl && t.requires === pTpl))
+      const reqOf = t => (Array.isArray(t.requires) ? t.requires : t.requires ? [t.requires] : []);   // 上级模板：一个或几个都行
+      const avail = allTemplates.filter(t => !reqOf(t).length || reqOf(t).includes(pTpl));
+      const own = avail.filter(t => sug.includes(t.id) || (pTpl && reqOf(t).includes(pTpl)))
         .sort((a, b) => { const ia = sug.indexOf(a.id), ib = sug.indexOf(b.id); return ia >= 0 || ib >= 0 ? (ia < 0 ? 1e9 : ia) - (ib < 0 ? 1e9 : ib) : byName(a, b); });
       const rest = avail.filter(t => !own.includes(t)).sort(byName);
       const fullOf = t => t.limit > 0 && existingFor(where.value, t.id).length >= t.limit;
@@ -1401,22 +1412,25 @@ function tabIconSvg(name, key) {
 }
 // 新的待议：这段对话（连下级）有比这台设备上次看「任务」更新的待议，「系统」页签和子菜单里的「任务」挂黄点；
 // 看了「任务」就算看过。待议变了经 todos 事件重取
-let triageLatest = 0;
+let triageLatest = 0, triageRequest = 0;
 const triageSeenKey = id => `todoSeen.${id}`;
 function viewingTodo() {
-  if (tab !== 'settings') return false;
+  if (tab !== 'settings' || document.hidden || (narrow.matches && document.body.dataset.pane !== 'right')) return false;
   const list = allSettingsItems(pick), want = keep.get(`set.${pick}`, '');
   return (list.some(x => x.key === want) ? want : list[0]?.key) === 'todo';
 }
 function paintTriage() {
-  if (triageLatest && viewingTodo()) keep.set(triageSeenKey(pick), Math.max(Date.now(), triageLatest));
-  const on = triageLatest > Number(keep.get(triageSeenKey(pick), 0));
+  const key = triageSeenKey(pick);
+  const hasNew = triageLatest > Number(keep.get(key, 0));
+  const viewed = hasNew && viewingTodo();
+  if (viewed) keep.set(key, triageLatest);
+  const on = hasNew && !viewed;
   for (const b of document.querySelectorAll('#tabs [data-tkey="settings"], .setnav [data-skey="todo"]')) b.toggleAttribute('data-new', on);
 }
 async function checkTriage() {
-  const id = pick;
+  const id = pick, request = ++triageRequest;
   const j = await fetch(`/api/dev/todos?id=${encodeURIComponent(id)}&scope=1`).then(r => (r.ok ? r.json() : null)).catch(() => null);
-  if (id !== pick || !j) return;
+  if (id !== pick || request !== triageRequest || !j) return;
   triageLatest = Math.max(0, ...(j.todos || []).filter(t => t.kind === 'triage' && (t.status || 'todo') === 'todo').map(t => Number(t.updatedAt || t.at) || 0));
   paintTriage();
 }
@@ -1536,6 +1550,7 @@ function showView(n, t) {
   const vLimit = maxViews();
   for (const [k, x] of [...views].filter(([k, x]) => k !== key && !x.keep).sort((a, b) => a[1].at - b[1].at)) { if (views.size <= vLimit) break; clearTimeout(uiTimers.get(k)); uiTimers.delete(k); x.remove(); views.delete(k); }
   frames();
+  shownTell();
 }
 function settingsView(box, id) {
   box.className = 'view settings';
@@ -1635,6 +1650,7 @@ function setFull(on) {
   if (fullView?.tagName === 'IFRAME') { bindFullEsc(fullView); try { fullView.focus(); } catch { /* 跨域照样能点 */ } }
   else if (fullView) { for (const f of fullView.querySelectorAll('iframe')) bindFullEsc(f); }
   frames();
+  shownTell();
 }
 for (const id of ['desk-full', 'mtop-full']) $(id).onclick = () => setFull(true);
 try { window.CatboxAndroid?.fullscreen?.(false); } catch { /* 页面重载时安卓壳还停在全屏：还原 */ }
@@ -1667,11 +1683,13 @@ function frames() {
   if (now !== framesWas) { framesWas = now; window.catbox.frames(list); }
 }
 setInterval(frames, 250);
-// 告诉右栏每个页面自己露没露出来（{ catbox: 'shown', on }）：切走的页面只是藏起来（visibility），页面里自己看不出；变了才说，新载入的页面先说一次
+// 告诉右栏每个页面自己露没露出来（{ catbox: 'shown', on }）：切走的页面只是藏起来（visibility），手机上划到别的栏时页面只是挪出屏幕，页面里自己都看不出；
+// 要露着、有大小、大半在屏幕里、外壳在前台才算露出来。变了才说，新载入的页面先说一次
 const shownWas = new WeakMap();
+const inView = el => { const r = el.getBoundingClientRect(), w = Math.min(r.right, innerWidth) - Math.max(r.left, 0), h = Math.min(r.bottom, innerHeight) - Math.max(r.top, 0); return w > r.width / 2 && h > 40; };
 function shownTell() {
   for (const v of $('views').querySelectorAll('iframe')) {
-    const on = !v.closest('[data-off]') && v.offsetWidth > 40 && v.offsetHeight > 40 && document.visibilityState === 'visible';
+    const on = !v.closest('[data-off]') && v.offsetWidth > 40 && v.offsetHeight > 40 && inView(v) && document.visibilityState === 'visible';
     if (shownWas.get(v) === on) continue;
     shownWas.set(v, on);
     v.contentWindow?.postMessage({ catbox: 'shown', on }, '*');
@@ -1707,11 +1725,12 @@ window.catboxOpenConn = () => {
 };
 
 const setMtopPane = which => {
+  const changed = document.body.dataset.pane !== which;
   document.body.dataset.pane = which;
   for (const b of document.querySelectorAll('#mtop .mtop-tabs button[data-pane]')) {
     b.setAttribute('aria-selected', String(b.dataset.pane === which));
   }
-  if (which === 'right') flushRight();
+  if (which === 'right') { flushRight(); if (changed) paintTriage(); }
   if (which === 'left') setTimeout(() => { glowChars(); syncGlow(); }, 260);   // 翻到左栏：字的位置定了再对一遍，暂停过的光波接回同一个时钟
 };
 // 点页签、点项目翻页：自己画 200ms 的快速翻页（浏览器自带的 smooth 在安卓 WebView 里慢，也调不了）；
@@ -1914,6 +1933,7 @@ function choose(id, byHand = false, { deferMid = false } = {}) {
   // 手机上当前不在右栏时先错开切栏动画，落定后后台预加载右栏（滑去「页面」栏秒开）
   if (narrow.matches && document.body.dataset.pane !== 'right') {
     for (const [, x] of views) x.setAttribute('data-off', '');
+    shownTell();
     if (deferMid) { clearTimeout(rightTimer); rightTimer = 0; rightPending = true; }
     else scheduleRight();
   } else {

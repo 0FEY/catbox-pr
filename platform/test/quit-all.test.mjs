@@ -157,3 +157,46 @@ test('对话最上层那一段：上级找不到、上下级绕成环都停得�
   assert.equal(topOf(nodes, nodes[3]).id, 'x');
   assert.ok(['p', 'q'].includes(topOf(nodes, nodes[4]).id));
 });
+
+test('POST /api/procs/restart：按端口安全重启托管服务；busy 时默认拒绝，force 才强行重启', async () => {
+  const { createProcs } = await import('../core/procs.mjs');
+  const { createServer } = await import('node:http');
+  const home = await mkdtemp(path.join(tmpdir(), 'procs-restart-'));
+  const srv = createServer((_, res) => { res.end('ok'); });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  await new Promise(r => srv.close(r));
+  const script = path.join(home, 'svc.mjs');
+  await writeFile(script, `import http from 'node:http'; http.createServer((_, r) => r.end(String(process.pid))).listen(${port}, '127.0.0.1');`);
+  let isBusy = true;
+  const node = { id: 'demo', name: '演示', busy: 'http://127.0.0.1:9/busy', services: [{ name: '演示服务', port, command: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)}`, cwd: home }] };
+  const procs = createProcs({
+    home,
+    tree: { nodes: async () => [node], find: async id => (id === 'demo' ? node : null), trail: async () => [node] },
+    fetchImpl: async () => ({ ok: true, json: async () => ({ live: isBusy }) }),
+  });
+  try {
+    const w = await procs.wake({ port, wait: 10000 });
+    assert.equal(w.up, true);
+    const pid1 = await fetch(`http://127.0.0.1:${port}/`).then(r => r.text());
+    await assert.rejects(() => procs.restart({ port }), /正在忙.*拒绝重启/);
+    const pidStill = await fetch(`http://127.0.0.1:${port}/`).then(r => r.text());
+    assert.equal(pidStill, pid1, 'busy 被拒时原进程不被打断');
+
+    isBusy = false;
+    const res = await procs.restart({ port });
+    assert.equal(res.ok, true);
+    assert.equal(res.up, true);
+    const pid2 = await fetch(`http://127.0.0.1:${port}/`).then(r => r.text());
+    assert.notEqual(pid2, pid1, '重启后换成新进程');
+
+    isBusy = true;
+    const forced = await procs.restart({ port, force: true });
+    assert.equal(forced.ok, true);
+    const pid3 = await fetch(`http://127.0.0.1:${port}/`).then(r => r.text());
+    assert.notEqual(pid3, pid2, 'force=true 时照常重启');
+  } finally {
+    await procs.stop('demo', '演示服务', { hold: false }).catch(() => {});
+    await rm(home, { recursive: true, force: true });
+  }
+});

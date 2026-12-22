@@ -22,6 +22,7 @@
 
 ## 规矩
 
+- **设计理念：自主可见，心里有数**：做功能、改界面前先对着 `docs/design.zh.md`「设计理念」两条（自主、可见）检查。
 - 密钥、Cookie、私钥、数据库、大模型绝不进 Git；账号授权统一放平台「设置 › 连接」。
 - 每段对话的规矩和长期上下文写在它的 `AGENTS.md`（`chats/` 下的放对话目录根上；在外面或自己是 Git 仓库的放 `.catbox/AGENTS.md`），逐级继承，每次对话自动读；固定三段：规范、现状、资料。
 - Mac 和 Windows 都要能用：系统差别只写在兼容层（平台用 `platform/lib/os.mjs`，模板和技能用同步进自己目录的 `portable.mjs`，源头 `platform/lib/portable.mjs`，改了跑 `node platform/bin/portable-sync.mjs`），别处不直接判断 `win32`、不直接起 `npm` 和 Python（`platform/test/portable.test.mjs` 拦）；细则见 `platform/AGENTS.md`「跨系统」。

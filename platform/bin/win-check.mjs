@@ -12,6 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { releaseHome } from '../test/release/_remote.mjs';
 import { ps1File, psArgs } from '../lib/os.mjs';
+import { withLock } from '../lib/lock-client.mjs';
 
 const plat = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const configFile = (home = releaseHome()) => path.join(home, 'release', 'windows.json');
@@ -112,8 +113,12 @@ export function remote(config) {
 }
 
 // 逐个仓库搬过去测；返回 { skipped } 或 { ok, results: [{ name, ok, note }] }
-export async function winCheck(dirs, { config = readConfig(), log = console.log } = {}) {
+// 那台电脑同时只给一段对话用（测试目录、装着的猫窝都只有一份）：先拿平台的「windows」锁，有人占着就排队（core/locks.mjs）
+export async function winCheck(dirs, { config = readConfig(), log = console.log, lock = withLock } = {}) {
   if (!config) return { skipped: `没配 Windows 实机（${configFile()}）` };
+  return lock('windows', '跑 Windows 实机测试', () => checkNow(dirs, { config, log }));
+}
+async function checkNow(dirs, { config, log }) {
   const { ssh, scp, hello } = remote(config);
   const down = await hello();
   if (down) return { ok: false, results: [{ name: config.ssh, ok: false, note: `连不上：${down}` }] };

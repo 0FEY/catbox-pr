@@ -53,6 +53,15 @@ export function excludeArgs(root) {
 
 export const keepArgs = (k = KEEP) => ['--keep-hourly', String(k.hourly), '--keep-daily', String(k.daily), '--keep-weekly', String(k.weekly), '--keep-monthly', String(k.monthly)];
 
+// 备份占用的历史点：一周内的都留，更早的每天只留当天最后一笔，最多留五年
+export function thinHistory(points, now = Date.now()) {
+  const week = now - 7 * 86400e3, keep = now - 5 * 366 * 86400e3, byDay = new Map(), recent = [];
+  for (const p of [...points].filter(p => p && +new Date(p.at) > keep).sort((a, b) => +new Date(a.at) - +new Date(b.at))) {
+    if (+new Date(p.at) >= week) recent.push(p); else byDay.set(String(p.at).slice(0, 10), p);
+  }
+  return [...byDay.values(), ...recent];
+}
+
 // 「回到某个时间」：取那个时间以前最近的一张；at 不给就是最新一张
 export function pickSnapshot(list, at = null) {
   const t = at == null ? Infinity : +new Date(at);
@@ -117,7 +126,9 @@ export const keepPath = rel => rel.split('/').map(s => s === '.local' ? 'local' 
 export async function keepCopies({ chatsDir, templatesDir }) {
   const done = [];
   const { DatabaseSync } = await import('node:sqlite');
-  for (const dir of chatDirs(chatsDir)) {
+  // 归档里的对话（个人数据目录 archived/、改名前的 trash/）也算：归档的 30 天里 .local 要留的照样进快照，取回时拷得回来
+  const archived = ['archived', 'trash'].flatMap(n => chatDirs(path.join(chatsDir, '.catbox', n)));
+  for (const dir of [...chatDirs(chatsDir), ...archived]) {
     const chat = readJson(path.join(dir, '.catbox', 'chat.json')) || {};
     const tpl = chat.template ? readJson(path.join(templatesDir, String(chat.template), 'template.json')) || {} : {};
     const keep = [...(tpl.backup?.keep || []), ...(chat.backup?.keep || [])].filter(x => typeof x === 'string' && x && !x.includes('\\') && !path.isAbsolute(x) && !x.split(/[\\/]/).includes('..'));

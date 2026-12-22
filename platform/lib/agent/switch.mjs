@@ -1,6 +1,5 @@
 // 一段对话换 Agent、换模型：对话页输入框下面选（/api/talk/model），记进这一段自己的记录，同时成为以后新对话的默认。
-// 换的是 Agent（Claude ↔ Codex ↔ Antigravity）就写一份交接稿（handoff.mjs），新 Agent 先读它；
-// 原来那个 Agent 的会话停放（记下它的会话编号），以后换回它时接着那一段，交接稿只写中间别人做的那一截。
+// 换的是 Agent（Claude ↔ Codex ↔ Antigravity）一律在当前目录新开一段，以本地对话记录（.catbox/history/）为唯一真相源写交接稿，不再停放复接旧会话。
 // 读对话：从对话服务要整段（/api/agent/snapshot，哪个 Agent 都行）；终端方式的 Claude 读 ~/.claude/projects，Codex 读 ~/.codex/sessions。
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -9,7 +8,7 @@ import path from 'node:path';
 import { IMAGE_AGENTS, IMAGE_NAMES, claudeDefaultModel, localImageReady } from './agents.mjs';
 import { agentEnv } from './proc.mjs';
 import { createUsage } from './usage.mjs';
-import { HISTORY_CHARS, LEVELS, NATIVE, RESUMABLE, after, backPrompt, claudeWork, codexWork, handoffCommand, handoffPrompt, handoffText, itemsWork, latestCodex, transcript, work } from './handoff.mjs';
+import { HISTORY_CHARS, LEVELS, claudeWork, codexWork, handoffCommand, handoffPrompt, handoffText, itemsWork, latestCodex, transcript, work } from './handoff.mjs';
 import { spawnCommand } from '../os.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -63,27 +62,19 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
     const r = await chat.term('sessions').catch(() => null);
     return r?.ok ? ((await r.json()).sessions || []).map(s => ({ ...s, kind: s.kind || 'term' })) : [];
   }
-  // 把一段对话从 before 交给 shell：写交接稿（新 Agent 以前停放过这一条就接回那一段，只写它不在的这一截），记下接手的命令
-  async function handOver({ id, kind, phase, queued = [] }, item, w, before, shell, fromName, toName) {
-    const park = (await edit.parkedOf?.(id)) || {};
+  // 把一段对话从 before 交给 shell：以本地完整对话记录为唯一真相源写交接稿，一律在当前目录新开一段，不再停放复接旧会话
+  async function handOver({ id, phase }, item, w, before, shell, fromName, toName) {
     // dir 可以是函数：每一段的交接稿存在它自己的目录里
     const into = typeof dir === 'function' ? await dir(id) : dir;
     await mkdir(into, { recursive: true });
     const base = path.join(into, `${id.replace(/[^\w.-]/g, '_')}-${Date.now()}`), file = `${base}.md`, history = `${base}.history.md`;
-    // 真接得上才算：自己改过命令的起的是新会话；终端方式只有 Claude、Codex 能按编号接
-    const held = park.parked?.[shell.id];
-    let back = NATIVE.test(held?.id || '') && !shell.custom && (kind === 'chat' || RESUMABLE.has(shell.id)) ? held.id : '';
-    if (back && kind !== 'chat' && !handoffCommand(shell, file, '', back).includes(back)) back = '';
-    const part = back ? after(w, held.at || 0) : w;
-    // 它自己被换走时写的那份不算（时间和停放时间一样）
-    const earlier = back ? (park.trail || []).filter(t => t.at > (held.at || 0)).map(t => t.file) : [];
-    const all = transcript(part.turns, fromName, HISTORY_CHARS);
-    if (part.turns.length) await writeFile(history, `# ${item?.title || item?.project} · 和 ${fromName} 的全部原话\n\n${all.text}\n`);
-    await writeFile(file, handoffText({ from: fromName, to: toName, project: item?.title || item?.project, cwd: w.cwd, turns: part.turns, files: part.files, commands: part.commands, history, back: !!back, earlier, cut: phase === 'run' || phase === 'ask' }));
-    const cli = shell.id === 'claude' && !back ? randomUUID() : '';
-    // 换 Agent 不替用户立刻自动发消息：交接稿放进 notes，等用户下一次说话时随那句一起带给新 Agent
+    const all = transcript(w.turns, fromName, HISTORY_CHARS);
+    if (w.turns.length) await writeFile(history, `# ${item?.title || item?.project} · 和 ${fromName} 的全部原话\n\n${all.text}\n`);
+    await writeFile(file, handoffText({ from: fromName, to: toName, project: item?.title || item?.project, cwd: w.cwd, turns: w.turns, files: w.files, commands: w.commands, history, back: false, earlier: [], cut: phase === 'run' || phase === 'ask' }));
+    const cli = shell.id === 'claude' ? randomUUID() : '';
+    // 换 Agent 不替用户立刻自动发消息：交接稿放进 handoff，等用户下一次说话时随那句一起带给新 Agent
     const go = '';
-    await edit.setHandoff(id, { to: shell.id, command: handoffCommand(shell, file, cli, back), prompt: back ? backPrompt(file) : handoffPrompt(file), cli, file, resume: back, go, park: { agent: before.id, native: NATIVE.test(w.native || '') ? w.native : '' } });
+    await edit.setHandoff(id, { to: shell.id, command: handoffCommand(shell, file, cli, ''), prompt: handoffPrompt(file), cli, file, resume: '', go });
   }
   // 收掉这一段，照库里记的（新 Agent、交接、模型强度）再开；换 Agent 时后台秒开（bg: true），不等 1.5s，用户立刻可继续发消息。
   // 正在干活（whenIdle）或后台还等着东西（whenFree）：对话服务不收，等跑完再换过去，绝不终止正在运行的对话。
@@ -212,13 +203,14 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
   // 手动选的就是以后的默认（新开的对话、后台一次性的活都用它）。换默认之前，开着的、没自己选过的几段钉在原来的默认上，不跟着换
   async function makeDefault(agent, model, effort) {
     const was = await agents.shell(), wasTune = { model: was.tune?.model || '', effort: was.tune?.effort || '' };
-    if (was.id === agent && wasTune.model === model && wasTune.effort === effort) return;
+    if (was.id === agent && wasTune.model === model && wasTune.effort === effort) return false;
     for (const s of await open()) {
       if (await edit.ownAgent?.(s.id)) continue;
       await edit.setAgent(s.id, was.id);
       await edit.setTune(s.id, was.id, wasTune);
     }
     await agents.save({ current: agent, tune: { [agent]: { model, effort } } });
+    return true;
   }
   // 选 Agent、模型、强度：同一个 Agent 的尽量当场换，跨 Agent 的走交接（见 move）；
   // 正在运行绝不终止当前回复；如果上一次是因为额度/流量用完而停止的，换完模型立刻自动接着做。
@@ -235,9 +227,10 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
     const shouldResume = wasLimit && modelChanged;
     const shortLabel = `${entry.name}${effort ? `，强度${LEVELS[effort] || effort}` : ''}`;
     const fullLabel = `${entry.group} ${shortLabel}`;
-    await makeDefault(entry.agent, entry.model, effort);
+    const defaultChanged = await makeDefault(entry.agent, entry.model, effort);
     if (before !== entry.agent) {
       const moved = await move(id, entry.agent, { model: entry.model, effort, label: fullLabel, onDone: shouldResume ? () => sayAfterLimit(id, fullLabel) : null });
+      if (moved.held && defaultChanged) onUsageChange?.('models');
       return { ...moved, model: entry.model, effort, resumed: shouldResume && !moved.held };
     }
     cancelHold(id, pendingMoves.has(id));
@@ -246,9 +239,11 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
     const r = await chat.term('agent/retune', { method: 'POST', id, body: { model: entry.model, effort, label: shortLabel } }).catch(() => null);
     if (r?.ok) {
       if (shouldResume) await sayAfterLimit(id, fullLabel);
+      if (defaultChanged) onUsageChange?.('models');
       return { agent: entry.agent, model: entry.model, effort, moved: false, live: true, resumed: shouldResume };
     }
     const rr = await reopen(id, false, { label: fullLabel, onDone: shouldResume ? () => sayAfterLimit(id, fullLabel) : null });
+    if (rr?.held && defaultChanged) onUsageChange?.('models');
     return { agent: entry.agent, model: entry.model, effort, moved: false, ...(rr?.held ? { held: true, reason: rr.reason } : {}), resumed: shouldResume && !rr?.held };
   }
   // 生图用哪家与模型：每家使用设置页单选确定的生图模型与质量
@@ -295,11 +290,8 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
     if (p === '/api/chat/model' && req.method === 'GET') {
       const id = url.searchParams.get('id') || '';
       const cur = await current(id);
-      const [globalTunes, ownTunes] = await Promise.all([
-        agents.lastTunes?.().catch(() => ({})) || {},
-        edit.ownTunes?.(id) || {},
-      ]);
-      const tunes = { ...globalTunes, ...ownTunes };
+      // 当前对话的配置在 cur。切换厂商时，各对话共用各家最近确认的模型和强度。
+      const tunes = await agents.lastTunes?.().catch(() => ({})) || {};
       send(200, { models: await catalog({ keep: cur }), tunes, ...cur });
       return true;
     }

@@ -5,8 +5,9 @@
 // 项目可以在这个进程里挂自己的外壳程序（catbox.json 的 app，见下面 makeCtx），开页面做不了的网页（直播间、平台后台）、听麦克风。
 // 试用版：CATBOX_PORT 指到试用版的服务，CATBOX_APP_DATA 换一个应用数据目录（和正式版的应用同时开着互不干扰）。
 // 程序在哪：打包好的应用读 Resources/repo.json（打包时记下的），直接 electron . 跑的就是上一级目录。
-import { app, BaseWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, nativeTheme, session, shell, systemPreferences, Tray, WebContentsView, webFrameMain } from 'electron';
+import { app, BaseWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, session, shell, systemPreferences, Tray, WebContentsView, webFrameMain } from 'electron';
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { hostname } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import net from 'node:net';
@@ -14,7 +15,8 @@ import { migrateWebPartition, startWebLogins, WEB_PARTITION } from './web-logins
 import { certFingerprint, createHostStore, LOCAL_ID, parsePairInput } from './hosts.mjs';
 import { quitLines } from './quit.mjs';
 import { attachContextMenu } from './context-menu.mjs';
-import { appToken, IS_MAC, makeTray, menuHead, nodeBin, openExternal as openOut, packed, runStart, userAgent, windowStyle } from './os-shell.mjs';
+import { checkAndMarkRunning, createWindowBreaker, isPlannedRestart, markCleanExit, tailFile } from './crash-watch.mjs';
+import { appToken, IS_MAC, makeTray, menuHead, nodeBin, openExternal as openOut, packed, retitle, runStart, userAgent, windowStyle } from './os-shell.mjs';
 import path from 'node:path';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -60,7 +62,80 @@ function repoDir() {
 const services = (...args) => runStart({ repo: repoDir(), node: nodeBin(PACKED.node), args, log: path.join(app.getPath('userData'), 'restart.log') });
 // 图标（托盘、Windows 窗口）：打包时放进 Resources 的 icon.png；直接 electron . 跑的没有
 const ICON = path.join(process.resourcesPath || '', 'icon.png');
-const up = () => new Promise(resolve => { const s = net.connect({ host: '127.0.0.1', port: PORT }); const done = ok => { s.destroy(); resolve(ok); }; s.setTimeout(500, () => done(false)); s.once('connect', () => done(true)); s.once('error', () => done(false)); });
+const upPort = p => new Promise(resolve => { const s = net.connect({ host: '127.0.0.1', port: p }); const done = ok => { s.destroy(); resolve(ok); }; s.setTimeout(500, () => done(false)); s.once('connect', () => done(true)); s.once('error', () => done(false)); });
+const up = () => upPort(PORT);
+const CHAT_PORT = Number(process.env.CATBOX_CHAT_PORT || 4501);
+const breaker = createWindowBreaker();
+let restartingUntil = 0, watchTimer = null, watching = false;
+function notifyShell(title, body) {
+  try { if (Notification.isSupported()) new Notification({ title, body }).show(); } catch { /* ignore */ }
+}
+async function reportCrash(payload, waitReadyMs = 20000) {
+  if (STAGING || HEADLESS || isRemoteMode()) return;
+  const end = Date.now() + waitReadyMs;
+  while (!(await up()) && Date.now() < end) await new Promise(r => setTimeout(r, 500));
+  if (!(await up())) return;
+  await fetch(`${HOME}api/system/crash`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(5000),
+  }).catch(() => {});
+}
+async function startWatchdog() {
+  if (STAGING || HEADLESS || watchTimer) return;
+  const repo = repoDir();
+  const { homeDir } = await import(pathToFileURL(path.join(repo, 'lib', 'home.mjs')).href);
+  const runtimeDir = homeDir(repo);
+  watchTimer = setInterval(async () => {
+    if (watching || quitting || isRemoteMode() || Date.now() < restartingUntil || isPlannedRestart(runtimeDir)) return;
+    if (booting) return;
+    watching = true;
+    try {
+      for (const [p, kind, label, logName] of [
+        [PORT, 'main-server', `CatBox 主服务 (${PORT})`, 'main.log'],
+        [CHAT_PORT, 'chat-server', `CatBox 对话服务 (${CHAT_PORT})`, 'chat.log'],
+      ]) {
+        if (quitting || isRemoteMode() || Date.now() < restartingUntil || isPlannedRestart(runtimeDir)) break;
+        if (await upPort(p)) continue;
+        // 复查一次，避开瞬间抖动或刚发起的计划内重启
+        await new Promise(r => setTimeout(r, 1500));
+        if (quitting || isRemoteMode() || Date.now() < restartingUntil || isPlannedRestart(runtimeDir) || await upPort(p)) continue;
+        const hit = breaker.hit(kind);
+        if (hit.repeated) continue;
+        const logFile = path.join(runtimeDir, 'logs', logName);
+        const tail = tailFile(logFile, 1500);
+        if (hit.shouldRestart) {
+          logTo(app.getPath('userData'), `${label} 异常中断（10 分钟内第 ${hit.count} 次），自动拉起`);
+          try { services(''); } catch { /* ignore */ }
+          void reportCrash({ kind, label, detail: `端口 ${p} 意外中断`, restarted: true, logTail: tail });
+          break; // 起停脚本会检查两项服务，一轮只叫一次
+        } else {
+          logTo(app.getPath('userData'), `${label} 连续异常中断 ${hit.count} 次，已熔断停止自动拉起`);
+          notifyShell(`${label} 已熔断`, `10 分钟内连续异常退出 ${hit.count} 次，已停止自动拉起`);
+          void reportCrash({ kind, label, detail: `端口 ${p} 连续意外中断，已熔断`, restarted: false, logTail: tail }, 3000);
+        }
+      }
+    } finally { watching = false; }
+  }, 15000);
+  watchTimer.unref?.();
+}
+function startAppWatchdog() {
+  if (STAGING || HEADLESS) return;
+  try {
+    const script = path.join(repoDir(), 'bin', 'app-watchdog.mjs');
+    if (!existsSync(script)) return;
+    const m = /^(.+?\.app)\/Contents\/MacOS\//.exec(process.execPath);
+    const launchPath = m ? m[1] : process.execPath;
+    spawn(nodeBin(PACKED.node), [script, '--pid', String(process.pid), '--user-data', app.getPath('userData'), '--launch', launchPath], {
+      detached: true, stdio: 'ignore', windowsHide: true,
+    }).unref();
+  } catch { /* 守护起不来不影响主外壳运行 */ }
+}
+function stopWatchdog() {
+  if (watchTimer) { clearInterval(watchTimer); watchTimer = null; }
+  if (!STAGING && !HEADLESS) markCleanExit(app.getPath('userData'));
+}
 let startedAt = 0;
 // fresh：打开应用时的那一次，先收掉上回留下的全部再起；之后页面连不上再叫的只补起没在跑的。输出记在外壳数据目录的 restart.log
 // booting：打开时那一次收完、起好之前，窗口停在「正在启动」，不去连上回留下、马上要收掉的旧服务
@@ -72,7 +147,7 @@ function startServices() {
   opened = true;
   try {
     const child = services(mode);
-    if (mode) booting = new Promise(resolve => { child.once('exit', resolve); child.once('error', resolve); setTimeout(resolve, 60000).unref?.(); });
+    if (mode) booting = new Promise(resolve => { child.once('exit', resolve); child.once('error', resolve); setTimeout(resolve, 60000).unref?.(); }).finally(() => { booting = null; });
   } catch { /* 页面会停在“正在启动” */ }
 }
 // 退出前问主服务还有什么在进行；问不到（服务已经没了）就直接退
@@ -96,6 +171,7 @@ function stopServices() {
 // 让服务换上新代码（start.mjs fresh：代码比在跑的新才重启，等对话都空下来）；all --wait 是不管新旧都重启
 function restartServices(mode = 'fresh') {
   if (STAGING || HEADLESS) return;
+  restartingUntil = Date.now() + 120000;
   try { services(mode, '--wait'); } catch { /* 下次打开再试 */ }
 }
 const local = url => { try { const u = new URL(url); return u.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(u.hostname); } catch { return false; } };
@@ -160,7 +236,7 @@ async function loadActiveHost({ pairPath = '', digits = '' } = {}) {
 }
 async function open() {
   if (win) { if (!HEADLESS) { win.show(); win.focus(); } return; }
-  win = new BaseWindow({ width: 1440, height: 920, minWidth: 380, minHeight: 480, show: !HEADLESS, title: windowTitle(), ...windowStyle(ICON), backgroundColor: bg() });
+  win = new BaseWindow({ width: 1440, height: 920, minWidth: 380, minHeight: 480, show: !HEADLESS, title: windowTitle(), ...windowStyle(ICON, nativeTheme.shouldUseDarkColors), backgroundColor: bg() });
   // 页面和它里面每一层框都跑预加载（nodeIntegrationInSubFrames）：右栏的项目页面经它跟项目的外壳程序说话
   page = new WebContentsView({ webPreferences: { contextIsolation: true, sandbox: true, backgroundThrottling: false, nodeIntegrationInSubFrames: true, preload: path.join(here, 'preload.cjs') } });
   page.setBackgroundColor(bg());
@@ -203,14 +279,23 @@ async function open() {
     void wc.loadURL(failUrlFor(activeHost(), errorDescription || `ERR_${errorCode}`)).catch(() => {});
   });
   wc.on('render-process-gone', (_, d) => {
-    logTo(app.getPath('userData'), `渲染进程异常退出（${d?.reason || 'unknown'}，code=${d?.exitCode ?? ''}）`);
-    setTimeout(() => { if (!wc.isDestroyed()) wc.reload(); }, 300);
+    const hit = breaker.hit('renderer');
+    if (hit.repeated) return;
+    const detail = `${d?.reason || 'unknown'}，code=${d?.exitCode ?? ''}`;
+    logTo(app.getPath('userData'), `渲染进程异常退出（${detail}；10 分钟内第 ${hit.count} 次）`);
+    if (hit.shouldRestart) {
+      setTimeout(() => { if (!wc.isDestroyed()) wc.reload(); }, 300);
+    } else {
+      logTo(app.getPath('userData'), `渲染进程连续异常退出 ${hit.count} 次，已熔断停止自动重载`);
+      notifyShell('CatBox 页面已熔断', `10 分钟内渲染进程连续崩溃 ${hit.count} 次，已停止自动刷新`);
+    }
+    void reportCrash({ kind: 'renderer', label: 'CatBox 渲染进程', detail, code: d?.exitCode ?? null, restarted: hit.shouldRestart, logTail: tailFile(path.join(app.getPath('userData'), 'app.log'), 1500) });
   });
   // 嵌在右栏的本机页面，有的不看 prefers-color-scheme，认的是 <html data-mode="dark"> 和 window.catboxTone（Cupcat那些页面）：载完和换皮肤时照平台的深浅告诉它们
   const toneJs = () => { const m = nativeTheme.shouldUseDarkColors ? 'dark' : 'light'; return `(m => { try { const r = document.documentElement; if (m === 'dark') r.dataset.mode = 'dark'; else delete r.dataset.mode; window.__catboxTone = m; window.catboxTone?.(m); } catch {} })(${JSON.stringify(m)})`; };
   const tone = f => { if (f && !f.isDestroyed?.() && f !== wc.mainFrame && !isRemoteMode() && local(f.url) && !f.url.startsWith(HOME)) f.executeJavaScript(toneJs()).catch(() => {}); };
   wc.on('did-frame-finish-load', (e, isMain, pid, rid) => { if (!isMain) tone(webFrameMain.fromId(pid, rid)); });
-  const retone = () => { if (win) { win.setBackgroundColor(bg()); page.setBackgroundColor(bg()); } if (page && !wc.isDestroyed()) for (const f of wc.mainFrame.framesInSubtree) tone(f); };
+  const retone = () => { if (win) { win.setBackgroundColor(bg()); page.setBackgroundColor(bg()); retitle(win, nativeTheme.shouldUseDarkColors); } if (page && !wc.isDestroyed()) for (const f of wc.mainFrame.framesInSubtree) tone(f); };
   nativeTheme.on('updated', retone);
   win.on('closed', () => nativeTheme.off('updated', retone));
   // 全屏时没有红绿灯，页面顶上不用让位置：进出全屏、页面载完时告诉它
@@ -317,7 +402,13 @@ if (!app.requestSingleInstanceLock()) app.quit();
 else {
   process.on('uncaughtException', err => logTo(app.getPath('userData'), '主进程未捕获异常', err));
   process.on('unhandledRejection', err => logTo(app.getPath('userData'), '主进程未处理 Promise 拒绝', err));
-  app.on('child-process-gone', (_, d) => logTo(app.getPath('userData'), `子进程异常退出（${d?.type || ''} ${d?.name || ''}：${d?.reason || 'unknown'}，code=${d?.exitCode ?? ''}）`));
+  app.on('child-process-gone', (_, d) => {
+    const detail = `${d?.type || ''} ${d?.name || ''}：${d?.reason || 'unknown'}，code=${d?.exitCode ?? ''}`;
+    logTo(app.getPath('userData'), `子进程异常退出（${detail}）`);
+    if (d?.reason !== 'clean-exit' && !quitting) {
+      void reportCrash({ kind: `child:${d?.type || 'utility'}`, label: `CatBox 子进程（${d?.name || d?.type || 'utility'}）`, detail, code: d?.exitCode ?? null, restarted: true, logTail: tailFile(path.join(app.getPath('userData'), 'app.log'), 1500) });
+    }
+  });
   app.on('second-instance', () => void open());
   app.on('web-contents-created', (_, wc) => {
     wc.on('input-event', (__, e) => { if (USER_INPUT.has(e.type) && !behindPage(wc)) lastUserWc = wc; });
@@ -458,7 +549,19 @@ else {
     // 没有程序坞的系统：托盘里能把窗口找回来、能退出
     if (!HEADLESS) tray = makeTray({ Tray, Menu, nativeImage, icon: ICON, open: () => void open(), quit: () => app.quit() });
     // 上次停在本机：打开就全新起一套（上回没收干净的一并收掉）；上次停在远端：直接连远端、不起本机服务（切回本机时再起）
+    const bootCheck = (!STAGING && !HEADLESS) ? checkAndMarkRunning(app.getPath('userData')) : { unclean: false };
+    startAppWatchdog();
     if (!isRemoteMode()) startServices();
+    void startWatchdog().catch(error => logTo(app.getPath('userData'), '服务看门狗没起来', error));
+    if (bootCheck.unclean && !isRemoteMode()) {
+      void reportCrash({
+        kind: 'app-unclean-exit',
+        label: 'CatBox 桌面外壳',
+        detail: '上次未正常退出（可能崩溃或被强杀），本次重新启动',
+        restarted: false,
+        logTail: tailFile(path.join(app.getPath('userData'), 'app.log'), 1500),
+      }, 30000);
+    }
     void open();
   });
   app.on('activate', () => void open());
@@ -476,6 +579,7 @@ else {
       })();
       return;
     }
+    stopWatchdog();
     if (stopLocalOnQuit) stopServices();
     quitting = true;
   });

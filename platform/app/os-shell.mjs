@@ -35,17 +35,27 @@ export function runStart({ repo, node, args = [], log }) {
 }
 
 // 页面看到的浏览器身份：跟这台电脑上正常的 Chrome 一样（平台网页登录认这个）；末尾的 CatboxApp 让页面知道自己在外壳里，
-// CatboxFramed 是窗口有系统标题栏（不是 Mac 那种把红绿灯嵌进页面的），页面不用给红绿灯让位置、顶上也不用当拖动条
+// CatboxOverlay 是 Windows：没有系统标题栏，最小化、最大化、关闭浮在右上角，页面顶上自己画一条拖动条（染顶栏的颜色、铺那串爪印）给它们垫底；
+// CatboxFramed 是别的系统：有系统标题栏，页面不用让位置
 export function userAgent(chromeMajor) {
   const sys = IS_MAC ? 'Macintosh; Intel Mac OS X 10_15_7' : IS_WIN ? 'Windows NT 10.0; Win64; x64' : 'X11; Linux x86_64';
   return `Mozilla/5.0 (${sys}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeMajor}.0.0.0 Safari/537.36`;
 }
-export const appToken = IS_MAC ? 'CatboxApp' : 'CatboxApp CatboxFramed';
+export const appToken = IS_MAC ? 'CatboxApp' : IS_WIN ? 'CatboxApp CatboxOverlay' : 'CatboxApp CatboxFramed';
 
-// 窗口样式：Mac 把红绿灯嵌进页面；别的系统用系统标题栏，菜单栏平时藏着（按 Alt 出来）
-export function windowStyle(icon) {
+// Windows 右上角那三个按钮的底色和图标色：跟页面顶栏（web/shell.css 的 --bar、--ink）同色，深浅跟着主题；高度跟页面顶上那条一样（TITLE_H）
+export const TITLE_H = 36;
+export function titleOverlay(dark) {
+  return dark ? { color: '#26221d', symbolColor: '#eceef3', height: TITLE_H } : { color: '#fae8be', symbolColor: '#14151a', height: TITLE_H };
+}
+// 主题深浅变了：Windows 那三个按钮的底色跟着换（别的系统没有这层，什么都不做）
+export function retitle(win, dark) { if (IS_WIN) win.setTitleBarOverlay(titleOverlay(dark)); }
+// 窗口样式：Mac 把红绿灯嵌进页面；Windows 去掉系统标题栏、三个按钮浮在页面右上角；别的系统用系统标题栏，菜单栏平时藏着（按 Alt 出来）
+export function windowStyle(icon, dark = false) {
   if (IS_MAC) return { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 15 } };
-  return { autoHideMenuBar: true, ...(icon && existsSync(icon) ? { icon } : {}) };
+  const ico = icon && existsSync(icon) ? { icon } : {};
+  if (IS_WIN) return { titleBarStyle: 'hidden', titleBarOverlay: titleOverlay(dark), autoHideMenuBar: true, ...ico };
+  return { autoHideMenuBar: true, ...ico };
 }
 // 菜单最前面那一栏：Mac 是应用菜单；别的系统是「文件 › 退出」
 export function menuHead(quit) {
@@ -68,22 +78,47 @@ export function openExternal(url, shell) {
   void shell.openExternal(url);
 }
 
+// 托盘与 Windows 通知弹窗图标：
+// - Windows 托盘优先用同目录多分辨率 icon.ico（含 16–256 七档 PNG，系统按 DPI 原生选最清晰尺寸，高分屏不糊）；
+// - Windows 通知弹窗（displayBalloon）显式传 128×128 高清图并设 largeIcon: true，避免拿 16×16 托盘小图硬放大成马赛克。
+export function trayIconFor({ icon, nativeImage, isWin = IS_WIN }) {
+  let trayImg = nativeImage.createEmpty();
+  let balloonImg = null;
+  try {
+    const ico = isWin && icon ? path.join(path.dirname(icon), 'icon.ico') : '';
+    if (ico && existsSync(ico)) {
+      trayImg = ico;
+    } else if (icon && existsSync(icon)) {
+      trayImg = nativeImage.createFromPath(icon).resize({ width: 32, height: 32, quality: 'best' });
+    }
+    if (isWin && icon && existsSync(icon)) {
+      balloonImg = nativeImage.createFromPath(icon).resize({ width: 128, height: 128, quality: 'best' });
+    }
+  } catch { /* 没图标也能用 */ }
+  return { trayImg, balloonImg };
+}
+
 // 托盘：没有程序坞的系统，关窗口只是收进托盘（服务和项目的网页照常跑），点托盘图标或再开一次 CatBox 就回来；退出也在这里
 // 第一次收进去时弹一句提示，免得以为关掉了
-export function makeTray({ Tray, Menu, nativeImage, icon, open, quit }) {
-  if (IS_MAC) return { hidden() {} };
-  let img = nativeImage.createEmpty();
-  try { if (icon && existsSync(icon)) img = nativeImage.createFromPath(icon).resize({ width: 16, height: 16 }); } catch { /* 没图标也能用 */ }
-  const tray = new Tray(img);
+export function makeTray({ Tray, Menu, nativeImage, icon, open, quit, isMac = IS_MAC, isWin = IS_WIN }) {
+  if (isMac) return { hidden() {} };
+  const { trayImg, balloonImg } = trayIconFor({ icon, nativeImage, isWin });
+  const tray = new Tray(trayImg);
   tray.setToolTip('CatBox');
   tray.setContextMenu(Menu.buildFromTemplate([{ label: '打开 CatBox', click: open }, { type: 'separator' }, { label: '退出 CatBox', click: quit }]));
   tray.on('click', open);
   let told = false;
   return {
     hidden() {
-      if (told || !IS_WIN) return;
+      if (told || !isWin) return;
       told = true;
-      try { tray.displayBalloon({ title: 'CatBox 还在运行', content: '在托盘里，点图标打开；退出在右键菜单里' }); } catch { /* 系统不支持就算了 */ }
+      try {
+        tray.displayBalloon({
+          ...(balloonImg ? { iconType: 'custom', icon: balloonImg, largeIcon: true } : {}),
+          title: 'CatBox 还在运行',
+          content: '在托盘里，点图标打开；退出在右键菜单里',
+        });
+      } catch { /* 系统不支持就算了 */ }
     },
   };
 }

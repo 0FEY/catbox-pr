@@ -641,11 +641,13 @@ public class MainActivity extends Activity {
   private void saveToPhone(String url, String mime, String disposition) {
     final boolean ours = url.startsWith("data:") || sameSite(Uri.parse(url), activeUrl == null || activeUrl.isEmpty() ? null : Uri.parse(activeUrl));
     final String p = pin;
+    // 大视频要下一会儿：先说一声在存
+    if (!url.startsWith("data:")) Toast.makeText(this, Saver.t("正在存到手机…", "Saving to phone…"), Toast.LENGTH_SHORT).show();
     pool.execute(() -> {
       String msg;
       try {
         Saver.Saved got = Saver.save(this, url, mime, disposition, ours, p);
-        msg = got.image ? Saver.t("已存到相册", "Saved to Photos") : Saver.t("已存到「下载」：", "Saved to Downloads: ") + got.name;
+        msg = got.image ? Saver.t("已存到相册", "Saved to Photos") : got.video ? Saver.t("视频已存到相册：", "Video saved to Photos: ") + got.name : Saver.t("已存到「下载」：", "Saved to Downloads: ") + got.name;
       } catch (Exception e) {
         msg = Saver.t("没存上", "Couldn't save");
       }

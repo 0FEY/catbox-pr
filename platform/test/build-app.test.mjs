@@ -76,3 +76,44 @@ test('外壳自包含：app/ 里的程序只引 app/ 里有的文件、node 自�
   }
   assert.deepEqual(bad, [], `打包后的 App 会找不到这些：\n${bad.join('\n')}`);
 });
+
+test('Windows 托盘与通知弹窗图标：打包携带多分辨率 icon.ico，托盘优先用 icon.ico，displayBalloon 传 128×128 高清图', async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { makeTray } = await import('../app/os-shell.mjs');
+  const buildSrc = readFileSync(path.join(plat, 'scripts/build-app.mjs'), 'utf8');
+  assert.match(buildSrc, /extraResource:[\s\S]*icon\.ico/, 'Windows 打包把多分辨率 icon.ico 放进 resources');
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'tray-icon-'));
+  try {
+    const png = path.join(dir, 'icon.png'), ico = path.join(dir, 'icon.ico');
+    writeFileSync(png, 'fake-png');
+    writeFileSync(ico, 'fake-ico');
+    const seen = { trayArg: null, balloon: null, resizes: [] };
+    class FakeTray {
+      constructor(arg) { seen.trayArg = arg; }
+      setToolTip() {}
+      setContextMenu() {}
+      on() {}
+      displayBalloon(opts) { seen.balloon = opts; }
+    }
+    const nativeImage = {
+      createEmpty: () => ({ empty: true }),
+      createFromPath: p => ({
+        src: p,
+        resize: o => { seen.resizes.push(o); return { src: p, ...o }; },
+      }),
+    };
+    const t = makeTray({ Tray: FakeTray, Menu: { buildFromTemplate: x => x }, nativeImage, icon: png, open() {}, quit() {}, isMac: false, isWin: true });
+    assert.equal(seen.trayArg, ico, 'Windows 托盘优先使用多分辨率 icon.ico，不硬缩成 16×16');
+    t.hidden();
+    assert.equal(seen.balloon.iconType, 'custom');
+    assert.equal(seen.balloon.largeIcon, true);
+    assert.equal(seen.balloon.icon.width, 128);
+    assert.equal(seen.balloon.icon.height, 128);
+    assert.equal(seen.balloon.icon.quality, 'best');
+    assert.ok(!seen.resizes.some(r => r.width === 16), '不再硬缩成 16×16');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

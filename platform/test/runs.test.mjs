@@ -200,3 +200,26 @@ test('catbox-run 当场说清：起来就退出的报错带日志、退出码不
     await rm(top, { recursive: true, force: true });
   }
 });
+
+test('没人认领：命令里指着的临时目录没了、起它的 Agent 没了（包在外面那层 shell 成了孤儿，连同一进程组）直接收；Agent 还在的、目录还在的不收', () => {
+  const T = '/private/var/folders/aa/bb/T';
+  const have = new Set([`${T}/live-dir`, '/cb/platform/x.mjs', '/cb/chats/a']);
+  const exists = p => have.has(p) || [...have].some(h => h.startsWith(`${p}/`));
+  const wrap = 'source /Users/u/.claude/shell-snapshots/snapshot-zsh-1-ab.sh 2>/dev/null || true && eval';
+  const rows = [
+    { pid: 10, ppid: 1, pgid: 10, mb: 5, etime: '4:00:00', cmd: `/usr/bin/node /cb/platform/x.mjs --serve ${T}/gone-dir/tabs --port 5` },
+    { pid: 11, ppid: 1, pgid: 11, mb: 5, etime: '4:00:00', cmd: `/usr/bin/node /cb/platform/x.mjs --serve ${T}/live-dir/tabs` },
+    { pid: 20, ppid: 1, pgid: 19, mb: 1, etime: '20:00', cmd: `/bin/zsh -c ${wrap} 'until false; do sleep 10; done'` },
+    { pid: 21, ppid: 1, pgid: 19, mb: 1, etime: '20:00', cmd: 'tail -n +1 -F /cb/runtime/logs/a.log' },
+    { pid: 30, ppid: 29, pgid: 30, mb: 1, etime: '1:00', cmd: `/bin/zsh -c ${wrap} 'npm test'` },
+    { pid: 29, ppid: 1, pgid: 29, mb: 1, etime: '1:00', cmd: 'claude -p --verbose' },
+  ];
+  const cwd = new Map([[10, '/cb/platform'], [11, '/cb/platform'], [20, '/cb/chats/a'], [21, '/cb/chats/a'], [30, '/cb/chats/a'], [29, '/cb/chats/a']]);
+  const out = findOrphans({ rows, claimed: new Set(), cwd, roots: ['/cb', T], soft: ['/cb/.worktrees', '/private/var/folders', T], exists, uid: -1 });
+  const kind = Object.fromEntries(out.map(o => [o.pid, o.kind]));
+  assert.equal(kind[10], 'gone', '服务的临时目录没了');
+  assert.equal(kind[11], 'stray', '临时目录还在的不自动收');
+  assert.equal(kind[20], 'gone', 'Agent 没了，它包的那层 shell');
+  assert.equal(kind[21], 'gone', '同一进程组里它起的 tail');
+  assert.equal(kind[30], undefined, 'Agent 还活着，它的后台命令不算孤儿');
+});

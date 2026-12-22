@@ -1,4 +1,4 @@
-// 左栏选中框：顶线在右头淡出，渐变长度跟底线一样（24px），最后一点完全没颜色；下面的光晕横着一起淡掉；猫耳里填光晕的颜色，不是空的
+// 左栏选中框：顶线在右头淡出，渐变长度跟底线一样（24px），最后一点完全没颜色；选中态背景不加阴影/光晕（仅前台忙时显示流光）
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -18,9 +18,8 @@ test('选中框顶线在右头淡出，跟底线一样快，最后一点没颜�
   for (const m of sub) { assert.equal(Number(m[1]) - Number(m[2]), span); assert.ok(Number(m[2]) > 0); }
 });
 
-test('选中框光晕右头淡掉、猫耳里填光晕色', () => {
-  assert.match(css, /--endfade: linear-gradient\(90deg, transparent calc\(100% - \d+px\), var\(--sel\) calc\(100% - \d+px\)\);/, '光晕横着要淡回底色');
-  assert.match(css, /background: var\(--endfade\), var\(--selfade\);/, '选中时叠上横向淡出');
-  assert.match(css, /--glow-w\) 100% repeat-x fixed, var\(--endfade\), var\(--selfade\)/, '忙的时候也叠上横向淡出');
-  assert.match(css, /--selfade: linear-gradient\(180deg, color-mix\(in oklab, var\(--honey\) 30%, var\(--sel\)\) 0 var\(--fadeat\)/, '猫耳那一截填光晕最浓的颜色');
+test('选中框不给背景加阴影或渐变光晕，仅前台忙时叠加流光', () => {
+  assert.doesNotMatch(css, /--selfade:|--endfade:/, '去掉选中背景阴影与光晕');
+  assert.match(css, /\[aria-current="true"\]::before[\s\S]{0,200}background: transparent;/, '选中态 ::before 默认透明');
+  assert.match(css, /\[aria-current="true"\]\[data-phase="run"\]::before[\s\S]{0,160}background: var\(--glow\) 0 0 \/ var\(--glow-w\) 100% repeat-x fixed;/, '前台忙时显示流光');
 });

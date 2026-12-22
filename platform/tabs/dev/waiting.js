@@ -30,6 +30,7 @@ const KIND_LABEL = {
   agent: '后台 · 子 Agent',
   wake: '定时回来',
   relay: '等回话',
+  lock: '等资源',
 };
 
 function openSubPopup(title, url) {

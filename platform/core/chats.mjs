@@ -52,7 +52,7 @@ export async function earlier(dir, { home = homedir(), days = 120 } = {}) {
 }
 
 // 上次真的清空（/clear）的时间：对话页从档案往前补、往上滑取更早的，都只取这之后的；会话丢失或目录搬家不算清空
-export const clearedOf = had => Number(had?.clearedAt) || Number([...(had?.past || [])].reverse().find(p => p && !p.lost && !p.movedFrom)?.at) || 0;
+export const clearedOf = had => Number(had?.clearedAt) || Number((had?.past || []).findLast(p => p?.cleared === true || (p?.cleared == null && Array.isArray(p?.trail)))?.at) || 0;
 
 // tree：createTree 造的；agents：createAgents 造的；guide：平台说明文件（告诉 Agent 平台的规矩在哪）；chatsDir：对话总目录（对话的 AGENTS.md 放哪由它定，见 core/chat-agents.mjs）
 export function createChats({ file, tree, agents, guide = '', chatsDir = '', projectsDir = '', rootDir = '', now = Date.now, home = homedir() }) {
@@ -96,6 +96,7 @@ export function createChats({ file, tree, agents, guide = '', chatsDir = '', pro
       guide ? `要在后台一直跑的进程（开发服务、试用版外壳、模拟器、验收用的整套）一律用 node ${path.join(path.dirname(guide), 'bin', 'catbox-run.mjs')} [--name 名字] [--port 端口] -- <命令> 起（已经起好的用 --adopt <进程号> 认领），不要用 nohup 或 & 甩到后台；这段对话闲 15 分钟、或对话没了平台会自动收，用完自己 --stop。` : '',
       `派子 Agent 不用等用户开口，觉得值得就派：跑测试、浏览器验收、起停服务和装机、摸底查找这类边界清楚的机械活交给子 Agent，交代清楚要做什么、交回什么，回来自己核对；要拿着上下文判断、改代码的留给自己。`,
       `浏览器自动化统一用免弹窗 Playwright MCP：需要复用主 Chrome 登录态（发布视频、登平台后台、操作已登录页面）一律用 browser-chrome；公开网页与无人值守定时巡检用独立隔离的 browser；不要使用会弹远程调试授权框的 chrome-devtools。`,
+      `需要操控本机桌面或前台操作平台发布/后台页面时，Agent 自带 computer use 工具的优先用它，没有再用本机 mac-computer-use 技能。`,
       inherited.length ? `上级对话的规矩（开始前先读，命令行已经自动读入的不用再读）：${inherited.join('、')}。` : '',
       skillHints.length ? `本对话挂载的模板说明：${skillHints.join('、')}。` : '',
       node.id === 'catbox' && guide ? `本对话的模板说明（平台的规矩）：${guide}。` : '',
@@ -164,12 +165,13 @@ export function createChats({ file, tree, agents, guide = '', chatsDir = '', pro
     const old = book[id] ||= {};
     const prevNat = old.natives?.[agent] || '';
     const prevDir = old.nativeDirs?.[agent] || '';
-    // 空编号：原来那段接不上了，划掉（记进 past），下次新开
+    // 空编号：原来那段接不上了，划掉（记进 past），下次新开；若停放记录里也是这个失效编号一并清掉
     if (!native) {
       if (!prevNat) return true;
       old.past = [...(old.past || []), { at: now(), natives: { [agent]: prevNat }, lost: true }].slice(-50);
       delete old.natives[agent];
       if (old.nativeDirs) delete old.nativeDirs[agent];
+      if (old.parked?.[agent]?.id === prevNat) delete old.parked[agent];
       old.at = now();
       return true;
     }
@@ -183,17 +185,38 @@ export function createChats({ file, tree, agents, guide = '', chatsDir = '', pro
     old.at = now();
     return true;
   });
-  const setHandoff = (id, handoff) => change(book => { book[id] = { ...(book[id] || {}), handoff, at: now() }; });
-  // 交接的那段开起来以后：新 Agent 的会话编号记下（Claude 的是事先定好的），换走的那个 Agent 的会话停放，交接稿记进 trail
+  // 切到新 Agent 写交接稿时：立刻清掉目标 Agent 以前留下的旧会话编号（归档进 past），确保一律在当前目录新开一段
+  const setHandoff = (id, handoff) => change(book => {
+    const old = book[id] || {}, t = now();
+    const natives = { ...(old.natives || {}) };
+    const nativeDirs = { ...(old.nativeDirs || {}) };
+    const past = [...(old.past || [])];
+    if (handoff?.to && natives[handoff.to]) {
+      past.push({ at: t, natives: { [handoff.to]: natives[handoff.to] } });
+      delete natives[handoff.to];
+      delete nativeDirs[handoff.to];
+    }
+    const { parked, ...rest } = old;
+    book[id] = { ...rest, natives, nativeDirs, past: past.slice(-50), handoff, at: t };
+  });
+  // 交接的那段开起来以后：新 Agent 只记新会话编号（不再停放复接旧会话；旧编号归档进 past），交接稿记进 trail
   const doneHandoff = id => change(async book => {
     const old = book[id] || {}, h = old.handoff;
     if (!h) return;
-    const t = now(), cli = h.resume || h.cli || '', node = await tree.find(id);
-    const parked = { ...(old.parked || {}), ...(h.park?.agent && h.park.native ? { [h.park.agent]: { id: h.park.native, at: t } } : {}) };
-    const natives = { ...(old.natives || {}), ...(h.park?.agent && h.park.native ? { [h.park.agent]: h.park.native } : {}), ...(cli ? { [h.to]: cli } : {}) };
-    const nativeDirs = { ...(old.nativeDirs || {}), ...(cli && node?.dir ? { [h.to]: node.dir } : {}) };
-    const { handoff, ...rest } = old;
-    book[id] = { ...rest, natives, nativeDirs, parked, trail: [...(old.trail || []), ...(h.file ? [{ at: t, file: h.file }] : [])].slice(-20), since: t, at: t };
+    const t = now(), cli = h.cli || '', node = await tree.find(id);
+    const natives = { ...(old.natives || {}) };
+    const nativeDirs = { ...(old.nativeDirs || {}) };
+    const prevTo = natives[h.to] || '';
+    const past = [...(old.past || [])];
+    if (cli) {
+      if (prevTo && prevTo !== cli) past.push({ at: t, natives: { [h.to]: prevTo } });
+      natives[h.to] = cli;
+      if (node?.dir) nativeDirs[h.to] = node.dir;
+    } else if (h.to && !natives[h.to]) {
+      // 目标 Agent 由驱动启动时通过 setNative 写下新编号
+    }
+    const { handoff, parked, ...rest } = old;
+    book[id] = { ...rest, natives, nativeDirs, past: past.slice(-50), trail: [...(old.trail || []), ...(h.file ? [{ at: t, file: h.file }] : [])].slice(-20), since: t, at: t };
   });
   const parkedOf = async id => { const had = (await all())[id] || {}; return { parked: had.parked || {}, since: had.since || 0, trail: had.trail || [] }; };
   const ownAgent = async id => (await all())[id]?.agent || '';

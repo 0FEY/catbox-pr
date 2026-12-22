@@ -115,7 +115,7 @@ test('树：能加能减，写回对应的清单', async () => {
   await assert.rejects(tree.remove('catbox'), /删不掉/);
 });
 
-test('对话：头一次新开，记下编号以后接着；换 Agent 停放原来那段，换回来接上；重开归档', async () => {
+test('对话：头一次新开，记下编号以后接着；跨 Agent 切换一律新开一段不再停放复接旧会话；重开归档', async () => {
   const { tree, home, life } = await world();
   const talks = createTalks({ file: path.join(home, 'talks.json'), tree, agents: fakeAgents(), guide: '/平台/AGENTS.md' });
   let w = await talks.resolve('life.seaside');
@@ -136,18 +136,23 @@ test('对话：头一次新开，记下编号以后接着；换 Agent 停放原�
   // 目录还没有的，开对话时建
   assert.equal((await talks.resolve('life.mail.school')).cwd, path.join(life, 'mail/school'));
   assert.ok((await readdir(path.join(life, 'mail'))).includes('school'));
-  // 换给 Codex：无缝切换，交接说明静默并入 notes 并保留界面历史，不单独发一轮可见 prompt
+  // 换给 Codex：无缝切换，交接说明静默并入 handoff 并保留界面历史，不再停放复接旧会话
   await talks.setAgent('life.seaside', 'codex');
-  await talks.setHandoff('life.seaside', { to: 'codex', command: 'codex go', prompt: '先读交接稿', file: '/交接.md', cli: '', resume: '', park: { agent: 'claude', native: 'aaaaaaaa-1111' } });
+  await talks.setHandoff('life.seaside', { to: 'codex', command: 'codex go', prompt: '先读交接稿', file: '/交接.md', cli: '', resume: '' });
   w = await talks.resolve('life.seaside');
   assert.equal(w.spec.agent, 'codex'); assert.equal(w.spec.prompt, undefined); assert.equal(w.spec.keepHistory, true); assert.ok(w.spec.handoff.includes('先读交接稿')); assert.ok(!w.spec.notes.includes('先读交接稿')); assert.equal(w.spec.resume, undefined);
   await talks.setNative('life.seaside', 'codex', 'bbbbbbbb-2222');
   await talks.doneHandoff('life.seaside');
   assert.equal((await talks.resolve('life.seaside')).spec.resume, 'bbbbbbbb-2222');
-  assert.equal((await talks.parkedOf('life.seaside')).parked.claude.id, 'aaaaaaaa-1111');
-  // 换回 Claude（没有交接稿也接得回它那段）
+  assert.deepEqual((await talks.parkedOf('life.seaside')).parked, {}, '跨 Agent 切换不再停放旧会话');
+  // 换回 Claude：走交接新开一段，不复接旧编号
   await talks.setAgent('life.seaside', 'claude');
-  assert.equal((await talks.resolve('life.seaside')).spec.resume, 'aaaaaaaa-1111');
+  await talks.setHandoff('life.seaside', { to: 'claude', command: 'claude go', prompt: '先读交接稿2', file: '/交接2.md', cli: 'cccccccc-3333', resume: '' });
+  w = await talks.resolve('life.seaside');
+  assert.equal(w.spec.resume, undefined);
+  assert.equal(w.spec.sessionId, 'cccccccc-3333');
+  await talks.doneHandoff('life.seaside');
+  assert.equal((await talks.resolve('life.seaside')).spec.resume, 'cccccccc-3333');
   // 生图用哪家单独选；Agent 从说明里知道去哪问；重开一段选的还在，清掉回设置
   assert.match((await talks.resolve('life.seaside')).spec.notes, /api\/chat\/image\?id=life\.seaside/);
   await talks.setImage('life.seaside', 'antigravity');
@@ -157,8 +162,8 @@ test('对话：头一次新开，记下编号以后接着；换 Agent 停放原�
   assert.equal(await talks.ownImage('life.seaside'), '');
   w = await talks.resolve('life.seaside');
   assert.equal(w.spec.agent, 'claude'); assert.equal(w.spec.resume, undefined);
-  // 一条是前面接不上划掉的，一条是重开归档的
-  assert.deepEqual((await talks.all())['life.seaside'].past.map(p => !!p.lost), [true, false]);
+  // 一条是前面接不上划掉的，一条是跨 Agent 替换归档的，一条是重开归档的
+  assert.deepEqual((await talks.all())['life.seaside'].past.map(p => !!p.lost), [true, false, false]);
 });
 
 test('对话：子项目接过目录里以前那段之后，清空重开是空白一段，不会又把刚归档的接回来', async () => {
@@ -533,6 +538,15 @@ test('存储：命令跑不起来（Windows 上直接跑 .cmd 会当场抛 EINVA
   assert.equal(await runQuiet('node', ['--version'], { cwd: '\u0000bad' }), '', '参数不合法当场抛错也接住');
 });
 
+test('存储：已定位的 Windows 批处理用原路径查版本，失败时不启动 Git Bash 的同名脚本', async () => {
+  const { agentVersion } = await import('../core/inventory.mjs');
+  const bin = 'C:/Tools/npm/example-agent.cmd';
+  const calls = [];
+  const run = async (...args) => { calls.push(args); return ''; };
+  assert.equal(await agentVersion('example-agent', bin, run), '');
+  assert.deepEqual(calls, [[bin, ['--version'], { timeout: 8000 }]]);
+});
+
 test('存储：路径归属认 Windows 的反斜杠', async () => {
   const { inside } = await import('../core/inventory.mjs');
   assert.equal(inside('C:\\Users\\a\\CatBox\\tools\\x', 'C:\\Users\\a\\CatBox\\tools'), true);
@@ -845,7 +859,7 @@ test('归档：子项目归档后能原样恢复（清单位置、目录、对�
   const r = await bin.put('life.seaside');
   assert.equal(await tree.find('life.seaside'), null);
   assert.equal(book['life.seaside'], undefined, '对话记录拿走');
-  assert.ok(r.trashed.startsWith(path.join(home, 'trash')), '目录进的是平台自己的回收站');
+  assert.ok(r.trashed.startsWith(path.join(home, 'archived')), '目录进的是平台自己的归档');
   const [it] = await bin.items();
   assert.equal(it.name, '海边周末'); assert.equal(it.until - it.at, 30 * 86400e3);
 
@@ -885,9 +899,64 @@ test('归档：子项目归档后能原样恢复（清单位置、目录、对�
   clock += 31 * 86400e3;
   assert.equal(await bin.sweep(), 1);
   assert.equal(await bin.sweep(), 0);
-  assert.deepEqual(await readdir(path.join(home, 'trash')), ['index.json']);
+  assert.deepEqual(await readdir(path.join(home, 'archived')), ['index.json']);
   const [old] = await bin.items();
   assert.equal(old.name, '海边周末'); assert.ok(old.gone);
+});
+
+test('归档：本地删了的能从备份取回再恢复到原处；记下的绝对路径过时了（归档目录搬过家）也照样恢复', async () => {
+  const { createRecycle } = await import('../core/recycle.mjs');
+  const { cp } = await import('node:fs/promises');
+  const { tree, home, life } = await world();
+  await writeFile(path.join(life, 'trip/海边/行程.md'), '第一天');
+  const book = {};
+  const talks = { all: async () => ({}), forget: async () => {}, putBack: async () => {} };
+  const saved = path.join(home, '..', 'saved');
+  const asked = [];
+  const entered = Promise.withResolvers(), proceed = Promise.withResolvers();
+  // 假的快照：取回时把先前存的一份拷到目标目录
+  const pull = async (dest, cands, fallback) => {
+    asked.push({ dest, cands, fallback });
+    entered.resolve();
+    await proceed.promise;
+    await cp(saved, dest, { recursive: true });
+    return { ok: true };
+  };
+  const bin = createRecycle({ home, tree, talks, pull, log: () => {} });
+  const r = await bin.put('life.seaside');
+  await cp(r.trashed, saved, { recursive: true });
+  const tid = (await bin.items())[0].tid;
+  await bin.purge(tid);
+  let [it] = await bin.items();
+  assert.ok(it.gone && it.canFetch, '本地删了的能取回');
+  const fetching = bin.fetchBack(tid);
+  await entered.promise;
+  try {
+    await assert.rejects(bin.purge(tid), /正在处理这条归档/);
+    await assert.rejects(bin.restore(tid), /正在处理这条归档/);
+  } finally {
+    proceed.resolve();
+    await fetching;
+  }
+  assert.equal(asked[0].dest, r.trashed, '取回到归档里原来的位置');
+  assert.equal(asked[0].fallback.original, path.join(life, 'trip/海边'), '按原路径找时只取归档前的快照');
+  assert.equal(asked[0].fallback.originalBefore, Number.parseInt(tid.split('-')[0], 36));
+  [it] = await bin.items();
+  assert.ok(!it.gone && !it.canFetch, '取回后跟刚归档的一样');
+  await bin.restore(tid);
+  assert.equal(await readFile(path.join(life, 'trip/海边/行程.md'), 'utf8'), '第一天');
+  assert.equal((await tree.find('life.seaside'))?.name, '海边周末', '清单里那一条也放回去了');
+  await assert.rejects(bin.fetchBack(tid), /没有这一条/);
+
+  // 归档目录搬过家：index.json 里记的还是老位置，照样按编号找到
+  const r2 = await bin.put('life.seaside');
+  const idx = path.join(home, 'archived', 'index.json');
+  const list = JSON.parse(await readFile(idx, 'utf8'));
+  list[0].trashed = path.join('/nowhere/runtime/trash', list[0].tid, path.basename(r2.trashed));
+  await writeFile(idx, JSON.stringify(list));
+  await bin.restore(list[0].tid);
+  assert.equal(await readFile(path.join(life, 'trip/海边/行程.md'), 'utf8'), '第一天');
+  void book;
 });
 
 test('归档：先归档下级再归档上级，先点恢复下级：说先恢复上级，下级留在归档里；上级恢复后下级照样能恢复', async () => {

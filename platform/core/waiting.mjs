@@ -142,7 +142,9 @@ function testDetail(key, rec, id, now, expectMs = 0) {
 }
 
 // cluster 快照的节点 + 跨对话派发记录 + 正在跑的测试 → 这段对话在等的
-export function waitingOf(nodes, relays, id, liveTests = {}) {
+// 在排队等独享资源（core/locks.mjs 的 waits()）：[{ chat, name, holder }]，等的是谁占着的哪个资源
+const lockItems = (locks, id) => (locks || []).filter(w => w.chat === id).map(w => ({ kind: 'lock', name: w.name, task: w.holder ? `${w.holder.chat || '别的进程'}${w.holder.what ? ` 在${w.holder.what}` : ''}` : '', ...(w.holder?.chat ? { chat: w.holder.chat } : {}) }));
+export function waitingOf(nodes, relays, id, liveTests = {}, locks = []) {
   const byId = new Map(nodes.map(n => [n.id, n]));
   // 顺着 parent 往上找到派它的那段对话
   const owner = n => { for (let k = 0, x = n; x && k < 20; k++) { if (x.kind === 'talk') return x.id; x = byId.get(x.parent); } return ''; };
@@ -157,6 +159,7 @@ export function waitingOf(nodes, relays, id, liveTests = {}) {
       : { kind: n.kind, name: n.name || '', task: n.task || '', ...(n.out ? { file: n.out } : {}) });
   }
   for (const r of relays) if (r.from === id && r.callback && r.status === 'run') items.push({ kind: 'relay', name: r.toName || r.to, task: '', chat: r.to });
+  items.push(...lockItems(locks, id));
   return items;
 }
 
@@ -213,7 +216,7 @@ export function foregroundOf(snap, now = Date.now()) {
 
 // 前台与后台运行详情（供点击底条后的弹窗展示：前台当前轮步数、后台步骤轨迹、命令实时日志、测试进度、耗时等）
 // brief：只要概况（任务页轮询用）：不带命令日志末尾，步骤只留最后一步
-export async function waitingDetail({ nodes = [], relays = [], id = '', liveTests = {}, now = Date.now(), fg = null, expect = null, brief = false }) {
+export async function waitingDetail({ nodes = [], relays = [], id = '', liveTests = {}, now = Date.now(), fg = null, expect = null, brief = false, locks = [] }) {
   const byId = new Map(nodes.map(n => [n.id, n]));
   const owner = n => { for (let k = 0, x = n; x && k < 20; k++) { if (x.kind === 'talk') return x.id; x = byId.get(x.parent); } return ''; };
   const items = [];
@@ -279,6 +282,7 @@ export async function waitingDetail({ nodes = [], relays = [], id = '', liveTest
       elapsedMs: at ? Math.max(0, now - at) : 0,
     });
   }
+  items.push(...lockItems(locks, id));
   if (brief) for (const it of items) if (Array.isArray(it.steps)) it.steps = it.steps.slice(-1);
   return items;
 }
@@ -291,21 +295,22 @@ export function waitingTalks(nodes, liveTests = {}) {
 }
 
 // 左栏「后台忙」：这段对话自己没在说话，但后台还有东西在跑或在等（含正在跑的测试、跨对话派出去还没回话的）
-export function busyInBackground(nodes, relays = [], liveTests = {}) {
+export function busyInBackground(nodes, relays = [], liveTests = {}, locks = []) {
   const out = waitingTalks(nodes, liveTests);
+  for (const w of locks) if (w.chat) out.add(w.chat);
   for (const r of relays) if (r?.from && r.callback && r.status === 'run') out.add(r.from);
   return out;
 }
 
 // expect(tier, key)：这一档测试平时要多久（毫秒，不知道给 0）
-export function createWaiting({ cluster, relay, liveTests = () => ({}), term = null, expect = null }) {
+export function createWaiting({ cluster, relay, liveTests = () => ({}), term = null, expect = null, locks = () => [] }) {
   async function handle({ req, url, send }) {
     if (req.method !== 'GET') return false;
     if (url.pathname === '/api/chat/waiting') {
       const id = url.searchParams.get('id') || '';
       if (!id) { send(400, { error: '缺对话编号' }); return true; }
       const snap = await cluster.snapshot(id).catch(() => ({ nodes: [] }));
-      send(200, { items: waitingOf(snap.nodes, relay.relays(), id, liveTests()) });
+      send(200, { items: waitingOf(snap.nodes, relay.relays(), id, liveTests(), locks()) });
       return true;
     }
     if (url.pathname === '/api/chat/waiting/detail') {
@@ -315,7 +320,7 @@ export function createWaiting({ cluster, relay, liveTests = () => ({}), term = n
         cluster.snapshot(id).catch(() => ({ nodes: [] })),
         term ? term('agent/snapshot', { id, wait: 3000 }).then(r => (r?.ok ? r.json().catch(() => null) : null)).catch(() => null) : null,
       ]);
-      const items = await waitingDetail({ nodes: snap.nodes, relays: relay.relays(), id, liveTests: liveTests(), fg, expect, brief: url.searchParams.get('brief') === '1' });
+      const items = await waitingDetail({ nodes: snap.nodes, relays: relay.relays(), id, liveTests: liveTests(), fg, expect, brief: url.searchParams.get('brief') === '1', locks: locks() });
       send(200, { items, at: Date.now() });
       return true;
     }
