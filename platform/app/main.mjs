@@ -21,7 +21,6 @@ import path from 'node:path';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 if (process.env.CATBOX_APP_DATA) app.setPath('userData', process.env.CATBOX_APP_DATA);
-migrateWebPartition(app.getPath('userData'));
 // 网页里报的浏览器身份和正常的 Chrome 一样：Electron 默认带着应用名和 Electron 两段，平台一看不是正常浏览器（扫码登录完又跳回登录页、说访问太频繁）
 app.userAgentFallback = userAgent(process.versions.chrome.split('.')[0]);
 const PORT = Number(process.env.CATBOX_PORT || 4500), HOME = `http://127.0.0.1:${PORT}/`, STAGING = PORT !== 4500, HEADLESS = process.env.CATBOX_HEADLESS === '1';
@@ -218,7 +217,7 @@ async function loadActiveHost({ pairPath = '', digits = '' } = {}) {
     pendingTrustOrigin = '';
     pendingPin = null;
     ensureWebLogins();
-    if (!(await up())) {
+    if (booting || !(await up())) {
       await wc.loadURL(waiting()).catch(() => {});
       if (booting) await booting;
       for (let i = 0; i < 150 && win && seq === navSeq && !(await up()); i++) {
@@ -398,8 +397,11 @@ async function loadApps() {
   }
 }
 
-if (!app.requestSingleInstanceLock()) app.quit();
+const quitForUpdate = process.argv.includes('--quit-for-update');
+if (!app.requestSingleInstanceLock({ quitForUpdate }) || quitForUpdate) app.quit();
 else {
+  migrateWebPartition(app.getPath('userData'));
+  let quitOk = false, stopLocalOnQuit = false;
   process.on('uncaughtException', err => logTo(app.getPath('userData'), '主进程未捕获异常', err));
   process.on('unhandledRejection', err => logTo(app.getPath('userData'), '主进程未处理 Promise 拒绝', err));
   app.on('child-process-gone', (_, d) => {
@@ -409,7 +411,12 @@ else {
       void reportCrash({ kind: `child:${d?.type || 'utility'}`, label: `CatBox 子进程（${d?.name || d?.type || 'utility'}）`, detail, code: d?.exitCode ?? null, restarted: true, logTail: tailFile(path.join(app.getPath('userData'), 'app.log'), 1500) });
     }
   });
-  app.on('second-instance', () => void open());
+  app.on('second-instance', (_event, _argv, _cwd, data) => {
+    if (data?.quitForUpdate !== true) { void open(); return; }
+    quitOk = true;
+    stopLocalOnQuit = false;
+    app.quit();
+  });
   app.on('web-contents-created', (_, wc) => {
     wc.on('input-event', (__, e) => { if (USER_INPUT.has(e.type) && !behindPage(wc)) lastUserWc = wc; });
     wc.on('focus', () => {
@@ -567,7 +574,6 @@ else {
   app.on('activate', () => void open());
   // 退出猫窝：如果本机服务在跑，收工停掉本机（绝不碰远端服务）
   // 有对话在干活、或在直播导出（对话的 busy 地址说忙）：先拦一下问要不要退；确认了照样全部收掉
-  let quitOk = false, stopLocalOnQuit = false;
   app.on('before-quit', e => {
     if (quitting) return;
     if (!quitOk && !STAGING && !HEADLESS) {

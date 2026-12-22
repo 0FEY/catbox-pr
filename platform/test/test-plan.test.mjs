@@ -5,10 +5,24 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { affectedPushTests, changedLines, consumePendingRun, coveredLines, findPendingRun, inWorktree, listTests, orderByDuration, patchStamp, readLive, savePendingRun, setLive } from '../core/test-plan.mjs';
 
 const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+
+test('测试用 Node 临时目录独立，宿主 TEMP 和 TMP 保持原值', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'plan-temp-'));
+  try {
+    const native = path.join(dir, 'native'), scratch = path.join(dir, 'scratch');
+    mkdirSync(native); mkdirSync(scratch);
+    const probe = 'import os from "node:os"; console.log(JSON.stringify([os.tmpdir(), process.env.TEMP, process.env.TMP]));';
+    const preload = pathToFileURL(path.join(plat, 'test', '_tmp.mjs')).href;
+    const out = execFileSync(process.execPath, ['--import', preload, '--input-type=module', '-e', probe], {
+      env: { ...process.env, CATBOX_TEST_TMP: scratch, TEMP: native, TMP: native }, encoding: 'utf8',
+    });
+    assert.deepEqual(JSON.parse(out), [scratch, native, native]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 test('分档：带 .push 的归推送档，别的归提交档', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'plan-'));
@@ -209,6 +223,7 @@ test('工作树测试不污染主图：半路失败不写进主记录，通过�
     mkdirSync(path.join(repo, 'platform', 'test'), { recursive: true });
     mkdirSync(path.join(repo, 'templates', 'demo'), { recursive: true });
     writeFileSync(path.join(repo, 'platform', 'test', '.gitkeep'), '');
+    copyFileSync(path.join(plat, 'test', '_tmp.mjs'), path.join(repo, 'platform', 'test', '_tmp.mjs'));
     symlinkSync(path.join(plat, 'core'), path.join(repo, 'platform', 'core'), 'dir');
     symlinkSync(path.join(plat, 'lib'), path.join(repo, 'platform', 'lib'), 'dir');
     copyFileSync(path.join(plat, 'bin', 'test.mjs'), path.join(repo, 'platform', 'bin', 'test.mjs'));

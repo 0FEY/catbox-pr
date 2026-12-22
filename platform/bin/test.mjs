@@ -24,7 +24,8 @@ const argv = process.argv.slice(2);
 const pushMode = argv.includes('--push');
 const tplAt = argv.indexOf('--template'), tplName = tplAt >= 0 ? argv[tplAt + 1] : '';
 const picked = argv.filter((a, i) => !a.startsWith('--') && (tplAt < 0 || i !== tplAt + 1));
-const record = !process.env.CATBOX_TEST_NO_RECORD && !picked.length;
+const showLive = !process.env.CATBOX_TEST_NO_RECORD;
+const record = showLive && !picked.length;
 const started = Date.now();
 // 开跑时机器忙不忙（别的对话也在跑测试时慢一倍很平常）：算「超没超时」只看不忙时跑的
 const loadAtStart = Math.round(loadavg()[0] * 10) / 10;
@@ -38,10 +39,16 @@ function changedDuringTest(dir, before) {
   return true;
 }
 // 这一轮的临时目录：测试里建的临时文件夹、无头浏览器的资料都落在这里，跑完整个删掉
-const scratch = mkdtempSync(path.join(tmpdir(), 'catbox-t-'));
+const scratch = mkdtempSync(path.join(process.env.CATBOX_TEST_TMP || tmpdir(), 'catbox-t-'));
 // 测试里 git 检出不改换行：Windows 上 git 默认开着 core.autocrlf，检出的文件变成 CRLF，跟 Mac 上读到的不一样（接在已有的 GIT_CONFIG_* 后面）
 const gitN = Number(process.env.GIT_CONFIG_COUNT) || 0;
-const baseEnv = { ...process.env, CATBOX_TEST: '1', TMPDIR: scratch, TMP: scratch, TEMP: scratch, GIT_CONFIG_COUNT: String(gitN + 1), [`GIT_CONFIG_KEY_${gitN}`]: 'core.autocrlf', [`GIT_CONFIG_VALUE_${gitN}`]: 'false' };
+// Git Bash 会把 /tmp 挂到原生临时目录，测试结束前后都要保持这一目录有效。
+const tempImport = pathToFileURL(path.join(plat, 'test', '_tmp.mjs')).href;
+const baseEnv = {
+  ...process.env, CATBOX_TEST: '1', CATBOX_TEST_TMP: scratch, TMPDIR: scratch,
+  NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import="${tempImport}"`].filter(Boolean).join(' '),
+  GIT_CONFIG_COUNT: String(gitN + 1), [`GIT_CONFIG_KEY_${gitN}`]: 'core.autocrlf', [`GIT_CONFIG_VALUE_${gitN}`]: 'false',
+};
 
 // 跑一次 node --test，输出照样打出来（quiet 时攒着最后一起打），回 { code, text, ms, durations }（durations：各文件用例耗时加起来）
 // 默认并发压在核数一半以内（最多 4 路），避免多核机吃满并发拉起大量 Node 与 Chromium 子进程；支持 CATBOX_TEST_CONCURRENCY 覆盖
@@ -91,7 +98,7 @@ async function runPush(files) {
   const touchImport = pathToFileURL(path.join(plat, 'test', '_touch.mjs')).href;
   const lanes = testConcurrency;
   const tag = f => f.replace(/\W+/g, '_');
-  const rs = await runFiles(orderByDuration(files, readDurations(home)), lanes, f => ({ NODE_V8_COVERAGE: path.join(scratch, `cov-${tag(f)}`), CATBOX_TOUCH_LOG: path.join(scratch, `read-${tag(f)}.log`), NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --import="${touchImport}"`.trim() }));
+  const rs = await runFiles(orderByDuration(files, readDurations(home)), lanes, f => ({ NODE_V8_COVERAGE: path.join(scratch, `cov-${tag(f)}`), CATBOX_TOUCH_LOG: path.join(scratch, `read-${tag(f)}.log`), NODE_OPTIONS: `${baseEnv.NODE_OPTIONS} --import="${touchImport}"` }));
   return rs.map(r => ({ ...r, touched: touchedFiles(path.join(scratch, `cov-${tag(r.file)}`), path.join(scratch, `read-${tag(r.file)}.log`), root) }));
 }
 
@@ -136,7 +143,7 @@ try {
       console.log(`\n模板「${t.name}」${pushMode ? '推送档' : '提交档'}测试：过了 ${parsed.pass}，没过 ${parsed.fail}，用了 ${Math.round(r.ms / 1000)} 秒`);
     }
   } else if (picked.length) {
-    if (record) { liveKey = `run:${process.pid}`; setLive(home, liveKey, picked.map(f => path.basename(f))); }
+    if (showLive) { liveKey = `run:${process.pid}`; setLive(home, liveKey, picked.map(f => path.basename(f))); }
     exitCode = (await nodeTest(picked)).code;
   } else if (pushMode) {
     const rs = await runPush(push);

@@ -5,9 +5,22 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
-import { RUNNER, readConfig, snapshotBundle, winCheck } from '../bin/win-check.mjs';
+import { RUNNER, readConfig, snapshotBundle, winCheck, windowsTestResult } from '../bin/win-check.mjs';
 
 const git = (dir, ...a) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { encoding: 'utf8' }).trim();
+
+test('Windows 实机隔离测试文件，不替换 Git Bash 用到的系统临时目录', () => {
+  assert.match(RUNNER, /\$env:CATBOX_TEST_TMP = \$tmp/);
+  assert.doesNotMatch(RUNNER, /\$env:(?:TEMP|TMP)\s*=/);
+});
+
+test('Windows 实机摘要显示失败的测试，并区分残留进程和无测试结果的退出', () => {
+  const failure = '    跳过：某项检查\r\n    挂了：后台任务回报结果\r\n';
+  assert.deepEqual(windowsTestResult({ code: 1, text: failure }), { ok: false, note: '测试失败：后台任务回报结果' });
+  assert.deepEqual(windowsTestResult({ code: 1, text: failure + 'LEFTOVER PROCESS\r\n' }), { ok: false, note: '测试漏下 1 个进程没收（已收掉，算没过）' });
+  assert.deepEqual(windowsTestResult({ code: 255, text: '' }), { ok: false, note: '退出码 255' });
+  assert.deepEqual(windowsTestResult({ code: 0, text: '' }), { ok: true, note: '全过' });
+});
 
 test('没配 Windows 电脑就跳过，配置缺 ssh 也算没配', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'wincheck-cfg-'));

@@ -74,6 +74,33 @@ test('树：坏 JSON 清单容错不崩溃', async () => {
   assert.equal((await tree.find('bad')).name, 'bad');
 });
 
+test('树：列表命令给各级下级视频带分组，归档和恢复沿用原对话编号', async t => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-list-groups-'));
+  t.after(() => rm(top, { recursive: true, force: true }));
+  const home = path.join(top, 'home'), self = path.join(top, 'self'), media = path.join(top, 'media');
+  await mkdir(home, { recursive: true });
+  await mkdir(self, { recursive: true });
+  for (const [dir, id, name] of [['影片', 'parent', '影片'], ['影片/英文', 'en', '英文版'], ['影片/英文/修订', 'revision', '修订版']]) {
+    const meta = path.join(media, 'videos', dir, '.catbox');
+    await mkdir(meta, { recursive: true });
+    await writeFile(path.join(meta, 'chat.json'), JSON.stringify({ id, name }));
+  }
+  await writeFile(path.join(media, 'catbox.json'), JSON.stringify({ childrenIn: 'videos', list: 'node videos.mjs' }));
+  await writeFile(path.join(home, 'roots.json'), JSON.stringify([{ id: 'media', dir: media }]));
+  await writeFile(path.join(media, 'videos.mjs'), `console.log(JSON.stringify(${JSON.stringify([
+    { id: 'parent', name: '影片', dir: 'videos/影片', group: '草稿', children: [
+      { name: '英文', dir: '英文', group: '定时', children: [{ name: '修订', dir: '修订', group: '已发布' }] },
+    ] },
+  ])}));`);
+  const tree = createTree({ home, self: { id: 'catbox', dir: self }, trash: path.join(top, 'trash') });
+  const states = async () => (await tree.nodes()).filter(n => n.id.startsWith('media.')).map(n => [n.id, n.name, n.group]);
+  assert.deepEqual(await states(), [['media.parent', '影片', '草稿'], ['media.parent.en', '英文版', '定时'], ['media.parent.en.revision', '修订版', '已发布']]);
+  const moved = await tree.remove('media.parent.en');
+  assert.deepEqual(await states(), [['media.parent', '影片', '草稿']]);
+  await tree.restore({ ...moved, id: 'media.parent.en' });
+  assert.equal((await tree.find('media.parent.en.revision'))?.group, '已发布');
+});
+
 test('树：没模板的对话在自己的 .catbox/chat.json 写 icon，左栏就用它', async () => {
   const top = await mkdtemp(path.join(tmpdir(), 'catbox-icon-')), home = path.join(top, 'home');
   const self = path.join(top, 'self'), up = path.join(top, 'up'), kid = path.join(up, 'kid');

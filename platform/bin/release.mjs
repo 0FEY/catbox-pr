@@ -17,7 +17,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, s
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { githubSlug, nextVersion, noteSources, notesProblem, parseVersion, prepareClone, releaseStatus, tagHeads } from '../core/release.mjs';
+import { failedPart, githubSlug, nextVersion, noteSources, notesProblem, parseVersion, prepareClone, releaseStatus, tagHeads } from '../core/release.mjs';
 import { findManifests } from './export-oss.mjs';
 import { mainRoot, scripts, words, ignoreArgs, missing } from '../test/release/_export.mjs';
 import { releaseHome } from '../test/release/_remote.mjs';
@@ -79,8 +79,14 @@ function ensureClones() {
     if (!owner) die(`本机没有 ${r} 的克隆，也不知道 GitHub 账号（先 gh auth login）`);
     mkdirSync(clones, { recursive: true });
     const url = `https://github.com/${owner}/${r}.git`;
-    if (tryGit(clones, 'ls-remote', url) != null) git(clones, 'clone', '-q', url, r);
-    else { mkdirSync(dir, { recursive: true }); git(dir, 'init', '-q', '-b', 'main'); git(dir, 'remote', 'add', 'origin', url); }
+    try {
+      git(clones, 'ls-remote', url);
+      git(clones, 'clone', '-q', url, r);
+    } catch (e) {
+      const err = String(e.stderr || e.message || '');
+      if (!/Repository not found/i.test(err)) die(`${r}：连不上线上仓库，没法克隆（${err.trim().split('\n')[0]}）`);
+      mkdirSync(dir, { recursive: true }); git(dir, 'init', '-q', '-b', 'main'); git(dir, 'remote', 'add', 'origin', url);
+    }
     console.log(`${r}：建了克隆 ${dir}`);
   }
   for (const r of repos) {
@@ -169,13 +175,13 @@ async function publish() {
   // 发版说明：每个要发的仓库都要有这次导出后写的，过私人词
   const lacking = plan.map(x => [x.r, notesProblem(notesFile(x.r), st.at || 0)]).filter(([, p]) => p);
   if (lacking.length) die(`发版说明还不能用：${lacking.map(([r, p]) => `${r}（${p}）`).join('、')}——照 ${path.relative(mainRoot, notesDir)}/<仓库>.src.md 写 <仓库>.md`);
-  if (!missing()) {
-    const scan = mkdtempSync(path.join(tmpdir(), 'catbox-notes-'));
-    try {
-      for (const x of plan) writeFileSync(path.join(scan, `${x.r}.md`), readFileSync(notesFile(x.r), 'utf8'));
-      if ((await sh(process.execPath, [path.join(scripts, 'leak-scan.mjs'), scan, '--words', words, ...ignoreArgs()])).code !== 0) die('发版说明里有私人词：改掉再发');
-    } finally { rmSync(scan, { recursive: true, force: true }); }
-  }
+  const miss = missing();
+  if (miss) die(`没法扫描发版说明的私人词（${miss}）：补齐后再发`);
+  const scan = mkdtempSync(path.join(tmpdir(), 'catbox-notes-'));
+  try {
+    for (const x of plan) writeFileSync(path.join(scan, `${x.r}.md`), readFileSync(notesFile(x.r), 'utf8'));
+    if ((await sh(process.execPath, [path.join(scripts, 'leak-scan.mjs'), scan, '--words', words, ...ignoreArgs()])).code !== 0) die('发版说明里有私人词：改掉再发');
+  } finally { rmSync(scan, { recursive: true, force: true }); }
   console.log(`要发（锁定提交 ${st.commit.slice(0, 7)}）：${plan.map(x => `${x.r} ${x.version}`).join('、')}`);
   for (const x of plan) console.log(`\n── ${x.r} ${x.version} 的发版说明 ──\n${readFileSync(notesFile(x.r), 'utf8').trim()}\n`);
   for (const x of plan.filter(x => x.online.length)) console.log(`  ${x.r}：线上改过 ${x.online.length} 个文件，先合进来（${x.online.slice(0, 6).join('、')}${x.online.length > 6 ? ' 等' : ''}）`);
@@ -267,7 +273,7 @@ async function verify(list = repos) {
       for (const [name, args] of checks) {
         const c = await sh(process.execPath, args, { quiet: true, env });
         console.log(`${c.code === 0 ? '✔' : '✖'} ${r} ${name}`);
-        if (c.code !== 0) { bad.push(`${r} ${name}`); console.log(c.text.split('\n').slice(-15).join('\n')); }
+        if (c.code !== 0) { bad.push(`${r} ${name}`); console.log(failedPart(c.text)); }
       }
     }
   } finally { rmSync(tmp, { recursive: true, force: true }); }

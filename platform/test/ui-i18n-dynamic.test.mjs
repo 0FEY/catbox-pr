@@ -1,4 +1,4 @@
-// 英文界面：拼了个数的按钮（「推送远端 (3)」）照样翻；中栏顶上的对话名是用户起的，标 translate="no" 不翻
+// 英文界面：动态统计与操作名会翻译，中栏顶上的对话名照原样显示。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -14,7 +14,7 @@ const browser = await openBrowser();
 test.after(() => browser?.close());
 const skip = browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）';
 
-test('英文界面：「推送远端」后面拼了没推送的个数照样翻成英文', { skip }, async () => {
+test('英文界面：提交历史统计和推送按钮显示在同一行，数字只出现在统计里', { skip }, async () => {
   const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml' };
   const dev = { at: Date.now(), repo: '/tmp/x', branch: 'main', totalCommits: 5, worktrees: 0, uncommitted: { files: 0 }, unpushed: { commits: 3, list: [] }, recent: [], todos: [], tests: { configured: true, command: 'npm test', running: false, runs: [] } };
   const server = http.createServer(async (req, res) => {
@@ -35,11 +35,14 @@ test('英文界面：「推送远端」后面拼了没推送的个数照样翻�
   const page = await browser.newPage({ viewport: { width: 1100, height: 700 } });
   try {
     await page.goto(`http://127.0.0.1:${server.address().port}/raw/catbox/tabs/dev/index.html?id=catbox&lang=en`);
-    const btn = page.locator('button', { hasText: /\(3\)/ }).first();
-    await btn.waitFor();
-    // 翻译是按钮画出来后再换的：等到换成英文（等不到就是没翻，下面的断言报出实际的字）
-    await page.waitForFunction(() => [...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Push to remote (3)'), null, { timeout: 5000 }).catch(() => {});
-    assert.equal((await btn.textContent()).trim(), 'Push to remote (3)');
+    const btn = page.getByRole('button', { name: 'Push to remote', exact: true });
+    await btn.waitFor({ timeout: 5000 });
+    const heading = await btn.evaluate(action => {
+      const stats = action.closest('.gname').querySelector('.compact-summary');
+      const left = stats.getBoundingClientRect(), right = action.getBoundingClientRect();
+      return { text: stats.innerText.replace(/\s+/g, ' '), sameRow: left.bottom > right.top && right.bottom > left.top };
+    });
+    assert.deepEqual(heading, { text: '5 commits · 3 unpushed', sameRow: true });
   } finally { await page.close(); server.close(); }
 });
 

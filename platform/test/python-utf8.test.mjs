@@ -9,7 +9,7 @@ const root = path.resolve(import.meta.dirname, '..', '..');
 const OUT = /print\(|sys\.std(out|err)\.write|SystemExit\(|sys\.exit\("/;
 
 test('往控制台输出的 Python 脚本都把输出换成了 UTF-8', { skip: !existsSync(path.join(root, '.git')) && '不是 Git 仓库' }, () => {
-  const files = execFileSync('git', ['ls-files', '*.py'], { cwd: root, encoding: 'utf8' }).split('\n').filter(Boolean);
+  const files = execFileSync('git', ['ls-files', '-z', '*.py'], { cwd: root, encoding: 'utf8' }).split('\0').filter(f => f && existsSync(path.join(root, f)));
   const bad = files.filter(f => {
     const text = readFileSync(path.join(root, f), 'utf8');
     return OUT.test(text) && !/reconfigure\(encoding=["']utf-8["']/.test(text);
@@ -19,7 +19,7 @@ test('往控制台输出的 Python 脚本都把输出换成了 UTF-8', { skip: !
 
 // 读写文本文件、子进程按文本读输出也要写明 UTF-8：Windows 上默认按系统代码页（常是 cp1252 / GBK），工程里的中文读进来就乱码或直接报错
 test('Python 读写文本文件、子进程文本输出都写明 encoding=utf-8', { skip: !existsSync(path.join(root, '.git')) && '不是 Git 仓库' }, () => {
-  const files = execFileSync('git', ['ls-files', '*.py'], { cwd: root, encoding: 'utf8' }).split('\n').filter(Boolean);
+  const files = execFileSync('git', ['ls-files', '-z', '*.py'], { cwd: root, encoding: 'utf8' }).split('\0').filter(f => f && existsSync(path.join(root, f)));
   // 取出一次调用的全部参数（可能跨好几行），看里面写没写编码
   const callArgs = (text, open) => { let d = 0; for (let j = open; j < text.length; j++) { if (text[j] === '(') d++; else if (text[j] === ')' && --d === 0) return text.slice(open + 1, j); } return text.slice(open + 1); };
   const bad = [];

@@ -49,10 +49,23 @@ const post = async (u, got) => {
 };
 if ('BroadcastChannel' in window) new BroadcastChannel('catbox-theme').onmessage = () => { const t = $('theme'); if (t) t.href = `/theme.css?t=${Date.now()}`; };
 const { card, EFFORT, levelOf } = window.catboxPicker;
-const [am, ag] = await Promise.all([
-  fetch('/api/agents/models').then(r => r.json()).catch(() => ({})),
-  fetch('/api/agents').then(r => r.json()).catch(() => ({})),
-]);
+const close = () => window.parent.postMessage({ catbox: 'popup-close' }, '*');
+$('cancel').onclick = close;
+$('ok').disabled = true;
+const read = u => fetch(u).then(r => (r.ok ? r.json() : null)).catch(() => null);
+let am, ag;
+// 没读到就不能确认：照着空的一存，原来选好的就没了
+for (;;) {
+  [am, ag] = await Promise.all([read('/api/agents/models'), read('/api/agents')]);
+  if (am && ag) break;
+  await new Promise(again => {
+    const box = el('div', 'empty load-fail'), b = el('button', 'pickbtn', '重试');
+    b.type = 'button'; b.onclick = () => { $('card').replaceChildren(el('div', 'cb-loading')); again(); };
+    box.append(el('span', '', '没连上'), ' ', b);
+    $('card').replaceChildren(box);
+  });
+}
+$('ok').disabled = false;
 // 备用的写法：'Agent:模型|强度'（没强度就不带 |）
 const split = k => { const i = k.lastIndexOf('|'); return i > 0 ? [k.slice(0, i), k.slice(i + 1)] : [k, '']; };
 const all = Array.isArray(am.models) ? am.models : [];
@@ -95,12 +108,6 @@ function draw() {
   }));
 }
 draw();
-await Promise.all([...new Set(models.map(m => m.agent))].map(async a => {
-  const ms = models.filter(m => m.agent === a).map(m => m.model);
-  const u = await fetch(`/api/chat/usage?agent=${encodeURIComponent(a)}&model=${encodeURIComponent(ms[0] || '')}&models=${encodeURIComponent(ms.join(','))}`).then(r => r.json()).catch(() => null);
-  if (u && Array.isArray(u.windows)) { book[a] = { windows: u.windows, byModel: u.byModel || {}, authNeeded: !!u.authNeeded }; draw(); }
-}));
-loaded = true; draw();
 // 额度圆环上停一下看还剩多少
 const tip = $('tip');
 document.addEventListener('pointerover', e => {
@@ -113,8 +120,6 @@ document.addEventListener('pointerover', e => {
   tip.style.top = `${Math.max(6, b.top - tip.offsetHeight - 6)}px`;
 });
 document.addEventListener('pointerout', e => { if (e.target.closest?.('[data-tip]')) tip.hidden = true; });
-const close = () => window.parent.postMessage({ catbox: 'popup-close' }, '*');
-$('cancel').onclick = close;
 $('ok').onclick = async () => {
   const okBtn = $('ok');
   okBtn.disabled = true;
@@ -128,6 +133,12 @@ $('ok').onclick = async () => {
     alert(e?.message || '没存上，稍后再试');
   }
 };
+await Promise.all([...new Set(models.map(m => m.agent))].map(async a => {
+  const ms = models.filter(m => m.agent === a).map(m => m.model);
+  const u = await fetch(`/api/chat/usage?agent=${encodeURIComponent(a)}&model=${encodeURIComponent(ms[0] || '')}&models=${encodeURIComponent(ms.join(','))}`).then(r => r.json()).catch(() => null);
+  if (u && Array.isArray(u.windows)) { book[a] = { windows: u.windows, byModel: u.byModel || {}, authNeeded: !!u.authNeeded }; draw(); }
+}));
+loaded = true; draw();
 </script>
 </body>
 </html>

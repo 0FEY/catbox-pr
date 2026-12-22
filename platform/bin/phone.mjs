@@ -5,7 +5,7 @@
 //   node platform/bin/phone.mjs --device <序列号> 连着好几台时指定一台
 // 要手机开了「USB 调试」、电脑装了 adb；卡在哪一步就打出那一步怎么办，退出码不是 0。
 import { execFile } from 'node:child_process';
-import { createWriteStream, existsSync, mkdirSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -13,6 +13,7 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { IS_MAC, IS_WIN, findCommand } from '../lib/os.mjs';
 import { homeDir } from '../lib/home.mjs';
+import { withLock } from '../lib/lock-client.mjs';
 
 const plat = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const root = path.dirname(plat);
@@ -59,11 +60,16 @@ if (!apk) {
   console.log(`下载安卓 App：${RELEASE}`);
   const res = await fetch(RELEASE, { redirect: 'follow' }).catch(e => ({ ok: false, statusText: e.message }));
   if (!res.ok) fail(`下载没成（${res.status || ''} ${res.statusText || ''}）。可以从 GitHub 仓库的 Releases 页手动下 CatBox.apk，再用 --apk <路径> 跑这条。`);
-  await pipeline(Readable.fromWeb(res.body), createWriteStream(apk));
+  try {
+    await pipeline(Readable.fromWeb(res.body), createWriteStream(apk));
+  } catch (e) {
+    rmSync(apk, { force: true });
+    fail(`下载没成（${e.message || e}）。可以从 GitHub 仓库的 Releases 页手动下 CatBox.apk，再用 --apk <路径> 跑这条。`);
+  }
 }
 
 // 装（同一把钥匙签的直接覆盖升级，配对还在）
-const inst = await run(adb, ['-s', serial, 'install', '-r', apk]);
+const inst = await withLock(`adb:${serial}`, '装安卓 App', () => run(adb, ['-s', serial, 'install', '-r', apk]));
 if (!inst.ok || !/Success/.test(inst.out + inst.err)) {
   const why = inst.out + inst.err;
   if (/INSTALL_FAILED_UPDATE_INCOMPATIBLE|signatures do not match/i.test(why)) fail(`手机上已经有一个签名不同的猫窝 App。先卸掉它再装（配对要重新来）：\n  adb -s ${serial} uninstall ${APP}`);

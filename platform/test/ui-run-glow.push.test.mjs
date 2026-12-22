@@ -34,10 +34,10 @@ test('左栏光波：先后亮起、宽窄不同的几行，光带相位一致�
       await page.$eval(sel, e => e.setAttribute('data-phase', 'run'));
       await page.waitForFunction(sel => { const e = document.querySelector(sel); return document.getAnimations().some(a => a.effect?.target === e && ['runmove', 'runsel'].includes(a.animationName) && a.playState === 'running'); }, sel);
     }
-    // 最后一行亮起后外壳下一帧按位置拨光带（glowChars）：过两帧再量
-    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
-    const got = await page.evaluate(() => {
+    // 等动画起点与行偏移都已同步，再在同一帧取样。
+    const sample = await page.waitForFunction(() => {
       const anims = document.getAnimations().filter(x => ['runmove', 'runsel'].includes(x.animationName));
+      if (anims.length !== 4 || anims.some(x => x.pending || x.startTime !== 0 || !x.effect.target.style.getPropertyValue('--gx'))) return null;
       const cycle = anims[0]?.effect.getTiming().duration || 1;
       // 光带在窗口里的位置：每行把动画停在同一刻，看第一层背景格子的起点和格子宽。
       // 选中那行挪背景（fixed 按窗口算）；别的行是伸出去的 ::before 整块平移，起点 = 行左边 + ::before 的 left（几行平移的量相同）
@@ -58,7 +58,9 @@ test('左栏光波：先后亮起、宽窄不同的几行，光带相位一致�
         return { w, at: Math.round((at % w + w) % w) };
       });
       return { starts, names: anims.map(x => x.animationName).sort(), phases: anims.map(x => x.currentTime % cycle), cycle, bands };
-    });
+    }, null, { timeout: 5000 });
+    const got = await sample.jsonValue();
+    await sample.dispose();
     assert.deepEqual(got.names, ['runmove', 'runmove', 'runmove', 'runsel'], '四行都在流光，选中那行用 runsel');
     assert.deepEqual(got.starts, got.starts.map(() => 0), `几行光带拨到同一个起点（${got.starts.join(' / ')}）`);
     const spread = Math.max(...got.phases) - Math.min(...got.phases);

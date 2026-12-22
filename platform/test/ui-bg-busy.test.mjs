@@ -115,11 +115,10 @@ test('左栏：前台在干活底色流光，后台有活名字黄色轻轻起�
     await page.waitForFunction(() => getComputedStyle(document.querySelector('.node[data-id="a.c"]')).getPropertyValue('--gx').trim() !== '');
     // 窗口变了以后外壳才重排光带（--gx 先是旧值）：机器忙时晚一点，等量到对齐为止（最多 3 秒）再断言
     let o = await off();
-    for (let i = 0; i < 60 && !(o.aligned < 1); i++) { await page.waitForTimeout(50); o = await off(); }
-    // 对齐看的是光带格子的起点（不含走到哪了）：几行都按窗口对齐、又都从同一个时钟起步（startTime 0；还没开跑时是 null），才是同一道。
-    // 以前把走到哪也算进去，只有动画还没开跑时才对得上，机器忙、动画已经跑起来就挂
+    for (let i = 0; i < 60 && !(o.aligned < 1 && o.clock === 0); i++) { await page.waitForTimeout(50); o = await off(); }
+    // 光带格子的起点按窗口对齐，动画从同一个时钟起步。
     assert.ok(o.aligned < 1, '光带按窗口对齐（几行是同一道）：' + o.aligned.toFixed(2));
-    assert.ok(o.clock === 0 || o.clock === null, '光带从同一个时钟起步：' + o.clock);
+    assert.equal(o.clock, 0, '光带从同一个时钟起步');
     // 前台、后台都忙：底色扫光，名字闪烁，两样各显示各的
     await page.$eval('.node[data-id="a.c"]', e => e.setAttribute('data-bg', '1'));
     const both = await look('.node[data-id="a.c"]');

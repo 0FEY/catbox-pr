@@ -52,8 +52,15 @@ const isLocal = href => new RegExp(`^${ABS_PATH}`).test(href);
 // file:///C:/… 去掉 file:// 后是 /C:/…，Windows 上要的是 C:/…
 const localPath = s => s.replace(/^file:\/\//i, '').replace(/^\/([A-Za-z]:[\\/])/, '$1');
 // 本机路径里有空格（截屏文件名、「xx (2).png」）：Markdown 的链接地址里不能有空格，包上 <> 才认得，图和文件链接才出得来
-const SPACED_PATH = new RegExp(`(!?\\[[^\\]\\n]*\\]\\()(${ABS_PATH}[^\\n<>]*?\\s[^\\n<>]*?\\.[A-Za-z0-9]{1,8})\\)`, 'g');
-const picHtml = (at, alt) => `<img class="pic" src="api/agent/image${q}&path=${encodeURIComponent(localPath(at))}" alt="${esc(alt || '')}" loading="lazy">`;
+const PATH_PART = String.raw`(?:[^()<>\n]|\((?:[^()<>\n]|\([^()<>\n]*\))*\))`;   // 括号里再套一层也认
+const SPACED_PATH = new RegExp(`(!?\\[[^\\]\\n]*\\]\\()(${ABS_PATH}${PATH_PART}*?\\.[A-Za-z0-9]{1,8})\\)`, 'g');
+const decodePath = s => { try { return decodeURIComponent(s); } catch { return s; } };
+const picHtml = (at, alt) => {
+  const local = localPath(at);
+  // file URL 已经编码过。先还原文件名，再编码成接口的查询参数。
+  const file = /^file:\/\//i.test(at) ? decodePath(local) : local;
+  return `<img class="pic" src="api/agent/image${q}&path=${encodeURIComponent(file)}" alt="${esc(alt || '')}" loading="lazy">`;
+};
 // 干的活那一行灰字（服务给的「跑命令 …」「看 文件名」）：前面的动作按界面语言换，后面是命令、文件名这些内容，不翻
 const STEP_VERB = { 跑命令: 'Run', 看: 'Read', 改: 'Edit', 写: 'Write', 找: 'Find', 读网页: 'Fetch', 搜: 'Search', 派子任务: 'Subagent', 用技能: 'Skill' };
 function stepLabel(node, text) {
@@ -63,7 +70,7 @@ function stepLabel(node, text) {
   node.append(what);
   return node;
 }
-const fileHtml = (href, label) => { let tip = localPath(href); try { tip = decodeURIComponent(tip); } catch { /* 原样 */ } return `<a class="filelink" href="#file" data-file="${esc(tip)}" title="${esc(tip)}">${label}</a>`; };
+const fileHtml = (href, label) => { const tip = decodePath(localPath(href)); return `<a class="filelink" href="#file" data-file="${esc(tip)}" title="${esc(tip)}">${label}</a>`; };
 const linkHtml = (u, label) => `<a href="${esc(u)}" target="_blank" rel="noreferrer">${label}</a>`;
 const mdr = window.marked ? new window.marked.Marked({
   gfm: true, breaks: true,
@@ -78,7 +85,7 @@ const mdr = window.marked ? new window.marked.Marked({
       const t = text.trim();
       if (/^https?:\/\/\S+$/.test(t)) { const [u, tail] = trimUrl(t); if (!tail) return `<a class="codelink" href="${esc(u)}" target="_blank" rel="noreferrer"><code>${esc(u)}</code></a>`; }
       // 代码格式里写的本机图片绝对路径：照样显示成图
-      if (LOCAL_PIC.test(t)) return picHtml(t.replace(/^file:\/\//i, ''), '');
+      if (LOCAL_PIC.test(t)) return picHtml(t, '');
       return `<code>${esc(text)}</code>`;
     },
     image({ href, text }) {
@@ -103,7 +110,7 @@ const mdr = window.marked ? new window.marked.Marked({
 // 脚注（[^1] 和底下的「[^1]: 内容」）：marked 不认，内容会整段不见；写成看得见的 [1]。只换文里真有定义的编号，代码里的不动
 // 代码块的边：开头几个 ` 或 ~，要同一种、不少于开头那么多、后面没别的字才算收尾（```` 里面套着的 ``` 不算）。回现在在哪个代码块里（'' = 不在）
 const FENCE = /^\s*(`{3,}|~{3,})(.*)$/;
-const fenceAfter = (open, l) => { const m = FENCE.exec(l); if (!m) return open; if (!open) return m[1]; return m[1][0] === open[0] && m[1].length >= open.length && !m[2].trim() ? '' : open; };
+const fenceAfter = (open, l) => { const m = FENCE.exec(l); if (!m) return open; if (!open) return m[1][0] === '`' && m[2].includes('`') ? '' : m[1]; return m[1][0] === open[0] && m[1].length >= open.length && !m[2].trim() ? '' : open; };
 const NOTE_DEF = /^\[\^([^\]\s]+)\]:[ \t]?/;
 function footnotes(lines) {
   const ids = new Set();
@@ -120,7 +127,7 @@ function nestOptions(text) {
     const was = fence;
     fence = fenceAfter(fence, l);
     if (was || fence) { if (!was) pad = ''; return l; }
-    l = note(l).replace(SPACED_PATH, '$1<$2>)');
+    l = note(l).replace(SPACED_PATH, (all, open, href) => /\s/.test(href) ? `${open}<${href}>)` : all);
     const ol = /^\d+[.)]\s+/.exec(l);
     if (ol) { pad = ' '.repeat(ol[0].length); return l; }
     if (pad && /^[-*]\s+/.test(l)) return pad + l;
@@ -204,7 +211,7 @@ function appendLinkedText(target, text) {
 const log = $('log');
 const pendBox = document.createElement('div'); pendBox.className = 'pending';   // 刚发出去还没推回来的几句（见 addPending）
 const pends = [];   // { text, at, row, ok }
-let items = [], phase = 'idle', attached = [];
+let items = [], phase = 'idle', attached = [], skillPick = '';
 // 刚发出去的一小会儿里，画进来的（自己那条、Agent 开头的回话）一律跟到底，免得往上翻着时发了看不见
 let pinUntil = 0;
 const nearBottom = () => Date.now() < pinUntil || log.scrollHeight - log.scrollTop - log.clientHeight < 80;
@@ -446,13 +453,13 @@ function altsOf(s) {
   // 选项自己带「（推荐）」的：去掉标记、记下是哪个
   let rec = alts.findIndex(a => REC_MARK.test(a));
   alts = alts.map(a => a.replace(REC_MARK, '').trim());
-  const tip = s.slice(qs[k].end), r = rec < 0 && /推荐\s*(前者|后者|第([一二三四五1-5])个?|[「“"]([^」”"]+)[」”"])/.exec(tip);
+  const tip = s.slice(qs[k].end), r = rec < 0 && /(?<![不勿别未没非])推荐\s*(前者|后者|第([一二三四五1-5])个?|[「“"]([^」”"]+)[」”"])/.exec(tip);
   if (r?.[1] === '前者') rec = 0;
   else if (r?.[1] === '后者') rec = alts.length - 1;
   else if (r?.[2]) rec = '一二三四五12345'.indexOf(r[2]) % 5;
   else if (r?.[3]) rec = alts.findIndex(a => a === r[3].trim());
-  else if (rec < 0 && /推荐/.test(tip)) {
-    const t = tip.replace(/\s+/g, '');
+  else if (rec < 0 && /(?<![不勿别未没非])推荐/.test(tip)) {
+    const t = tip.replace(/\s+/g, '').replace(/[不勿别未没非]推荐/g, '');
     rec = alts.findIndex(a => t.includes(`推荐${a.replace(/\s+/g, '')}`));
   }
   return alts.map((a, i) => ({ label: cutLabel(a, 30), send: a, rec: i === rec }));
@@ -522,7 +529,15 @@ function nestedAsks(rows0) {
 }
 // 回复结尾的参考 / 来源链接不算选项：「参考：」这一行连同后面的链接列表、末尾只放链接的行都先拿掉，再把 [字](网址) 换成字
 const REF_HEAD = /^(?:#+\s*)?(?:\*\*)?(?:参考(?:资料|链接)?|来源|出处|资料|引用|相关链接|链接|sources?|references?|links?)(?:\*\*)?\s*[：:]?(?:\*\*)?$/i;
-const linkOnly = l => /\]\((?:https?:|\/|#)|https?:\/\//.test(l) && !/[？?]|还是|或者/.test(l);
+const linkOnly = l => {
+  if (!/\]\((?:https?:|\/|#)|https?:\/\//.test(l) || /[？?]|还是|或者/.test(l)) return false;
+  const rest = l
+    .replace(/^\s*(?:[-*•]\s+|\[\d+\]\s+|\d+[.)、]\s+)?/, '')
+    .replace(/\[[^\]]*\]\((?:https?:|\/|#)[^)]*\)/g, '')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/[\s\-–—·•|:：,，。.()（）\[\]「」"']+/g, '');
+  return !rest;
+};
 function dropRefs(lines) {
   let end = lines.length;
   while (end > 0 && linkOnly(lines[end - 1])) end--;
@@ -749,8 +764,7 @@ function draw(i) {
   if (old) old.replaceWith(node); else log.append(node);
   if (pendBox.childElementCount) log.append(pendBox);
   syncQuickReplies();
-  syncWelcome();
-  if (stick) log.scrollTop = log.scrollHeight;
+  if (!syncWelcome() && stick) log.scrollTop = log.scrollHeight;
 }
 // 刚发出去、服务器还没推回来的那几句：先画在最底下（半透明、带个小转圈），推回来那条到了就换掉；网络慢时不会像没发出去
 // 不占条目的位置（draw 按序号对 log 的子元素），每次画完挪回最底下
@@ -782,7 +796,8 @@ function drawAll() {
   for (let i = shown; i < items.length; i++) frag.append(itemNode(i));
   log.append(frag);
   if (pendBox.childElementCount) log.append(pendBox);
-  syncQuickReplies(); syncWelcome(); log.scrollTop = log.scrollHeight;
+  syncQuickReplies();
+  log.scrollTop = syncWelcome() ? 0 : log.scrollHeight;
   fillUp();
 }
 // 往上补手上还没画的那几条，停在原来看的那一条上
@@ -806,7 +821,7 @@ let olderItems = [], olderMore = true, olderBusy = false, olderAnchor = 0;
 const olderOff = () => (olderBox.parentNode === log ? 1 : 0);
 const firstAt = () => Number(items.find(x => Number(x?.at))?.at) || 0;
 function keepOlder() {
-  if (olderItems.length && firstAt() !== olderAnchor) { olderItems = []; olderMore = true; olderBox.replaceChildren(); }
+  if ((olderItems.length || !olderMore) && firstAt() !== olderAnchor) { olderItems = []; olderMore = true; olderAnchor = 0; olderBox.replaceChildren(); }
   if (shown === 0 && (olderItems.length || olderBusy)) log.prepend(olderBox); else olderBox.remove();
 }
 async function loadOlder() {
@@ -823,8 +838,8 @@ async function loadOlder() {
   if (!j || firstAt() !== anchor) { keepOlder(); return; }   // 没连上下回滑到顶再取；取的时候条目整个换了就不要了
   const got = Array.isArray(j.items) ? j.items : [];
   olderMore = !!j.more && got.length > 0;
-  if (!got.length) { keepOlder(); return; }
   olderAnchor = anchor;
+  if (!got.length) { keepOlder(); return; }
   olderItems = [...got, ...olderItems];
   const h = log.scrollHeight, top = log.scrollTop;
   const frag = document.createDocumentFragment();
@@ -834,142 +849,122 @@ async function loadOlder() {
   log.scrollTop = top + (log.scrollHeight - h);   // 停在原来看的那一条上，不跳
 }
 log.addEventListener('scroll', () => { if (log.scrollTop < 120 && log.scrollHeight > log.clientHeight && !showMore()) void loadOlder(); }, { passive: true });
-// —— 新用户引导：一段对话还没真正说过话（清空后、新建后；只有「换成 …」「已停下」这类提示条不算）时，对话区放一张欢迎卡 ——
-// 最上层「猫窝」讲猫窝是什么、用哪家 Agent、先建个项目、先问一句；别的项目讲这段对话管什么、怎么换 Agent 和模型强度、怎么让它记住、先问一句
-// 本机装了哪些 Agent 看外壳给的 tune；应用模板读 /api/skills，项目名读 /api/talk/list。点「新建」叫外壳开新建项目的对话框（预选好模板），点芯片只填进输入框、不替用户发
+// 有公开版的项目在空对话中显示开场内容。
 const TALK = params.get('id') || '';
 const HOME = TALK === 'catbox';
-const TRY = HOME ? ['猫窝能帮我做什么？', '帮我新建一段对话：规划 4 月去京都玩 3 天'] : ['现在做到哪了？', '加个待办：'];
-const AGENT_INSTALL = ['npm install -g @anthropic-ai/claude-code', 'npm install -g @openai/codex'];
-// 还没装模板：不让用户自己敲 git clone，给几句现成的话交给 Agent 装
-const INSTALL_TRY = ['帮我装上旅游模板（github.com/guigulaoshi/travelcat）', '帮我装上自媒体模板（github.com/guigulaoshi/cupcat）'];
-// 一排芯片：点了只把这句话填进输入框（跟着界面语言），不替用户发
-function chipRow(list) {
-  const row = el('div', 'wrow');
-  for (const t of list) {
-    const chip = el('button', 'qchip', t); chip.type = 'button';
-    chip.onclick = () => { text.value = chip.textContent; text.dispatchEvent(new Event('input', { bubbles: true })); text.focus(); };
-    row.append(chip);
-  }
-  return row;
-}
-let welcomeApps = null, talkName = '', talkWelcome = '';
-const toShell = msg => window.parent.postMessage({ catbox: 'new-chat', ...msg }, '*');
-const own = (tag, cls, t) => { const e = el(tag, cls, t); e.translate = false; return e; };
-// 子项目（编号里带「.」）上级已经讲过 1-2-3：只留名字和一句话
-const SUB = TALK.includes('.');
-// 模板写的欢迎词：第一行是一句话，以「·」开头的行画成列表；已经按界面语言挑好了，不再翻译
-function welcomeText(text) {
-  const lines = String(text).split('\n').map(x => x.trim()).filter(Boolean), out = [], ul = own('ul', 'wlist');
-  for (const line of lines) {
-    if (/^[·•-]\s*/.test(line)) ul.append(own('li', '', line.replace(/^[·•-]\s*/, '')));
-    else out.push(own('p', 'wlead', line));
-  }
-  if (ul.children.length) out.push(ul);
-  return out;
-}
-// 猫窝欢迎卡上的醒目说明：Agent 默认直接动手、不逐步问；一键切「每步先问」（设置里也能改）
-let askAct = null;
-function actNote() {
-  const box = el('div', 'wact');
-  box.append(el('h3', '', askAct ? '现在：每一步先问你' : 'Agent 会直接动手'),
-    el('p', '', askAct ? '跑命令、改文件之前，Agent 会先停下来等你同意。' : '默认不逐步问你：跑命令、改文件、装软件都直接做，权限和你自己在终端里一样。想让它每一步先问你同意，点下面切换，以后在「设置」里也能改。'));
-  const btn = el('button', askAct ? 'wlink' : 'wbtn', askAct ? '改回直接动手' : '改成每步先问'); btn.type = 'button';
-  btn.onclick = async () => {
-    btn.disabled = true;
-    const r = await fetch('/api/agents', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify({ askBeforeAct: !askAct }) }).then(x => (x.ok ? x.json() : null)).catch(() => null);
-    if (r && typeof r.askBeforeAct === 'boolean') askAct = r.askBeforeAct;
-    else box.append(el('p', 'wmuted', '没改成，到「设置」里再试'));
-    btn.disabled = false;
-    syncWelcome();
-  };
-  box.append(btn);
-  return box;
-}
-function welcomeCard() {
-  const card = el('section', 'welcome');
-  if (SUB) {
-    card.classList.add('wsub');
-    card.append(own('h2', '', talkName || TALK.split('.').pop()), ...(talkWelcome ? welcomeText(talkWelcome) : [el('p', 'wlead', '这是一段下级对话，想做什么直接说就行。')]));
-    return card;
-  }
-  if (HOME) {
-    card.append(el('h2', '', '欢迎来到猫窝'), el('p', 'wlead', '每段对话一个文件夹，干活的是你电脑上装好的 Agent，右边是这段对话的页面。'));
-    if (askAct !== null) card.append(actNote());
-  } else {
-    card.append(own('h2', '', talkName || TALK.split('.').pop() || TALK), ...(talkWelcome ? welcomeText(talkWelcome) : [el('p', 'wlead', 'Agent 在这段对话的文件夹里干活，右边是它的页面。')]));
-  }
-  const step = (n, title) => {
-    const s = el('div', 'wstep'), body = el('div', 'wbody');
-    body.append(el('h3', '', title));
-    s.append(el('span', 'wnum', String(n)), body);
-    card.append(s);
-    return body;
-  };
-  const a = step(1, '用哪家 Agent');
-  const groups = tune ? [...new Set(tune.models.map(x => x.group))] : null;
-  if (!groups) { const p = el('p', 'wmuted'); p.append(el('span', 'cb-loading inline')); a.append(p); }
-  else if (groups.length) {
-    const p = el('p'); p.append(el('span', '', '找到了：')); groups.forEach((g, i) => p.append(...(i ? [' / '] : []), el('b', '', g))); a.append(p);
-    a.append(el('p', 'wmuted', '输入框下面随时可以换 Agent、模型和强度：难的活用强的，简单的用快的、省额度。换了这张卡还在，说了第一句话才收起。'));
-  }
-  else { a.append(el('p', '', '还没找到能用的 Agent。装一个，在终端里运行一次登录，再刷新这个页面：')); for (const c of AGENT_INSTALL) a.append(own('code', 'wcmd', c)); }
-  if (HOME) {
-    const b = step(2, '开一段新对话');
-    if (welcomeApps?.length) {
-      b.append(el('p', '', '选一个装好的模板，右边会自动出现它的页面：'));
-      const row = el('div', 'wrow');
-      for (const x of welcomeApps) {
-        const btn = el('button', 'wbtn'); btn.type = 'button';
-        btn.append(el('span', '', '新对话：'), el('span', '', x.name)); // 模板名跟着界面语言换（模板 en.name）
-        btn.onclick = () => toShell({ template: x.id });
-        row.append(btn);
-      }
-      b.append(row);
-    } else if (welcomeApps === false) {
-      // 没读到模板清单：不能说「还没装」，说一声没连上，能重试
-      const p = el('p', 'wmuted', '没连上，稍后再试'), again = el('button', 'wlink', '重试'); again.type = 'button'; again.onclick = () => loadApps(true);
-      b.append(p, again);
-    } else if (welcomeApps) {
-      b.append(el('p', '', '还没装模板。跟 Agent 说一声，它就装上，装好的模板会出现在这里：'), chipRow(INSTALL_TRY));
-    } else {
-      const p = el('p'); p.append(el('span', 'cb-loading inline')); b.append(p);
-    }
-    const blank = el('button', 'wlink', '开一段空白对话'); blank.type = 'button'; blank.onclick = () => toShell({});
-    b.append(blank);
-  } else {
-    const b = step(2, '让它记住这段对话');
-    b.append(el('p', '', '规矩、做到哪了、常用资料记在这段对话的长期上下文里，每次开口前它都会先读，清空对话、换 Agent 也接得上。直接说「记下来：……」就行。'));
-  }
-  const c = step(3, '先问一句');
-  c.append(chipRow(TRY));
-  return card;
-}
-// 本机一个 Agent 都没有：这一段起不来，别盖「Agent 退出了」的遮罩，让欢迎卡告诉用户先装一个
-const noAgents = () => !!tune && !tune.models.length;
-// 只有提示条（换模型强度、已停下、出错）不算说过话
+let welcome = null;
 const talked = () => items.some(x => x && x.k !== 'note');
+const welcomeJson = url => fetch(url).then(r => r.ok ? r.json() : null).catch(() => null);
+
+async function tryWelcome(action, repo, button, status) {
+  const draft = value => fillDraft(window.catboxT(value).replace('{repo}', () => repo));
+  if (!Object.hasOwn(action, 'template')) {
+    draft(action.prompt || action.label);
+    return;
+  }
+  const { template } = action;
+  if (template) {
+    button.disabled = true;
+    status.replaceChildren(el('span', 'cb-loading inline'));
+    const result = await welcomeJson('/api/templates');
+    if (!button.isConnected) return;
+    status.replaceChildren();
+    button.disabled = false;
+    if (!Array.isArray(result?.templates)) {
+      status.textContent = '没连上，稍后再试';
+      return;
+    }
+    if (!result.templates.some(t => t.id === template)) {
+      draft(action.install);
+      return;
+    }
+  }
+  window.parent.postMessage({ catbox: 'new-chat', template, ...(action.child ? { child: true } : {}) }, '*');
+}
+
+// 图标取不到：换成 spare，再不行就不放，不留一个破图
+function welcomeLogo(src, className, spare = '') {
+  const image = el('img', className);
+  image.alt = '';
+  image.onerror = () => { if (spare && image.getAttribute('src') !== spare) image.src = spare; else image.remove(); };
+  image.src = src;
+  return image;
+}
+
+function welcomeRepo(url) {
+  const link = el('a', 'welcome-repo', url);
+  link.href = url;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.translate = false;
+  return link;
+}
+
+function welcomeSection() {
+  const section = el('section', 'welcome');
+  if (welcome.logo) section.append(welcomeLogo(welcome.logo, 'welcome-logo', welcome.spareLogo));
+  section.append(el(welcome.detail ? 'h2' : 'p', 'welcome-intro', welcome.intro));
+  if (welcome.detail) section.append(el('p', 'welcome-detail', welcome.detail));
+  if (welcome.repo) section.append(welcomeRepo(welcome.repo));
+
+  const actions = el('ul', 'welcome-actions');
+  const status = el('p', 'welcome-status');
+  status.setAttribute('role', 'status');
+  for (const action of welcome.actions) {
+    const row = el('li', 'welcome-action');
+    if (action.logo) row.append(welcomeLogo(action.logo, 'welcome-action-logo'));
+    const content = el('div', 'welcome-action-content');
+    const button = el('button', '', action.label);
+    button.type = 'button';
+    button.onclick = () => void tryWelcome(action, action.repo || welcome.repo, button, status);
+    content.append(button);
+    if (action.description) content.append(el('p', 'welcome-description', action.description));
+    if (action.repo) content.append(welcomeRepo(action.repo));
+    row.append(content);
+    actions.append(row);
+  }
+  section.append(el('p', 'welcome-label', '试试这些'), actions, status);
+  return section;
+}
+
 function syncWelcome() {
   const old = log.querySelector(':scope > .welcome');
-  if (!TALK || talked() || pends.length || !(joined || (HOME && noAgents()))) { old?.remove(); return; }
-  const card = welcomeCard();
-  if (old) old.replaceWith(card); else log.append(card);
+  const empty = joined && !talked() && !pends.length, wait = log.querySelector(':scope > .welcome-wait');
+  // 欢迎文案还在读：空对话里先转圈
+  if (!empty || !welcomeBusy) wait?.remove();
+  else if (!wait) log.append(el('div', 'cb-loading welcome-wait'));
+  if (!welcome || !empty) { old?.remove(); return false; }
+  if (!old) log.append(welcomeSection());
+  return true;
 }
-if (HOME) fetch('/api/agents').then(r => (r.ok ? r.json() : null)).catch(() => null).then(j => { if (j && 'askBeforeAct' in j) { askAct = !!j.askBeforeAct; syncWelcome(); } });
-// 模板清单：没读到之前是 null（转圈），读失败是 false（没连上、能重试），读到了才是数组（空的才说「还没装」）
-function loadApps(again = false) {
-  welcomeApps = null; if (again) syncWelcome();
-  return fetch('/api/templates').then(r => (r.ok ? r.json() : null)).catch(() => null).then(j => {
-    welcomeApps = Array.isArray(j?.templates) ? j.templates.filter(x => x && !(Array.isArray(x.requires) ? x.requires.length : x.requires)).map(x => ({ id: String(x.id), name: String(x.name || x.id) })) : false;
-    syncWelcome();
-  });
+
+// 读失败（断线、服务在重启）的，下次连上时再读
+var welcomeBusy = false, welcomeFailed = false;
+async function loadWelcome() {
+  if (welcomeBusy || welcome) return;
+  welcomeBusy = true; welcomeFailed = false;
+  await null;   // 页面脚本头一遍跑完再画
+  syncWelcome();
+  try { await readWelcome(); } finally { welcomeBusy = false; syncWelcome(); }
 }
-if (HOME) void loadApps();
-else if (TALK) fetch('/api/chat/list').then(r => (r.ok ? r.json() : null)).catch(() => null).then(j => {
-  const t = (j?.chats || j?.talks || []).find(x => x?.id === TALK);
-  if (t?.welcome) talkWelcome = String((document.documentElement.lang === 'en' ? t.welcome.en : t.welcome.zh) || t.welcome.zh || '');
-  if (t?.name || talkWelcome) { talkName = String(t.name || ''); syncWelcome(); }
-});
+async function readWelcome() {
+  const [config, tree] = await Promise.all([welcomeJson('/raw/catbox/web/chat-welcome.json'), HOME ? null : welcomeJson('/api/tree')]);
+  if (!config?.catbox || (!HOME && !tree?.nodes)) { welcomeFailed = true; return; }
+  const node = tree?.nodes?.find(n => n.id === TALK && !n.missing);
+  const key = HOME ? 'catbox' : node?.welcomeKey || node?.template;
+  if (!key || !Object.hasOwn(config, key)) return;
+  const project = config[key];
+  welcome = {
+    ...project,
+    logo: node?.icon || project.logo,
+    spareLogo: project.logo || '',
+    actions: project.actions.map(action => {
+      const recommended = config[action.project];
+      return recommended ? { ...action, logo: recommended.logo, repo: recommended.repo } : action;
+    }),
+  };
+}
+if (TALK) void loadWelcome();
 // 在跑的时候输入框上方一个跳动的小点 + 跑了多久
 // 这一轮从什么时候开始跑：以服务那边记的为准（刷新页面、换窗口看都接着数），服务的钟和这边差多少按 now 折算
 let runSince = 0, runTick = 0, runBase = 0, stopping = false;
@@ -1148,7 +1143,7 @@ function setPhase(p, { checkWaiting = false } = {}) {
   const mb = $('mic'), voice = !!(mb?.dataset.rec || mb?.dataset.wait);
   let pend = false;
   try { pend = sendAfterRec && !!mb?.dataset.wait; } catch { /* 页面刚开头，录音那段还没跑到 */ }
-  const stop = (p === 'run' || p === 'ask') && !text.value.trim() && !attached.length && !voice;
+  const stop = (p === 'run' || p === 'ask') && !text.value.trim() && !attached.length && !skillPick && !voice;
   go.classList.toggle('stop', stop);
   go.classList.toggle('stopping', stop && stopping);
   go.classList.toggle('pending', pend);
@@ -1163,7 +1158,7 @@ let veilTimer = 0, loadingVeil = false;
 function clearVeil() { clearTimeout(veilTimer); veilTimer = 0; }
 // 等着的时候（打开、恢复、加载记录、重连）只转圈不写字：veil(WAIT)；出了事要用户点的才写字带按钮
 const WAIT = Symbol('wait');
-function veil(t, button, act) { clearVeil(); loadingVeil = false; if (HOME && noAgents()) { cover.hidden = true; syncWelcome(); return; } const wait = t === WAIT; coverText.textContent = wait ? '' : t; cover.hidden = false; cover.classList.toggle('wait', wait); coverBtn.hidden = !button; coverBtn.textContent = button || ''; coverBtn.onclick = act || null; }
+function veil(t, button, act) { clearVeil(); loadingVeil = false; const wait = t === WAIT; coverText.textContent = wait ? '' : t; cover.hidden = false; cover.classList.toggle('wait', wait); coverBtn.hidden = !button; coverBtn.textContent = button || ''; coverBtn.onclick = act || null; }
 function veilSoon(ms = 300) { clearVeil(); veilTimer = setTimeout(() => { veilTimer = 0; veil(WAIT); }, ms); }
 let stream = null, joined = 0, retryTimer = 0, joinSeq = 0, joining = false;
 function disconnect() {
@@ -1234,6 +1229,7 @@ async function join(extra = {}) {
       if (m.warming && !m.items.length && m.hasResume) { veil(WAIT); loadingVeil = true; }
       else cover.hidden = true;
       joined++;
+      if (welcomeFailed) void loadWelcome();
       syncWelcome();
     }
     else if (m.op === 'warm') { if (!m.warming) { clearVeil(); cover.hidden = true; } }
@@ -1303,7 +1299,7 @@ function keepItems() {
     } catch { /* 存不下就算了 */ }
   }, 800);
 }
-try { const kept = JSON.parse(localStorage.getItem(keptKey) || 'null'); if (Array.isArray(kept) && kept.length) items = kept; } catch { /* 没存过 */ }
+try { const kept = JSON.parse(localStorage.getItem(keptKey) || 'null'); if (Array.isArray(kept) && kept.length) { items = kept; drawAll(); } } catch { /* 没存过 */ }
 if (!hidden()) void join();
 
 // —— 在干活却好几分钟没动静：停下（等它应答，等不到服务会收掉），或者直接重开；两样都接着原来那段 ——
@@ -1408,7 +1404,7 @@ function sawSent(it) {
 }
 // —— 打「/」：列内置命令和这个项目里能用的技能；选了技能在框上面变成一枚标签，送出时排在话前面；/clear 这段归档、重新开一段 ——
 const BUILTIN = [{ name: 'clear', description: '清空对话，重新开一段', builtin: true, alias: ['new', 'reset'] }];
-let skillPick = '', slashSel = 0, slashList = [];
+let slashSel = 0, slashList = [], slashEditing = false;
 const slashMenu = el('div', 'slashmenu'); slashMenu.setAttribute('role', 'listbox'); slashMenu.hidden = true;
 const chip = el('div', 'skillchip'); chip.hidden = true;
 text.before(chip);
@@ -1417,7 +1413,9 @@ text.parentElement.append(slashMenu);
 const skillLead = () => (tune?.agent === 'codex' ? '$' : '/');
 function skillTag(name, onRemove) {
   const tag = el('span', 'skilltag');
-  tag.append(el('i', '', '/'), own('span', '', name));
+  const label = el('span', '', name);
+  label.translate = false;
+  tag.append(el('i', '', '/'), label);
   if (onRemove) { const x = el('button', 'x'); x.type = 'button'; x.setAttribute('aria-label', '去掉技能'); x.onclick = onRemove; tag.append(x); }
   return tag;
 }
@@ -1425,6 +1423,7 @@ function drawChip() {
   chip.replaceChildren();
   chip.hidden = !skillPick;
   if (skillPick) chip.append(skillTag(skillPick, () => { skillPick = ''; drawChip(); text.focus(); }));
+  setPhase(phase);
 }
 const slashQuery = () => { const m = /^\/([^\s/]*)$/.exec(text.value); return m ? m[1].toLowerCase() : null; };
 function slashMatches(qs) {
@@ -1455,7 +1454,7 @@ function drawSlash() {
   }));
   slashMenu.children[slashSel]?.scrollIntoView({ block: 'nearest' });
 }
-const hideSlash = () => { slashMenu.hidden = true; slashSel = 0; };
+const hideSlash = () => { slashMenu.hidden = true; slashSel = 0; slashEditing = false; };
 async function pickSlash(x) {
   if (!x) return;
   hideSlash();
@@ -1469,13 +1468,15 @@ async function pickSlash(x) {
   }
   skillPick = x.name; drawChip(); text.focus();
 }
-text.addEventListener('input', () => { slashSel = 0; drawSlash(); });
+text.addEventListener('input', () => { slashSel = 0; slashEditing = slashQuery() !== null; drawSlash(); });
 text.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== text) hideSlash(); }, 120));
 text.addEventListener('keydown', e => {
-  if (!slashMenu.hidden && !(composing || e.isComposing || e.keyCode === 229)) {
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); slashSel = (slashSel + (e.key === 'ArrowDown' ? 1 : -1) + slashList.length) % slashList.length; drawSlash(); return; }
-    if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') { e.preventDefault(); e.stopImmediatePropagation(); void pickSlash(slashList[slashSel]); return; }
+  if (slashEditing && !(composing || e.isComposing || e.keyCode === 229)) {
     if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); e.stopPropagation(); hideSlash(); return; }
+    if (!slashMenu.hidden) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); slashSel = (slashSel + (e.key === 'ArrowDown' ? 1 : -1) + slashList.length) % slashList.length; drawSlash(); return; }
+      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') { e.preventDefault(); e.stopImmediatePropagation(); void pickSlash(slashList[slashSel]); return; }
+    }
   }
   if (e.key === 'Backspace' && skillPick && text.selectionStart === 0 && text.selectionEnd === 0) { e.preventDefault(); skillPick = ''; drawChip(); }
 });
@@ -1516,9 +1517,16 @@ async function submit({ allowStop = false } = {}) {
   const r = await post('api/agent/send', { text: full }).catch(() => null);
   // 服务器收下了：去掉转圈，等推回来那条换掉；没收下：这一条撤掉，话放回输入框
   if (r?.ok) { pend.ok = true; pend.row.classList.remove('sending'); pend.row.querySelector('.spin')?.remove(); }
-  else dropPending(pend);
+  else { dropPending(pend); syncWelcome(); }
   if (r?.ok) { pinUntil = Date.now() + 2500; log.scrollTop = log.scrollHeight; if (readDraft()?.sent === sent) saveDraft(null); }
-  if (!r?.ok) { text.value = said; attached = kept; drawPics(); skillPick = skill; drawChip(); saveDraft(said ? { text: said, at: Date.now(), sent } : null); }   // 没回音不等于没送到：留着记号，对话里真出现了这句再清
+  if (!r?.ok) {
+    if (said) text.value = text.value.trim() ? `${said}\n${text.value}` : said;
+    if (kept.length) attached = [...kept, ...attached];
+    drawPics();
+    if (!skillPick && skill) skillPick = skill;
+    drawChip();
+    saveDraft(text.value.trim() ? { text: text.value, at: Date.now(), sent } : null);
+  }   // 没回音不等于没送到：留着记号，对话里真出现了这句再清
 }
 form.onsubmit = e => { e.preventDefault(); submit({ allowStop: true }); };
 // 手机上点发送：按下那一刻别让输入框失焦。失焦会先收键盘、整页跟着跳，手指抬起时已经不在按钮上，这一下就落空了，得点好几次
@@ -1600,7 +1608,7 @@ function choose(want) {
   if (cached) {
     usageBy = cached.byModel || {};
     const wins = cached.byModel?.[want.model]?.length ? cached.byModel[want.model] : (cached.windows || []);
-    drawUsage(wins, !!cached.authNeeded);
+    drawUsage(wins, !!cached.authNeeded, want.agent);
   } else waitUsage();
   window.parent.postMessage({ catbox: 'pick', ...want }, '*');
 }
@@ -1674,7 +1682,18 @@ function waitUsage() {
   usageWait = setTimeout(() => { usageWait = 0; for (const b of [useBox, $('musage')]) if (b?.firstElementChild?.classList.contains('cb-loading')) b.replaceChildren(); }, 20000);
 }
 // 页面开着跨过了重置时间：当场按已重置重画
-setInterval(() => { if (lastChatWins.some(w => w?.resetAt && w.resetAt <= Date.now())) { drawUsage(lastChatWins, lastChatAuth); allUsageByAgent = freshBook(allUsageByAgent); usageBy = freshBook({ x: { byModel: usageBy } }).x.byModel; dialogRender?.(); } }, 30000);
+setInterval(() => {
+  const now = Date.now();
+  const chatExpired = lastChatWins.some(w => w?.resetAt && w.resetAt <= now);
+  const imgExpired = Object.values(imageBy).some(x => (x?.windows || []).some(w => w?.resetAt && w.resetAt <= now));
+  if (chatExpired || imgExpired) {
+    allUsageByAgent = freshBook(allUsageByAgent);
+    usageBy = freshBook({ x: { byModel: usageBy } }).x.byModel;
+    imageBy = freshImgBook(imageBy);
+    drawUsage(lastChatWins, lastChatAuth);
+    dialogRender?.();
+  }
+}, 30000);
 function syncModelBtnTip() {
   const btn = $('model-btn');
   if (!btn) return;
@@ -1685,15 +1704,16 @@ function syncModelBtnTip() {
 // 到点的窗口按已重置算；生图用完的那一条到点就是「可用」（不报剩多少）
 const freshWins = ws => (Array.isArray(ws) ? ws.map(w => (w && w.resetAt && w.resetAt <= Date.now() ? { ...w, left: w.key === 'image' ? null : 100, resetAt: 0 } : w)) : ws);
 const freshBook = b => Object.fromEntries(Object.entries(b || {}).map(([a, x]) => [a, { ...x, windows: freshWins(x?.windows), byModel: Object.fromEntries(Object.entries(x?.byModel || {}).map(([m, ws]) => [m, freshWins(ws)])) }]));
-function drawUsage(windows, authNeeded = false) {
+const freshImgBook = b => Object.fromEntries(Object.entries(b || {}).map(([a, x]) => [a, { ...x, windows: freshWins(x?.windows || []) }]));
+function drawUsage(windows, authNeeded = false, agent = tune?.agent) {
   clearTimeout(usageWait); usageWait = 0;
   windows = freshWins(windows);
   lastChatWins = Array.isArray(windows) ? windows : [];
   lastChatAuth = !!authNeeded;
-  if (tune?.agent) {
-    authNeededBy[tune.agent] = !!authNeeded;
+  if (agent) {
+    authNeededBy[agent] = !!authNeeded;
     if (!authNeeded) {
-      for (const b of document.querySelectorAll(`.row.note .loginbtn[data-agent="${tune.agent}"]`)) b.remove();
+      for (const b of document.querySelectorAll(`.row.note .loginbtn[data-agent="${agent}"]`)) b.remove();
     }
   }
   let loginSlot = $('login-slot');
@@ -1701,9 +1721,9 @@ function drawUsage(windows, authNeeded = false) {
     const mb = $('model-btn');
     if (mb) { loginSlot = el('span', 'loginslot'); loginSlot.id = 'login-slot'; mb.after(loginSlot); }
   }
-  if (authNeeded && (tune?.agent === 'claude' || tune?.agent === 'codex')) {
+  if (authNeeded && (agent === 'claude' || agent === 'codex')) {
     useBox.replaceChildren(el('span', 'logintag', '未登录'));
-    if (loginSlot) { loginSlot.hidden = false; loginSlot.replaceChildren(loginBtn(tune.agent, '未登录 · 去登录')); }
+    if (loginSlot) { loginSlot.hidden = false; loginSlot.replaceChildren(loginBtn(agent, '未登录 · 去登录')); }
   } else {
     useBox.replaceChildren(...ringsOf(windows));
     if (loginSlot) { loginSlot.hidden = true; loginSlot.replaceChildren(); }
@@ -1712,7 +1732,7 @@ function drawUsage(windows, authNeeded = false) {
   syncModelBtnTip();
   const mu = $('musage');
   if (mu) {
-    if (authNeeded && (tune?.agent === 'claude' || tune?.agent === 'codex')) mu.replaceChildren(el('span', 'logintag', '未登录'));
+    if (authNeeded && (agent === 'claude' || agent === 'codex')) mu.replaceChildren(el('span', 'logintag', '未登录'));
     else mu.replaceChildren(...ringsOf(windows));
   }
   tip.hidden = true;
@@ -1853,6 +1873,9 @@ function agentUsageInfo(agent) {
   return null;
 }
 
+// 弹窗里还没动过的草稿跟着现在的配置走；动过了就留着用户选的
+var dialogTouched = false;
+const freshDraft = () => ({ agent: tune.agent, model: tune.model, effort: tune.effort || '', image: drawBox.value || tune.image?.agent || '' });
 function openModelDialog(anchorBtn) {
   if (!tune?.models?.length) return;
   tip.hidden = true;
@@ -1861,7 +1884,8 @@ function openModelDialog(anchorBtn) {
   popFor = { sel: 'dialog', btn: anchorBtn || mModelBtn || vendorBox };
   pop.classList.add('mpicker');
   pop.setAttribute('aria-label', '选择模型');
-  dialogDraft = { agent: tune.agent, model: tune.model, effort: tune.effort || '', image: drawBox.value || tune.image?.agent || '' };
+  dialogTouched = false;
+  dialogDraft = freshDraft();
 
   if (!allUsageLoaded) {
     window.parent?.postMessage({ catbox: 'want-all-usage' }, '*');
@@ -1885,16 +1909,17 @@ function openModelDialog(anchorBtn) {
     const mainCard = window.catboxPicker.card({
       models: tune.models, draft: dialogDraft, usage: agentUsageInfo, loaded: allUsageLoaded, login: loginBtn,
       prefer: ag => tune.tunes[ag],
-      onChange: render,
+      onChange: () => { dialogTouched = true; render(); },
     });
 
     // 桌面端与手机端统一附带生图选择卡（同款 .mp-card 整体卡片：一行选生图 Agent，每家一个，底部同步展示额度）
     const extra = [];
     const imgOpts = tune.image?.options || [];
     if (!drawBox.hidden && imgOpts.length) {
-      const curOpt = imgOpts.find(o => (o.key || o.agent) === dialogDraft.image || o.agent === imgAgentOf(dialogDraft.image)) || imgOpts[0];
-      const dImgAg = curOpt.agent;
-      dialogDraft.image = curOpt.key || curOpt.agent;
+      const matchedOpt = imgOpts.find(o => (o.key || o.agent) === dialogDraft.image || o.agent === imgAgentOf(dialogDraft.image));
+      const curOpt = matchedOpt || imgOpts[0];
+      const dImgAg = matchedOpt ? matchedOpt.agent : '';
+      if (matchedOpt) dialogDraft.image = matchedOpt.key || matchedOpt.agent;
 
       const imgCard = el('div', 'mp-card img');
       const row = el('div', 'mp-img-row');
@@ -1911,6 +1936,7 @@ function openModelDialog(anchorBtn) {
         b.onclick = () => {
           if (dImgAg === o.agent) return;
           dialogDraft.image = k;
+          dialogTouched = true;
           render();
         };
         optsWrap.append(b);
@@ -1918,10 +1944,11 @@ function openModelDialog(anchorBtn) {
       row.append(optsWrap);
 
       const iqBar = el('div', 'mp-quota');
-      const imgWins = imageBy[dImgAg]?.windows?.length ? imageBy[dImgAg].windows : (agentUsageInfo(dImgAg)?.windows || []);
+      const qAg = dImgAg || curOpt.agent;
+      const imgWins = imageBy[qAg]?.windows?.length ? imageBy[qAg].windows : (agentUsageInfo(qAg)?.windows || []);
       if (imgWins.length) {
         iqBar.append(usageLinesOf(imgWins));
-      } else if (dImgAg === 'local') {
+      } else if (qAg === 'local') {
         iqBar.append(el('span', 'mp-qtxt mute', '本地运行 · 无额度限制'));
       } else {
         iqBar.append(allUsageLoaded ? el('span', 'mp-qtxt mute', '暂无额度数据') : el('span', 'cb-loading inline'));
@@ -1999,10 +2026,11 @@ window.addEventListener('message', e => {
   if (d?.catbox === 'active') { if (d.on) { syncActive(); void loadWaiting(); } else disconnect(); return; }
   if (d?.catbox === 'speech' && d.text) { insertAtCursor(String(d.text)); return; }
   if (d?.catbox === 'draft' && d.text) { fillDraft(String(d.text)); return; }
-  if (d?.catbox === 'name' && typeof d.name === 'string' && d.name) { talkName = d.name; syncWelcome(); return; }
-  if (d?.catbox === 'slash' && Array.isArray(d.skills)) { slashSkills = d.skills.filter(x => x && typeof x.name === 'string').map(x => ({ name: x.name, description: String(x.description || ''), own: !!x.own })); if (!slashMenu.hidden) drawSlash(); if (items.some(x => x?.k === 'me')) drawAll(); return; }
+  if (d?.catbox === 'slash' && Array.isArray(d.skills)) { slashSkills = d.skills.filter(x => x && typeof x.name === 'string').map(x => ({ name: x.name, description: String(x.description || ''), own: !!x.own })); if (slashEditing && document.activeElement === text) drawSlash(); if (items.some(x => x?.k === 'me')) drawAll(); return; }
   if (d?.catbox === 'all-usage' && d.byAgent && typeof d.byAgent === 'object') { allUsageByAgent = freshBook(d.byAgent); allUsageLoaded = true; dialogRender?.(); return; }
-  if (d?.catbox === 'usage' && tune && d.agent === tune.agent && d.model === tune.model && Array.isArray(d.windows)) { usageBy = d.byModel && typeof d.byModel === 'object' ? freshBook({ x: { byModel: d.byModel } }).x.byModel : {}; imageBy = d.imageBy && typeof d.imageBy === 'object' ? d.imageBy : {}; allUsageByAgent[d.agent] = { windows: freshWins(d.windows), byModel: usageBy, authNeeded: !!d.authNeeded }; drawUsage(d.windows, !!d.authNeeded); dialogRender?.(); return; }
+  if (d?.catbox === 'usage' && tune && d.agent === tune.agent && d.model === tune.model && Array.isArray(d.windows)) { usageBy = d.byModel && typeof d.byModel === 'object' ? freshBook({ x: { byModel: d.byModel } }).x.byModel : {}; imageBy = d.imageBy && typeof d.imageBy === 'object' ? freshImgBook(d.imageBy) : {}; allUsageByAgent[d.agent] = { windows: freshWins(d.windows), byModel: usageBy, authNeeded: !!d.authNeeded }; drawUsage(d.windows, !!d.authNeeded); dialogRender?.(); return; }
+  // 外壳换完了、现在的配置却没读到：放开按钮，留着手上的
+  if (d?.catbox === 'pick-over') { localSwitching = null; showSwitching(); for (const b of [vendorBox, modelBox]) b.disabled = false; if (tune) drawPick(); return; }
   if (d?.catbox !== 'tune' || !Array.isArray(d.models)) return;
   applyTune(d);
   try { localStorage.setItem(TUNE_KEY, JSON.stringify({ models: d.models, tunes: d.tunes, image: d.image, agent: d.agent, model: d.model, effort: d.effort })); } catch { /* 存不了就算了 */ }
@@ -2012,8 +2040,6 @@ function applyTune(d) {
   localSwitching = null; showSwitching();
   for (const b of [vendorBox, modelBox]) b.disabled = false;
   drawPick(); drawImage();
-  if (HOME && noAgents()) { clearVeil(); cover.hidden = true; }
-  syncWelcome();
   const cached = allUsageByAgent[tune.agent];
   if (cached) {
     usageBy = cached.byModel || {};
@@ -2021,6 +2047,7 @@ function applyTune(d) {
     drawUsage(wins, !!cached.authNeeded);
   } else if (tune.models.length) waitUsage();
   under.hidden = !tune.models.length;
+  if (dialogDraft && !dialogTouched) dialogDraft = freshDraft();
   dialogRender?.();
 }
 // 刷新后第一帧就把底下的模型和额度画出来：用这一段上次的模型清单（本页存）和外壳存的各家额度（同源 catbox.usageCache），
@@ -2029,8 +2056,8 @@ const TUNE_KEY = `catbox.tune.${params.get('id') ?? ''}`;
 try {
   const last = JSON.parse(localStorage.getItem(TUNE_KEY) || 'null'), book = JSON.parse(localStorage.getItem('catbox.usageCache') || 'null');
   if (book && typeof book === 'object') {
-    allUsageByAgent = Object.fromEntries(Object.entries(book).map(([a, x]) => [a, { windows: x?.windows || [], byModel: x?.byModel || {}, authNeeded: !!x?.authNeeded }]));
-    imageBy = Object.fromEntries(Object.entries(book).map(([a, x]) => [a, { windows: x?.windows || [] }]));
+    allUsageByAgent = freshBook(Object.fromEntries(Object.entries(book).map(([a, x]) => [a, { windows: x?.windows || [], byModel: x?.byModel || {}, authNeeded: !!x?.authNeeded }])));
+    imageBy = freshImgBook(Object.fromEntries(Object.entries(book).map(([a, x]) => [a, { windows: x?.windows || [] }])));
   }
   if (Array.isArray(last?.models) && last.models.length) applyTune(last);
 } catch { /* 没有缓存就等外壳 */ }
@@ -2194,7 +2221,7 @@ async function transcribe(blob) {
     const r = await post('api/voice', blob, blob.type || 'audio/webm', {}, { signal: AbortSignal.timeout(90000) });
     const j = await r.json().catch(() => ({}));
     if (r.ok && j.text) insertAtCursor(j.text);
-    else if (j.error) { sendAfterRec = false; alert(j.error); }
+    else if (!r.ok || j.error) { sendAfterRec = false; alert(j.error || '语音识别失败'); }
   } catch (e) {
     if (offline || e?.name === 'TypeError') {
       held = true; heldVoice = blob;

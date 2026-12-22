@@ -1,0 +1,61 @@
+{
+  "catbox": {
+    "logo": "/raw/catbox/web/logo.svg",
+    "repo": "https://github.com/guigulaoshi/catbox",
+    "intro": "猫窝是你的自定义工作台。",
+    "detail": "每段对话都可以是一款软件，有自己的页面、资料和做事方式。你可以随时换 Agent 接着做，也可以加页面、改流程，连猫窝本身都能改。",
+    "actions": [
+      { "label": "旅游猫 TravelCat", "description": "排每日行程、看路线和预订，出门用手机就能翻。", "project": "trip-planner", "template": "trip-planner", "install": "帮我装上旅游模板（{repo}）" },
+      { "label": "CupCat 自媒体", "description": "聊着天剪视频，在一页看各个平台的数据。", "project": "media", "template": "media", "install": "帮我装上自媒体模板（{repo}）" },
+      { "label": "CatMoney 游戏钞", "description": "给孩子做一套自己的玩具钞票，先预览，再双面打印。", "project": "play-money", "prompt": "帮我用 CatMoney 做一套游戏钞，先给我看预览。如果还没装，请先从 {repo} 安装 play-money 技能。" },
+      { "label": "做你自己想做的东西", "description": "开一段空白对话，说说你的想法，让猫窝按你的用法做出来。", "template": "" }
+    ]
+  },
+  "media": {
+    "logo": "/raw/catbox/web/welcome-logos/cupcat.webp",
+    "repo": "https://github.com/guigulaoshi/cupcat",
+    "intro": "从一条视频开始，管好你的自媒体。",
+    "detail": "一条视频开一段剪辑对话。可以写稿、对着提词器录口播，也可以直接说想怎么剪，在时间线上看结果、自己微调。回到这里，在「数据」里对比同一条视频在各平台的表现、看发布日历，也可以翻看直播记录。",
+    "actions": [
+      { "label": "新建剪辑", "template": "vibecut", "child": true, "install": "帮我从 {repo} 装好剪辑模板，再新建一段剪辑对话。" }
+    ]
+  },
+  "vibecut": {
+    "intro": "在这里把一条视频从稿子做到成片。",
+    "actions": [
+      { "label": "写口播稿" },
+      { "label": "开始剪辑" },
+      { "label": "准备发布" }
+    ]
+  },
+  "live": {
+    "intro": "在这里同时向多个平台直播。",
+    "actions": [
+      { "label": "准备开播" },
+      { "label": "查看观众留言" },
+      { "label": "从回放挑片段" }
+    ]
+  },
+  "trip-planner": {
+    "logo": "/raw/catbox/web/welcome-logos/travelcat.webp",
+    "repo": "https://github.com/guigulaoshi/travelcat",
+    "intro": "一趟旅行，一段对话。",
+    "detail": "告诉我去哪、玩几天、和谁一起去。我会把每天的安排和路线地图做进「行程」页面，再把机票、酒店、门票的预订信息和二维码归到一起。行前清单和预算也在这里，出门用手机就能看，临时改计划说一声就行。",
+    "actions": [
+      { "label": "规划行程" },
+      { "label": "整理预订" },
+      { "label": "列行前清单" }
+    ]
+  },
+  "play-money": {
+    "logo": "/raw/catbox/web/welcome-logos/catmoney.webp",
+    "repo": "https://github.com/guigulaoshi/catmoney",
+    "intro": "给孩子做一套自己的游戏钞。",
+    "detail": "选一个银行名字，再挑面额、张数和喜欢的图案。我会排好正反面对齐的 PDF，先给你看单张钞票和整张纸的效果。满意了就用 Letter 纸双面打印，沿裁切线剪开。",
+    "actions": [
+      { "label": "设计一套游戏钞" },
+      { "label": "调整面额和张数" },
+      { "label": "看双面打印预览" }
+    ]
+  }
+}

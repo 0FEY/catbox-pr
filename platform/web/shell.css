@@ -191,14 +191,6 @@ body { display: flex; flex-direction: column; height: 100dvh; }
 .tree .treefail button { padding: 6px 14px; border: 1px solid var(--line); border-radius: 8px; background: none; color: var(--ink); font: inherit; white-space: nowrap; cursor: pointer; }
 .tree .noresult { padding: 14px 18px; color: var(--mute); font-size: 13.5px; white-space: nowrap; }
 .leftfoot .recycle { flex: 1 1 0; min-width: 0; border-top: 0; }
-.leftfoot .recycle + .recycle { border-left: 1px solid var(--line); }
-.recycle[hidden] { display: none; }
-.veiled { position: relative; }
-.veiled[aria-pressed="true"] { background: var(--wash); color: var(--ink); }
-.veiled .vdot { display: none; position: absolute; top: 9px; left: 30px; width: 7px; height: 7px; border-radius: 50%; background: var(--honey, #e0a526); }
-.veiled[data-phase] .vdot { display: block; }
-.node[data-veiled] > .name { opacity: .5; }
-.node[data-veiled] > .name .label { font-style: italic; }
 .addroot:hover { background: var(--wash); color: var(--ink); }
 /* 状态点在行尾一直留着位置：有没有点，分组小字都不挪 */
 .node .dot { width: 8px; height: 8px; flex: none; margin-right: 6px; border-radius: 50%; }
@@ -246,6 +238,7 @@ body { display: flex; flex-direction: column; height: 100dvh; }
 .node .gbadge svg { width: 9px; height: 9px; fill: none; stroke: #fff; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
 .node .gbadge[data-group="draft"] { background: #8a8580; }
 .node .gbadge[data-group="timed"] { background: #d99a1e; }
+.node .gbadge[data-group="publishing"] { background: #9c6816; }
 .node .gbadge[data-group="done"] { background: #3f9a5b; }
 /* 别的分组：行尾一个小字 */
 .node .tag { flex: none; margin-left: auto; padding: 0 5px; border-radius: 4px; background: var(--wash); color: var(--mute); font-size: 11px; line-height: 17px; font-weight: 500; }
@@ -336,6 +329,7 @@ body.full { background: #000; }
 .drefresh.dirty { border-color: var(--honey); background: color-mix(in oklab, var(--honey) 16%, var(--paper)); color: var(--ink); }
 .drefresh.dirty .utext { display: inline; }
 .drefresh.spin svg { animation: mspin .5s ease-out; }
+@keyframes mspin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 /* 放不下时两头淡出：页签栏自己的底色和底线也跟着淡，所以右栏顶上垫一层一样的底色和底线；右边刷新、全屏钮底下那段整段藏掉，滑过去的页签不压在钮上 */
 .right { background: linear-gradient(var(--bar), var(--bar)) 0 0 / 100% calc(var(--head) - 1px) no-repeat, linear-gradient(var(--bar-line), var(--bar-line)) 0 calc(var(--head) - 1px) / 100% 1px no-repeat; }
 .tabs { --fl: 0px; --fr: 0px; --edge: 0px; --tabfade: linear-gradient(to right, transparent 0, #000 var(--fl), #000 calc(100% - var(--edge) - var(--fr)), transparent calc(100% - var(--edge))); -webkit-mask-image: var(--tabfade); mask-image: var(--tabfade); }
@@ -458,7 +452,6 @@ body.full { background: #000; }
   .tabs { padding: 0 10px; }
   .mtop-refresh svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .mtop-refresh.spin svg { animation: mspin .5s ease-out; }
-  @keyframes mspin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
   .mtop-tabs { grid-column: 2; grid-row: 1; display: flex; align-items: center; justify-content: center; gap: clamp(12px, 8vw - 4px, 28px); height: 44px; }
   .mtop-tabs button {
     position: relative;

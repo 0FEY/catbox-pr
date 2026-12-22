@@ -6,7 +6,7 @@
 // 连哪台：runtime 下 release/windows.json（照这台机器，不进 Git）：{ "ssh": "用户@地址", "key": "私钥路径（可省）" }。
 // 没配就跳过（退出码 0，打印「没配」）；连不上、测试挂了退出码 1。
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -56,10 +56,11 @@ $env:CI = 'true'
 $tmp = Join-Path $base "$Name-tmp"
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $tmp | Out-Null
-$env:TEMP = $tmp; $env:TMP = $tmp
+$env:CATBOX_TEST_TMP = $tmp; $env:TMPDIR = $tmp
 $start = Get-Date
+if (!(Get-Command node -ErrorAction SilentlyContinue)) { Write-Output 'NODE NOT FOUND'; exit 1 }
 node (Join-Path $base 'test-export.mjs') $repo
-$rc = $LASTEXITCODE
+$rc = if ($?) { $LASTEXITCODE } else { 1 }
 Set-Location $base
 # Processes the tests started and never stopped: they would keep this SSH session open forever (paths may be written with / or \\). Report, kill the whole tree, count as failed
 $marks = @($repo.ToLower(), $tmp.ToLower())
@@ -81,6 +82,8 @@ export function snapshotBundle(dir, out) {
   const env = { ...process.env, GIT_INDEX_FILE: path.join(tmp, 'index'), GIT_AUTHOR_NAME: 'wincheck', GIT_AUTHOR_EMAIL: 'wincheck@example.invalid', GIT_COMMITTER_NAME: 'wincheck', GIT_COMMITTER_EMAIL: 'wincheck@example.invalid' };
   const g = (...a) => execFileSync('git', ['-C', dir, '-c', 'core.autocrlf=false', ...a], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   try {
+    const origIdx = path.resolve(dir, execFileSync('git', ['-C', dir, 'rev-parse', '--git-path', 'index'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim());
+    if (existsSync(origIdx)) copyFileSync(origIdx, env.GIT_INDEX_FILE);
     g('add', '-A');
     const tree = g('write-tree');
     const commit = g('commit-tree', tree, '-m', 'wincheck');
@@ -110,6 +113,14 @@ export function remote(config) {
     return r.code === 0 && r.text.includes('ready') ? '' : (r.text.trim().split('\n').pop() || `退出码 ${r.code}`);
   };
   return { ssh, ps, scp, hello };
+}
+
+export function windowsTestResult({ code, text }) {
+  if (code === 0) return { ok: true, note: '全过' };
+  const leftover = (text.match(/^LEFTOVER PROCESS/gm) || []).length;
+  if (leftover) return { ok: false, note: `测试漏下 ${leftover} 个进程没收（已收掉，算没过）` };
+  const failed = text.match(/^    挂了：(.+)$/m)?.[1];
+  return { ok: false, note: failed ? `测试失败：${failed}` : `退出码 ${code}` };
 }
 
 // 逐个仓库搬过去测；返回 { skipped } 或 { ok, results: [{ name, ok, note }] }
@@ -143,10 +154,9 @@ async function checkNow(dirs, { config, log }) {
     log(`Windows 实机：${dirs.map(d => path.basename(d)).join('、')} 同时跑`);
     await Promise.all(dirs.map(async d => {
       const name = path.basename(d), t0 = Date.now();
-      const r = await run1(name);
+      const r = await run1(`"${name.replace(/"/g, '\\"')}"`);
       log(`── Windows 实机：${name}（${Math.round((Date.now() - t0) / 1000)} 秒）\n${r.text.trim()}`);
-      const leftover = (r.text.match(/^LEFTOVER PROCESS/gm) || []).length;
-      results.push({ name, ok: r.code === 0, note: r.code === 0 ? '全过' : leftover ? `测试漏下 ${leftover} 个进程没收（已收掉，算没过）` : `退出码 ${r.code}` });
+      results.push({ name, ...windowsTestResult(r) });
     }));
   } finally { rmSync(tmp, { recursive: true, force: true }); }
   return { ok: results.every(r => r.ok), results };

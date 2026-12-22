@@ -5,7 +5,7 @@
 // app/ 的依赖（Electron 和打包器）没装就先 npm install（要下载一百多兆）。应用里记着这份程序在哪、用哪个 node 起服务（Resources/repo.json），程序挪了地方要重新打。
 // --platform 只用来在别的系统上试打（不装、不放快捷方式），打出来的放在 --out。
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -51,7 +51,7 @@ try {
   // 图标：Electron 自己把 web/logo.svg 画成 icon.png（托盘、窗口）和 icon.ico（程序、快捷方式）
   try { execFileSync(electronBin, [path.join(appDir, 'icon-render.mjs'), path.join(plat, 'web', 'logo.svg'), tmp], { stdio: 'pipe', windowsHide: true }); } catch (e) { throw new Error(String(e.stderr || '').split('\n').filter(l => /图标/.test(l)).join('；') || '图标没画出来'); }
   // 程序在哪、用哪个 node 起服务（外壳从开始菜单打开时不一定有终端里的 PATH）；交叉打包不写宿主机路径，免得泄露构建机目录
-  if (!cross) writeFileSync(path.join(tmp, 'repo.json'), JSON.stringify({ dir: [plat], node: process.execPath }));
+  if (!cross) writeFileSync(path.join(tmp, 'repo.json'), JSON.stringify({ dir: [plat], node: process.execPath, quitForUpdate: true }));
   const { packager } = await import(pathToFileURL(path.join(appDir, 'node_modules', '@electron', 'packager', 'dist', 'index.js')).href);
   const [built] = await packager({
     dir: appDir, name: 'CatBox', executableName: 'CatBox', platform: 'win32', arch: 'x64', out: path.join(tmp, 'out'), overwrite: true, prune: true, quiet: true,
@@ -62,21 +62,35 @@ try {
   });
   if (cross) {
     const out = path.resolve(opt('--out') || path.join(plat, '..', 'runtime', 'app-build'));
-    rmSync(path.join(out, 'CatBox'), { recursive: true, force: true });
-    cpSync(built, path.join(out, 'CatBox'), { recursive: true });
-    console.log(path.join(out, 'CatBox', 'CatBox.exe'));
+    const target = path.join(out, 'CatBox');
+    if (existsSync(target) && readdirSync(target).length && !existsSync(path.join(target, 'CatBox.exe'))) {
+      throw new Error(`目标目录 ${target} 已有其他文件（不是旧版 CatBox），为防误删已停止；请换一个 --out 目录`);
+    }
+    rmSync(target, { recursive: true, force: true });
+    cpSync(built, target, { recursive: true });
+    console.log(path.join(target, 'CatBox.exe'));
   } else install(built);
 } catch (e) { say(`桌面外壳没打成：${String(e?.message || e).split('\n')[0]}`); process.exitCode = 1; } finally { rmSync(tmp, { recursive: true, force: true }); }
 
 function install(built) {
   // 装：先把旧的挪开再换上新的；旧的正开着（文件被占）就停下让用户先退出
   const dest = opt('--out') || path.join(process.env.LOCALAPPDATA || path.join(homedir(), 'AppData', 'Local'), 'Programs', 'CatBox');
+  if (existsSync(dest) && readdirSync(dest).length && !existsSync(path.join(dest, 'CatBox.exe'))) {
+    throw new Error(`目标目录 ${dest} 已有其他文件（不是旧版 CatBox），为防误删已停止；请换一个空目录或 CatBox 目录`);
+  }
   const old = `${dest}.old`;
   rmSync(old, { recursive: true, force: true });
+  let moved = false;
   if (existsSync(dest)) {
-    try { renameSync(dest, old); } catch { console.error(`${dest} 里的 CatBox 正开着：先在托盘右键「退出 CatBox」，再跑一遍这条命令`); process.exitCode = 3; return; }
+    try { renameSync(dest, old); moved = true; } catch { console.error(`${dest} 里的 CatBox 正开着：先在托盘右键「退出 CatBox」，再跑一遍这条命令`); process.exitCode = 3; return; }
   }
-  cpSync(built, dest, { recursive: true });
+  try {
+    cpSync(built, dest, { recursive: true });
+  } catch (e) {
+    rmSync(dest, { recursive: true, force: true });
+    if (moved && existsSync(old)) try { renameSync(old, dest); } catch { /* 尽量恢复旧版 */ }
+    throw e;
+  }
   rmSync(old, { recursive: true, force: true });
   const exe = path.join(dest, 'CatBox.exe');
   // 快捷方式：开始菜单和桌面（用户自己的，不要管理员）

@@ -169,16 +169,33 @@ function head(b) {
   return box;
 }
 
-let busy = false, refreshing = false;
+let busy = false, again = false, refreshing = false;
 export async function drawData() {
-  if (busy) return;
+  if (busy) { again = true; return; }
   busy = true;
   if (!$('bk-groups').childElementCount) $('bk-groups').dataset.wait = '1';
   try {
+    do {
+      again = false;
+      await drawDataOnce();
+    } while (again);
+  } finally { busy = false; delete $('bk-groups').dataset.wait; }
+}
+async function drawDataOnce() {
     const [b, d] = await Promise.all([
       fetch('/api/dev/backup-stats').then(r => (r.ok ? r.json() : null)).catch(() => null),
       fetch('/api/dev/backup-local').then(r => r.json()).catch(() => null),
     ]);
+    // 没读到：画过的留着，头一次就说没连上，不当成「还没选」
+    if (!b) {
+      if (!$('bk-head').querySelector('.bk-where')) {
+        const again = el('button', 'pickbtn', '重试'), box = el('div', 'empty load-fail');
+        again.type = 'button'; again.onclick = () => { $('bk-head').replaceChildren(el('div', 'cb-loading inline')); void drawData(); };
+        box.append(el('span', '', '没连上'), ' ', again);
+        $('bk-head').replaceChildren(box);
+      }
+      return;
+    }
     const st = b?.stats, snaps = st?.snapshots || [];
     const kind = b?.target?.kind || 'none', remote = kind === 'drive' || kind === 'folder';
     // 存在哪 + 最近几次跑得怎样 + 重算
@@ -244,5 +261,4 @@ export async function drawData() {
     if (arch.length) groups.push(group('聊天记录', arch.map(a => ({ name: a.name, user: true, size: a.size, meta: `${a.months} 个月` }))));
     if (proj.length) groups.push(group('对话里的文件', proj.map(p => ({ name: p.name, user: true, size: p.size, self: p.self, parts: (p.parts || []).map(x => ({ name: x.path, size: x.size, user: true })) }))));
     $('bk-groups').replaceChildren(...groups);
-  } finally { busy = false; delete $('bk-groups').dataset.wait; }
 }

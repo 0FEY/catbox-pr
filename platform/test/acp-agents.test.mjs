@@ -86,6 +86,33 @@ test('装了但还拿不到模型清单的 Agent（新装还没跑过的 Codex�
 });
 
 const FAKE = [{ id: 'a1', bin: 'fake-a1', acp: ['acp'] }, { id: 'a2', bin: 'fake-a2', acp: ['acp'] }];
+test('查不到 Antigravity 模型时，选单保留上次用的模型和强度', async () => {
+  const { createSwitch } = await import('../lib/agent/switch.mjs');
+  const store = { read: async () => ({ current: 'claude', tune: { antigravity: { model: 'gemini-x-medium' } } }) };
+  const agents = createAgents({ store, has: a => ['agy', 'claude'].includes(a.bin), models: async () => ({}) });
+  const sw = createSwitch({ agents, chat: {} });
+  assert.deepEqual((await sw.catalog()).filter(m => m.agent === 'antigravity'), [
+    { agent: 'antigravity', group: 'Antigravity', model: 'gemini-x', name: 'gemini-x', efforts: ['medium'] },
+  ]);
+  const forChat = async model => (await sw.catalog({ keep: { agent: 'antigravity', model, effort: 'high' } }))
+    .filter(m => m.agent === 'antigravity').map(m => [m.model, m.efforts]);
+  assert.deepEqual(await forChat('gemini-y'), [['gemini-y', ['high']], ['gemini-x', ['medium']]]);
+  assert.deepEqual(await forChat('gemini-x'), [['gemini-x', ['high', 'medium']]]);
+});
+
+test('探测暂时失败时继续提供上次的模型和可选强度，恢复后采用新清单', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const model = { id: 'gemini-x', name: 'Gemini X', efforts: ['medium', 'high'] };
+  const next = { id: 'gemini-y', name: 'Gemini Y', efforts: ['high'] };
+  const results = [{ antigravity: [model] }, {}, { antigravity: [next] }, { antigravity: [] }];
+  const agents = createAgents({ models: async () => results.shift() });
+  for (const expected of [[model], [model], [next], []]) {
+    assert.deepEqual((await agents.choices('antigravity')).models, expected);
+    now += 11 * 60000;
+  }
+});
+
 test('没装的 ACP Agent 给空模型清单（不去起它），装了的问它', async () => {
   const asked = [];
   const got = await findModels({ codexCache: '/nonexistent', agy: '/nonexistent-agy', acp: FAKE, has: bin => bin === FAKE[0].bin, askAcp: async a => { asked.push(a.id); return [{ id: 'm1', name: 'M1', efforts: [] }]; } });

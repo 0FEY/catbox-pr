@@ -17,13 +17,13 @@ const CASES = [
   ['15 7 1 * *', '每月 1 日 07:15', 'Monthly on day 1 at 07:15'],
 ];
 
+const browser = await openBrowser();
+test.after(() => browser?.close());
 test('定时时间写成话：工作日、周末、一周几天、每月几号', () => {
   for (const [w, zh] of CASES) assert.equal(whenText(w), zh, w);
   assert.equal(whenText('0 9 * 3 *'), '0 9 * 3 *', '认不出的照原样');
 });
 
-const browser = await openBrowser();
-test.after(() => browser?.close());
 test('定时时间英文：跟着界面语言换', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
   const page = await browser.newPage();
   try {

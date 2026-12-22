@@ -191,9 +191,18 @@ test('手机上 Agent 回了一张列很多的表：每格不挤成一个字一�
   } finally { await page.close(); srv.close(); }
 });
 
-test('Agent 回话里的本机图片、文件路径带空格、括号（截屏文件名、「xx (2).png」）：照样显示成图、点得开', { timeout: 60000, skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
-  const want = ['/tmp/my pics/Screen Shot 2026-01-02 at 10.00.00.png', '/tmp/shot (2).png', '/tmp/plain.png'];
-  const text = want.map((p, i) => `图${i}：![图${i}](${p})`).join('\n\n') + '\n\n文件：[报告](/tmp/my docs/年度 报告.pdf)\n\n```\n![别动](/tmp/a b.png)\n```';
+test('Agent 回话里的本机图片、文件路径带空格、括号或使用 file URL 编码：照样显示成图、点得开', { timeout: 60000, skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+  const plain = ['/tmp/my pics/Screen Shot 2026-01-02 at 10.00.00.png', '/tmp/shot (2).png', '/tmp/literal%20.png'];
+  const image = '/tmp/封面 表%20.png', windows = 'C:/测试/图片.png';
+  const uri = path => 'file://' + (path.startsWith('/') ? '' : '/') + encodeURI(path);
+  const text = [
+    ...plain.map((p, i) => `图${i}：![图${i}](${p})`),
+    `[封面](${uri(image)}) · 3:4 封面：[另一张](/tmp/另一张.png)`,
+    `![图片](${uri(windows)})`,
+    '`' + uri(image) + '`',
+    '文件：[报告](/tmp/my docs/年度 报告.pdf)',
+    '```\n![别动](/tmp/a b.png)\n```',
+  ].join('\n\n');
   const srv = await chatPageServer(async (req, res, p) => {
     if (p === '/api/chat/list') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ chats: [{ id: 'x', name: 'x' }] })); }
     if (p === '/term/api/open') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end('{"kind":"chat"}'); }
@@ -205,7 +214,7 @@ test('Agent 回话里的本机图片、文件路径带空格、括号（截屏�
     await page.goto(`${srv.base}/term/chat?id=x`);
     await page.waitForSelector('.ai img.pic');
     const got = await page.$$eval('.ai img.pic', x => x.map(i => new URL(i.src).searchParams.get('path')));
-    assert.deepEqual(got, want, '三张都成了图，路径原样');
+    assert.deepEqual(got, [...plain, image, '/tmp/另一张.png', windows, image], 'file URL 解码一次，普通路径保留原样');
     assert.equal(await page.$eval('.ai a.filelink', a => a.dataset.file), '/tmp/my docs/年度 报告.pdf', '带空格的文件链接点得开');
     assert.match(await page.$eval('.ai pre', e => e.textContent), /!\[别动\]\(\/tmp\/a b\.png\)/, '代码块里的原样不动');
   } finally { await page.close(); srv.close(); }

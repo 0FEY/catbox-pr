@@ -8,6 +8,7 @@
 // 万一通知丢了，每 10 分钟再对一遍。
 import { readFile } from 'node:fs/promises';
 import { writeText } from '../lib/agent/jsonfile.mjs';
+const MISS_MS = 60e3, MISS_MAX = 30 * 60e3;
 const RETRY_MS = 30 * 60e3;   // 不知道几点恢复：先等半小时试一次
 const RETRY_MAX = 8 * 3600e3; // 一直没恢复：间隔翻倍，最长这么久
 const TRIED_MS = 10 * 60e3;   // 试了以后这么久之内又撞上额度，算「试了还没恢复」
@@ -17,7 +18,7 @@ const split = k => { const i = k.lastIndexOf('|'); return i > 0 ? [k.slice(0, i)
 const sleep = ms => new Promise(r => setTimeout(r, ms).unref?.());
 const KEEP_MS = 7 * 86400e3;  // 处理过的记号留一周，免得重启后同一次停下又处理一回
 
-export function createLimits({ chat, agents, switcher, store, file = '', every = 10 * 60e3, after = AFTER_MS, now = Date.now, log = line => console.error(line) }) {
+export function createLimits({ chat, agents, switcher, store, file = '', every = 10 * 60e3, after = AFTER_MS, now = Date.now, log = line => console.error(line), alerts = null, gap = 3000 }) {
   // id → { at: 处理过的那次 limit.at, due: 几点接着做（0 = 不用等）, resetAt: 已知的恢复时间, tries: 不知道几点恢复时连着试了几回, poked: 上回去试的时间 }
   const handled = new Map();
   const timers = new Map();    // id → 等恢复的定时器
@@ -27,14 +28,14 @@ export function createLimits({ chat, agents, switcher, store, file = '', every =
     if (!file) return;
     let j = {};
     try { j = JSON.parse(await readFile(file, 'utf8').catch(() => '{}') || '{}'); } catch { j = {}; }
-    for (const [id, v] of Object.entries(j && typeof j === 'object' ? j : {})) if (v && Number(v.at) && now() - v.at < KEEP_MS) handled.set(id, { at: Number(v.at), due: Number(v.due) || 0, resetAt: Number(v.resetAt) || 0, tries: Number(v.tries) || 0, poked: Number(v.poked) || 0 });
+    for (const [id, v] of Object.entries(j && typeof j === 'object' ? j : {})) if (v && Number(v.at) && now() - v.at < KEEP_MS) handled.set(id, { at: Number(v.at), due: Number(v.due) || 0, resetAt: Number(v.resetAt) || 0, tries: Number(v.tries) || 0, poked: Number(v.poked) || 0, miss: Number(v.miss) || 0, text: String(v.text || '') });
   })().catch(() => { loaded = null; }));
   const save = () => {
     if (!file) return saving;
     saving = saving.then(() => writeText(file, JSON.stringify(Object.fromEntries(handled)), { mode: 0o644 })).catch(e => log(`额度：记号写不进去：${e.message || e}`));
     return saving;
   };
-  const mark = (id, at, due = 0, more = {}) => { const prev = handled.get(id); handled.set(id, { resetAt: 0, tries: 0, poked: 0, ...(prev?.at === at ? prev : {}), ...more, at, due }); return save(); };
+  const mark = (id, at, due = 0, more = {}) => { const prev = handled.get(id); handled.set(id, { resetAt: 0, tries: 0, poked: 0, miss: 0, text: '', ...(prev?.at === at ? prev : {}), ...more, at, due }); return save(); };
 
   async function sessions() {
     const r = await chat.term('sessions').catch(() => null);
@@ -47,7 +48,7 @@ export function createLimits({ chat, agents, switcher, store, file = '', every =
       await chat.ensure(id).catch(() => null);
       const r = await chat.term('agent/send', { method: 'POST', id, body: { text } }).catch(() => null);
       if (r?.ok) return true;
-      await sleep(3000);
+      await sleep(gap);
     }
     log(`额度：${id} 发不出去`);
     return false;
@@ -67,16 +68,23 @@ export function createLimits({ chat, agents, switcher, store, file = '', every =
       // 对话服务重启过、这一条还没开：先开起来，它会带回落盘的额度记号
       await chat.ensure(id).catch(() => null);
       const s = (await sessions()).find(x => x.id === id);
-      const known = (handled.get(id)?.resetAt || 0) > 0;
-      await mark(id, at, 0, { poked: now() });
+      const had = handled.get(id) || {}, known = (had.resetAt || 0) > 0;
       // 期间你自己说过话、或者已经接着在干：不用再催
-      if (s && (!s.limit || s.limit.at !== at || s.phase === 'run')) return;
+      if (s && (!s.limit || s.limit.at !== at || s.phase === 'run')) { await mark(id, at, 0, { poked: now() }); return; }
       log(`额度：${id} 到点了，接着做`);
-      // 不知道几点恢复的只是去试一下，不说「恢复了」
-      await say(id, known ? '额度应该恢复了，接着刚才没做完的事继续做。' : '试一下额度恢复了没有：恢复了就接着刚才没做完的事继续做。');
+      // 不知道几点恢复的只是去试一下，不说「恢复了」；发出去了才算完，没发出去的隔一阵再来
+      if (await say(id, had.text || (known ? '额度应该恢复了，接着刚才没做完的事继续做。' : '试一下额度恢复了没有：恢复了就接着刚才没做完的事继续做。'))) await mark(id, at, 0, { poked: now(), miss: 0, text: '' });
+      else await again(id, at);
     }, Math.max(0, due - now()));
     t.unref?.();
     timers.set(id, t);
+  }
+  // 没发出去：1 分钟后再来，每次翻倍，最多隔半小时；连着几次都不行就报给用户，照样接着试
+  async function again(id, at, text = handled.get(id)?.text || '') {
+    const miss = (handled.get(id)?.miss || 0) + 1, due = now() + Math.min(MISS_MAX, MISS_MS * 2 ** (miss - 1));
+    await mark(id, at, due, { miss, text });
+    if (miss === 3) await alerts?.report({ key: `limit:${id}:${at}`, to: id, title: '额度恢复了但没接上', text: `⚠️ 额度到点了，但「${id}」一直打不开或发不进去（可能正开在 Claude 应用里），刚才没做完的事还停着。平台会接着试；也可以自己打开那段对话说一声「接着做」。` }).catch(() => {});
+    arm(id, at, due);
   }
   // prev：这段对话上一次停下的记号（处理新的一次之前取）
   async function waitFor(id, at, resetAt, prev = null) {
@@ -108,7 +116,8 @@ export function createLimits({ chat, agents, switcher, store, file = '', every =
           if (!r?.ok) await switcher.retune(id, { model: entry.model, effort });
         } else await switcher.move(id, entry.agent);
       } catch (e) { log(`额度：${id} 换 ${key} 没换成：${e.message || e}`); continue; }
-      await say(id, `${from ? `${from.group} ${from.name}` : '刚才的模型'}额度用完了，换成 ${label} 接着做刚才没做完的事。`);
+      const text = `${from ? `${from.group} ${from.name}` : '刚才的模型'}额度用完了，换成 ${label} 接着做刚才没做完的事。`;
+      if (!(await say(id, text))) await again(id, at, text);
       return;
     }
     log(`额度：${id} 备用模型都没额度，等恢复`);

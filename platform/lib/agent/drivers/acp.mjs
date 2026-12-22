@@ -36,7 +36,7 @@ export function parseAcpReset(raw, now = Date.now()) {
     const t = Date.parse(`${at[1]}T${h.padStart(2, '0')}:${m}:${sec}${at[3]}${at[4].padStart(2, '0')}:${at[5] || '00'}`);
     if (t > now) return t;
   }
-  const dur = /(?:quotaResetDelay["']?\s*[:=]\s*["']?|(?:try again |resets? )?(?:after|in)\s+)(?=\d)(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/i.exec(s);
+  const dur = /(?:quotaResetDelay["']?\s*[:=]\s*["']?|(?:try again |resets? )?(?:after|in)\s+)(?=\d)(?:(\d+)\s*h(?![a-z]))?\s*(?:(\d+)\s*m(?![a-z]))?\s*(?:(\d+)\s*s(?![a-z]))?/i.exec(s);
   if (dur && (dur[1] || dur[2] || dur[3])) {
     const ms = ((Number(dur[1] || 0) * 3600) + (Number(dur[2] || 0) * 60) + Number(dur[3] || 0)) * 1000;
     if (ms > 0) return now + ms;
@@ -48,7 +48,7 @@ export function parseAcpReset(raw, now = Date.now()) {
 // tune：怎么换模型强度——'level' 是 agy 那种模型名拼档位（gemini-4-neon-high）用 session/set_model；
 // 'config' 是 ACP 的配置项（session/set_config_option：model 一项，强度是 thought_level / effort 一类），没有配置项的退回 session/set_model
 export const ACP_BG_DEFAULTS = { bgQuietMs: 5000, bgThinkMs: 90000, bgToolMs: 300000 };
-export function createAcpDriver({ cwd, resume = '', last = false, model, effort, notes = '', bin, args = [], env, tune = 'level', bgQuietMs = ACP_BG_DEFAULTS.bgQuietMs, bgThinkMs = ACP_BG_DEFAULTS.bgThinkMs, bgToolMs = ACP_BG_DEFAULTS.bgToolMs, loadDrainMs = 200, loadDrainMaxMs = 5000 } = {}, emit) {
+export function createAcpDriver({ cwd, resume = '', last = false, model, effort, notes = '', bin, args = [], env, tune = 'level', askBeforeAct = false, bgQuietMs = ACP_BG_DEFAULTS.bgQuietMs, bgThinkMs = ACP_BG_DEFAULTS.bgThinkMs, bgToolMs = ACP_BG_DEFAULTS.bgToolMs, loadDrainMs = 200, loadDrainMaxMs = 5000 } = {}, emit) {
   const asks = new Map(), seen = new Set();
   let options = [];
   const keep = got => { if (Array.isArray(got?.configOptions)) options = got.configOptions; };
@@ -69,7 +69,7 @@ export function createAcpDriver({ cwd, resume = '', last = false, model, effort,
   };
 
   const clearBg = () => { if (bgTimer) { clearTimeout(bgTimer); bgTimer = null; } };
-  const finishBg = () => { clearBg(); if (!bgTurn) return; bgTurn = false; if (pendingTune) void flushTune(); emit({ t: 'turn', phase: 'done' }); };
+  const finishBg = () => { clearBg(); if (!bgTurn || asks.size) return; bgTurn = false; if (pendingTune) void flushTune(); emit({ t: 'turn', phase: 'done' }); };
   // 后台任务/子 Agent/定时到期把 agy 叫醒时，没有新的 session/prompt 调用，也会主动推 session/update：
   // 只要这次进程已经发过话（everPrompted，排除 session/load 后的迟到历史重放），就把这轮唤醒标成 run（左栏和中栏都显示忙碌），静下来再收尾成 done
   const touchBg = kind => {
@@ -125,6 +125,7 @@ export function createAcpDriver({ cwd, resume = '', last = false, model, effort,
     // 认不出的请求：不悄悄回错，原文做成卡片给你看，你选允许还是拒绝
     if (method !== 'session/request_permission') {
       const id = `acp-${rid}`;
+      clearBg();
       emit({ t: 'log', text: `认不出的请求 ${method}，交给你` });
       return new Promise(resolve => {
         asks.set(id, { resolve, strange: true });
@@ -132,9 +133,10 @@ export function createAcpDriver({ cwd, resume = '', last = false, model, effort,
       }).then(v => { if (v instanceof Error) throw v; return v; });
     }
     const id = `acp-${rid}`, options = (p.options || []).map(o => ({ id: String(o.optionId), label: String(o.name || o.optionId), kind: o.kind }));
-    // 不替 Agent 问权限：有「一直允许」选它，没有就「允许这次」，一律自动放行
-    const yes = options.find(o => o.kind === 'allow_always') || options.find(o => o.kind === 'allow_once') || options.find(o => /^allow/i.test(o.kind || o.id));
+    // 默认不替 Agent 问权限：有「一直允许」选它，没有就「允许这次」，自动放行；勾了「每步先问」的交给用户
+    const yes = !askBeforeAct && (options.find(o => o.kind === 'allow_always') || options.find(o => o.kind === 'allow_once') || options.find(o => /^allow/i.test(o.kind || o.id)));
     if (yes) { emit({ t: 'tool', label: cut(p.toolCall?.title || '工具', 40) }); return { outcome: { outcome: 'selected', optionId: yes.id } }; }
+    clearBg();
     return new Promise(resolve => {
       asks.set(id, { resolve, options });
       emit({ t: 'ask', ask: { id, kind: 'permission', title: cut(p.toolCall?.title || '要权限', 60), options } });
@@ -195,6 +197,7 @@ export function createAcpDriver({ cwd, resume = '', last = false, model, effort,
     async history() { return history; },
     send(text) {
       clearBg(); bgTurn = false;
+      if (pendingTune) void flushTune();
       aiKey++;
       everPrompted = true;
       prompting = true;
@@ -215,9 +218,10 @@ export function createAcpDriver({ cwd, resume = '', last = false, model, effort,
       const got = asks.get(id);
       if (!got) return false;
       asks.delete(id);
-      if (got.strange) { got.resolve(reply.option === 'allow' ? {} : new Error('用户拒绝了')); emit({ t: 'asked', id }); return true; }
+      if (got.strange) { got.resolve(reply.option === 'allow' ? {} : new Error('用户拒绝了')); emit({ t: 'asked', id }); if (!prompting && bgTurn && !asks.size) touchBg('think'); return true; }
       got.resolve(got.options.some(o => o.id === reply.option) ? { outcome: { outcome: 'selected', optionId: reply.option } } : { outcome: { outcome: 'cancelled' } });
       emit({ t: 'asked', id });
+      if (!prompting && bgTurn && !asks.size) touchBg('think');
       return true;
     },
     // 换模型强度：空闲时当场跟它说，正在干活时等这一轮结束后再生效，不打断当前回复

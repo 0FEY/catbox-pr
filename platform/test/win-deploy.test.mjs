@@ -17,7 +17,7 @@ test('导出的四个仓库各装在那台的哪里', () => {
 
 test('换代码：没装的跳过，有本地改动先存补丁再换，外壳跟上次打包成功的比', () => {
   assert.match(UPDATE, /NOT INSTALLED/);
-  assert.match(UPDATE, /status --porcelain --untracked-files=no[\s\S]*diff HEAD --output=[\s\S]*reset -q --hard FETCH_HEAD/, '先存补丁再换');
+  assert.match(UPDATE, /status --porcelain --untracked-files=no[\s\S]*diff --binary HEAD --output=[\s\S]*reset -q --hard FETCH_HEAD/, '先存补丁再换');
   assert.match(UPDATE, /app-built\.txt[\s\S]*APP CHANGED/);
   assert.match(UPDATE, /chat-agents-migrate\.mjs --write/, '照 INSTALL 的升级步骤迁移');
   assert.match(UPDATE, /install\.mjs/, 'CupCat 重跑安装');
@@ -25,9 +25,21 @@ test('换代码：没装的跳过，有本地改动先存补丁再换，外壳�
 
 test('重启：等对话空下来，外壳变了退出、打包、原来开着的再打开，打包成了才记下', () => {
   assert.match(RESTART, /start\.mjs all --wait/);
-  assert.match(RESTART, /Stop-Process[\s\S]*build-app\.mjs[\s\S]*if \(\$rc -eq 0\)[^\n]*app-built\.txt[\s\S]*if \(\$wasOpen/);
+  assert.match(RESTART, /\$_\.SessionId -eq \$session -and \$_\.Path -eq \$exe/);
+  assert.match(RESTART, /\$packed\.quitForUpdate[\s\S]*'--quit-for-update'[\s\S]*Wait-Process[\s\S]*'APP STILL OPEN'[\s\S]*\$rc = 4/);
+  assert.match(RESTART, /if \(\$rc -eq 0\) \{\s*node .*build-app\.mjs[\s\S]*if \(\$rc -eq 0\)[^\n]*app-built\.txt[\s\S]*if \(\$wasOpen/);
+  assert.doesNotMatch(RESTART, /Stop-Process/);
   assert.match(RESTART, /Out-File -FilePath \$log -Encoding utf8/, '日志按 UTF-8 写（*> 写出来是 UTF-16）');
   assert.doesNotMatch(RESTART, /\*>\s*\$log/);
+});
+
+test('部署的退出指令经已运行的外壳处理，由正常退出流程通知看门狗', () => {
+  const app = readFileSync(path.resolve(import.meta.dirname, '..', 'app', 'main.mjs'), 'utf8');
+  const build = readFileSync(path.resolve(import.meta.dirname, '..', 'scripts', 'build-app.mjs'), 'utf8');
+  assert.match(build, /'repo\.json'[^\n]*quitForUpdate: true/);
+  assert.match(app, /process\.argv\.includes\('--quit-for-update'\)[\s\S]*requestSingleInstanceLock\(\{ quitForUpdate \}\) \|\| quitForUpdate/);
+  assert.match(app, /'second-instance'[\s\S]*data\?\.quitForUpdate !== true[\s\S]*quitOk = true;\s*stopLocalOnQuit = false;\s*app\.quit\(\)/);
+  assert.match(app, /'before-quit'[\s\S]*stopWatchdog\(\)/);
 });
 
 test('推送档测过之后接着换那台装着的', () => {

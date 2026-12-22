@@ -23,7 +23,10 @@
       <section class="pref"><h2>语言</h2><div id="langs" class="pills" role="radiogroup" aria-label="语言"><div class="cb-loading"></div></div></section>
       <section class="pref"><h2>存储</h2><div class="storerow"><b id="storage-size" class="storesize" translate="no"></b><button id="storage-open" type="button" class="pickbtn">查看</button></div></section>
     </div>
-    <section id="sec-relaunch" hidden><h2>重启</h2><div class="storerow"><span class="mute" id="relaunch-hint">退出猫窝再自动打开，服务全部重起</span><button id="relaunch" type="button" class="pickbtn">重启猫窝</button></div><div class="storerow" id="relaunch-svc-row" hidden><span class="mute">电脑上的猫窝服务全部停掉再起来，App 不动</span><button id="relaunch-svc" type="button" class="pickbtn">重启服务</button></div></section>
+    <section id="sec-relaunch" class="storerow" aria-label="重启" hidden>
+      <button id="relaunch" type="button" class="pickbtn" title="让电脑上的猫窝 App 退出再自动打开，服务全部重起">重启猫</button>
+      <button id="relaunch-svc" type="button" class="pickbtn" title="电脑上的猫窝服务全部停掉再起来，App 不动">重启服务</button>
+    </section>
     <section id="sec-webdebug" hidden><h2>WebView 调试</h2><label class="winauto"><input id="webdebug" type="checkbox"><span>开启</span></label></section>
   </div>
   <div id="pane-agent" class="pane" hidden>

@@ -19,7 +19,10 @@ const api = async (path, body, { timeout = 0 } = {}) => {
   try { r = await fetch(path, { ...(body ? { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify(body) } : {}), ...(timeout ? { signal: AbortSignal.timeout(timeout) } : {}) }); }
   // 连不上（主服务在重启、网断了）不算出错：外壳自己会等它回来，不记进错误日志
   catch (e) { if (path !== '/api/dev/logs/report' && !lost(e)) reportUiError('请求失败', e, path); throw lost(e) ? new Error('没连上，稍后再试') : e; }
-  const j = await r.json().catch(() => ({}));
+  const j = await r.json().catch(e => {
+    if (lost(e) || e?.name === 'AbortError') throw new Error('没连上，稍后再试');
+    return {};
+  });
   if (!r.ok) { const e = new Error(j.error || `出错了（${r.status}）`); if (path !== '/api/dev/logs/report') reportUiError('请求失败', e, `${path} · HTTP ${r.status}`); throw e; }
   return j;
 };
@@ -34,7 +37,7 @@ if (typeof EventSource !== 'undefined') {
   // 连接断过又连上：中间漏掉的事件不会补发，左栏马上对一次
   let esOpened = false;
   es.addEventListener('open', () => { if (esOpened && booted) void loadTree(); esOpened = true; });
-  for (const topic of ['schedules', 'procs', 'devices', 'skills', 'usage', 'tree', 'todos', 'tests', 'commits', 'inventory', 'logs', 'connections', 'context', 'tools', 'theme', 'relaunch']) {
+  for (const topic of ['schedules', 'procs', 'devices', 'skills', 'usage', 'agent-update', 'maintenance', 'tree', 'todos', 'tests', 'commits', 'inventory', 'logs', 'connections', 'context', 'tools', 'theme', 'relaunch']) {
     es.addEventListener(topic, e => {
       let d = {};
       try { d = JSON.parse(e.data || '{}'); } catch { /* 忽略 */ }
@@ -92,9 +95,7 @@ const sayAlert = msg => notice(msg, false);
 const sayConfirm = (msg, opt) => notice(msg, true, opt);
 // 设置里的重启：「重启猫窝」让电脑上的猫窝 App 退出、停掉服务再自动打开——在 Mac 外壳里直接做，手机、浏览器里经服务通知电脑上开着的外壳（relaunch 事件）；
 // 「重启服务」只让电脑把服务全部停掉再起来，App 不动。都先问一声
-window.catboxCanRelaunch = () => true;
 const ownRelaunch = () => typeof window.catbox?.relaunch === 'function';
-window.catboxRelaunchKind = () => (ownRelaunch() ? 'app' : 'remote');
 window.catboxRelaunch = async (what = 'app') => {
   if (what === 'app' && ownRelaunch()) {
     if (!(await sayConfirm('重启猫窝？会先退出、停掉本机服务，再自动打开；正在干活的对话会被打断，打开后接着做。'))) return false;
@@ -206,22 +207,19 @@ const phaseOf = n => {
   return '';
 };
 const byId = id => nodes.find(n => n.id === id);
-// 隐藏的对话（自己或上级点过「隐藏」）：左栏平时不显示，点底下「已隐藏」才淡淡地露出来；目录、记录都不动
-let showVeiled = false;
-const veiled = n => { for (let p = n; p; p = byId(p.parent)) if (p.hidden) return true; return false; };
 // 收起的对话下面藏着的子孙在忙：只让个数胶囊动，这一行自己的名字和底色不动（那是留给它自己忙的）。前台在干活 = 胶囊底色流光，只后台忙 = 数字黄色轻轻起伏
 const updateKidCount = (cnt, id, count) => {
   if (!cnt.firstElementChild) cnt.append(el('span'));
   cnt.firstElementChild.textContent = String(count);
-  const under = nodes.filter(k => k.id.startsWith(`${id}.`) && (showVeiled || !veiled(k)));
+  const under = nodes.filter(k => k.id.startsWith(`${id}.`));
   const busy = [];
   if (under.some(k => k.phase === 'run')) busy.push('run');
   if (under.some(k => k.bg)) busy.push('bg');
   if (busy.length) cnt.dataset.kids = busy.join(' '); else delete cnt.dataset.kids;
 };
-const kidsOf = id => nodes.filter(n => n.parent === id && (showVeiled || !veiled(n)));
+const kidsOf = id => nodes.filter(n => n.parent === id);
 
-// 左栏最底下的搜索：只留名字对得上的对话和它们的上级（收起的也展开），隐藏的也搜得到（淡淡地）；不分大小写、全角半角
+// 左栏搜索列出名字匹配的对话和上级，搜索时展开折叠的分支，不分大小写和全角半角。
 let treeQ = '';
 const foldQ = s => String(s || '').normalize('NFKC').toLowerCase();
 function searchHits() {
@@ -268,7 +266,7 @@ function drawTree() {
     if (homeKids && homeShut) { if (!cnt) { cnt = el('span', 'count'); top.querySelector('.hname').after(cnt); } updateKidCount(cnt, 'catbox', homeKids); } else cnt?.remove();
     if (homeKids) top.setAttribute('aria-expanded', String(!homeShut)); else top.removeAttribute('aria-expanded');
     if (!nextPhase && homeShut) {
-      const under = nodes.filter(k => k.id.startsWith('catbox.') && (showVeiled || !veiled(k))).map(phaseOf);
+      const under = nodes.filter(k => k.id.startsWith('catbox.')).map(phaseOf);
       const p = under.includes('ask') ? 'ask' : under.includes('done') ? 'done' : '';
       if (p) top.dataset.phase = p;
     }
@@ -290,14 +288,12 @@ function drawTree() {
   }
   for (const n of nodes) {
     if (hidden(n) || n.id === 'catbox') continue;
-    const veil = veiled(n);
-    if (veil && !showVeiled && !hits) continue;
     const row = el('div', 'node');
-    if (veil) row.dataset.veiled = '1'; row.style.setProperty('--d', n.depth); row.dataset.depth = n.depth; row.dataset.id = n.id;
+    row.style.setProperty('--d', n.depth); row.dataset.depth = n.depth; row.dataset.id = n.id;
     let p = phaseOf(n);
     // 收起的父项目：下面有子项目在等回答或刚干完没看，父项目这一行替它亮黄点
     if (!p && closed.has(n.id)) {
-      const under = nodes.filter(k => k.id.startsWith(`${n.id}.`) && (showVeiled || !veiled(k))).map(phaseOf);
+      const under = nodes.filter(k => k.id.startsWith(`${n.id}.`)).map(phaseOf);
       p = under.includes('ask') ? 'ask' : under.includes('done') ? 'done' : '';
     }
     if (p) row.dataset.phase = p;
@@ -356,15 +352,7 @@ function drawTree() {
   // 最底下一行：加一个最上层的对话（搜的时候换成「没有对上的对话」或什么都不放）
   if (hits && !hits.size) box.append(el('div', 'noresult', '没有对上的对话'));
   if (!hits) { const add = el('button', 'addroot', '+ 新对话'); add.type = 'button'; add.onclick = () => addChat(''); box.append(add); }
-  // 「归档」旁边的「已隐藏」：有隐藏的对话才出现，带个数；藏着的有在等回答或干完没看的，替它们亮黄点
-  const vb = $('veiled'), vk = nodes.filter(n => n.hidden).length;
-  if (!vk) showVeiled = false;
-  vb.hidden = !vk;
-  $('veiled-n').textContent = String(vk);
-  vb.setAttribute('aria-pressed', String(showVeiled));
   syncDots();
-  // 左栏最底下固定的「归档」：归档的对话，能恢复；本地还有的才算进个数
-  fetch('/api/trash').then(r => r.json()).then(j => { const k = (j?.items || []).filter(x => !x.gone).length, c = $('recycle-n'); if (c) { c.hidden = !k; c.textContent = String(k); } }, () => {});
   box.scrollTop = at;
   glowChars();
 }
@@ -648,12 +636,20 @@ function treeFailed() {
   tip.append(el('span', '', '没取到对话列表'), again);
   box.replaceChildren(tip);
 }
+// 左栏最底下固定的「归档」：归档的对话，能恢复；本地还有的才算进个数（跟着左栏取，重画、搜索时不重问）
+const countArchived = () => fetch('/api/trash').then(r => (r.ok ? r.json() : null)).then(j => { const k = (j?.items || []).filter(x => !x.gone).length, c = $('recycle-n'); if (j && c) { c.hidden = !k; c.textContent = String(k); } }, () => {});
+let treeRetry = 0;
 async function loadTreeOnce() {
   // 一次只取一份：这份要是一直挂着不回（手机网络半断），后面的刷新全被挡住、左栏就再也不动了，所以到点不回就放掉，下一轮再取
   const j = await api('/api/tree', undefined, { timeout: 15000 }).catch(() => null);
   // 没取到，或回到一半断了（读出来不是完整的一份）：取到过的留着上一份；一次都没取到的说一声、给个重试，不留一片空白
   // 有过一份的：过 5 秒自己再取（这一份被放掉时它吃掉的那次变动，不用等 30 秒一次的兜底）
-  if (!Array.isArray(j?.nodes)) { if (!nodes.length) treeFailed(); else setTimeout(() => { if (!document.hidden) void loadTree(); }, 5000); return; }
+  if (!Array.isArray(j?.nodes)) {
+    if (!nodes.length) treeFailed();
+    else if (!treeRetry) treeRetry = setTimeout(() => { treeRetry = 0; if (!document.hidden) void loadTree(); }, 5000);
+    return;
+  }
+  clearTimeout(treeRetry); treeRetry = 0;
   if (j.stamp && built && j.stamp !== built) markUpdateReady(true);
   if (j.stamp && !built) built = j.stamp;
   if (j.chatStamp) { if (chatBuilt && j.chatStamp !== chatBuilt) for (const f of talks.values()) f.dataset.stale = '1'; chatBuilt = j.chatStamp; }
@@ -661,6 +657,7 @@ async function loadTreeOnce() {
   const prevPick = pick, prevParent = byId(pick)?.parent || '', wasGone = !!byId(pick)?.missing;
   const before = JSON.stringify(nodes), tabsBefore = JSON.stringify(byId(pick)?.tabs || byId(pick)?.ui || []);
   nodes = j.nodes; home = j.home || ''; chatsDir = j.chats || '';
+  void countArchived();
   forgetGone();
   if (booted && takeWantPick()) { drawTree(); revealPick(); return; }
   // 试用版：「平台」旁边挂上「试用版」、左栏打斜纹，和正式版一眼分得开
@@ -678,8 +675,6 @@ async function loadTreeOnce() {
   }
   // 开着的这段文件夹没了（移动硬盘拔了）或又回来了：中栏跟着换
   if (booted && byId(pick) && !!byId(pick).missing !== wasGone) { drawTree(); choose(pick); return; }
-  // 改了名（这台或别的设备改的）：开着的对话页欢迎卡跟着换
-  for (const [id, f] of talks) { const n = byId(id); if (n?.name && f.dataset.name !== n.name) { f.contentWindow?.postMessage({ catbox: 'name', name: n.name }, '*'); f.dataset.name = n.name; } }
   const cur = byId(pick);
   if (cur?.phase === 'done' && cur.doneAt && !document.hidden) markSeen(pick, cur.doneAt);
   for (const n of nodes) {
@@ -717,7 +712,7 @@ const baseOf = (parentId, tplId = '', tpls = []) => {
   const useSub = p.suggests?.length ? p.suggests.includes(tplId) : true;
   return useSub ? tidy(`${p.dir}/${sub}`) : p.dir;
 };
-function ask(want, template = '') {
+function ask(want, template) {
   return new Promise(async resolve => {
     const d = $('ask'), name = $('ask-name'), btn = $('ask-dir'), where = $('ask-in'), sk = $('ask-skill'), yes = $('ask-yes');
     let picked = '', touched = false;
@@ -792,7 +787,7 @@ function ask(want, template = '') {
       const lastMap = keep.get('lastTpl', {});
       const lastPick = typeof lastMap?.[where.value || ''] === 'string' ? lastMap[where.value || ''] : '';
       const lastOk = lastPick && avail.some(t => t.id === lastPick && !fullOf(t)) ? lastPick : '';
-      const wantDef = avail.some(t => t.id === template) ? template : lastOk;
+      const wantDef = template === '' || avail.some(t => t.id === template) ? template : lastOk;
       sk.value = keepPick && touched && [...sk.options].some(o => o.value === was) ? was : wantDef;
       tplBox.hidden = !avail.length;
       drawTplBtn();
@@ -860,7 +855,7 @@ function ask(want, template = '') {
     if (openTarget()) yes.focus();
   });
 }
-async function addChat(want, template = '') {
+async function addChat(want, template) {
   const got = await ask(want, template);
   if (!got) return;
   if (got.open) { choose(got.open, true); revealPick(); return; }
@@ -901,7 +896,7 @@ function talkFrame(id) {
       const draft = pendingDraft.get(id);
       if (draft) { pendingDraft.delete(id); f.contentWindow?.postMessage({ catbox: 'draft', text: draft }, '*'); }
     });
-    f.dataset.name = byId(id)?.name || ''; $('talks').append(f); talks.set(id, f);
+    $('talks').append(f); talks.set(id, f);
   }
   f.at = Date.now();
   for (const [k, x] of talks) {
@@ -933,15 +928,20 @@ function pushCachedUsage(id, j) {
     win.postMessage({ catbox: 'usage', agent: j.agent, model: j.model, windows: wins, byModel: cur.byModel || {}, imageBy, authNeeded: !!cur.authNeeded }, '*');
   }
 }
+// 同一段对话的几次请求会乱序回来：只认最后问的那次。回读到了没有（已经有更新的一次在路上也算）
+let agentRequest = 0;
 async function loadAgent(id) {
+  const request = ++agentRequest;
   const [j, image, slash] = await Promise.all([api(`/api/chat/model?id=${encodeURIComponent(id)}`).catch(() => null), api(`/api/chat/image?options=1&id=${encodeURIComponent(id)}`).catch(() => null), api(`/api/skills/slash?id=${encodeURIComponent(id)}`).catch(() => null)]);
-  if (id !== pick || !Array.isArray(j?.models)) return;
+  if (id !== pick || request !== agentRequest) return true;
+  if (!Array.isArray(j?.models)) return false;
   tuneNow = { ...j, image };
   talks.get(id)?.contentWindow?.postMessage({ catbox: 'tune', models: j.models, tunes: j.tunes || {}, image, agent: j.agent, model: j.model, effort: j.effort }, '*');
   // 对话框打「/」列的技能
   if (Array.isArray(slash?.skills)) talks.get(id)?.contentWindow?.postMessage({ catbox: 'slash', skills: slash.skills }, '*');
   pushCachedUsage(id, tuneNow);
   void tellUsage();
+  return true;
 }
 async function tellUsage() {
   const j = tuneNow, id = pick;
@@ -1018,8 +1018,12 @@ window.addEventListener('message', async e => {
     return;
   }
   if (e.source !== talks.get(id)?.contentWindow) return;
-  // 对话页的新用户欢迎卡点了「新对话」（可带模板）：开新建对话框，放最上层
-  if (d?.catbox === 'new-chat' || d?.catbox === 'new-project') { void addChat('', String(d.template || d.skill || '')); return; }
+  // 对话页的建议可在当前对话下新建，其余放最上层
+  if (d?.catbox === 'new-chat' || d?.catbox === 'new-project') {
+    const template = typeof d.template === 'string' ? d.template : (d.skill || undefined);
+    void addChat(d.child === true ? id : '', template);
+    return;
+  }
   if (d?.catbox === 'want-tune') { void loadAgent(id); return; }
   if (d?.catbox === 'want-all-usage') { void tellAllUsage(); return; }
   // 对话框里选了 /clear：这段归档、重新开一段（对话页收到「我们关的」自己静默接上新的空白一段）
@@ -1031,20 +1035,22 @@ window.addEventListener('message', async e => {
     return;
   }
   // 生图换了一家：存进这一段，重新告诉对话页
-  if (d?.catbox === 'image') { await api('/api/chat/image', { id, agent: String(d.agent || '') }).catch(() => null); if (pick === id) void loadAgent(id); return; }
-  if (d?.catbox !== 'pick' || !j) return;
+  if (d?.catbox === 'image') { await api('/api/chat/image', { id, agent: String(d.agent || '') }).catch(err => sayAlert(err.message)); if (pick === id) void loadAgent(id); return; }
+  if (d?.catbox !== 'pick') return;
   const want = { agent: String(d.agent || ''), model: String(d.model || ''), effort: String(d.effort || '') };
-  if (want.agent === j.agent && want.model === j.model && want.effort === j.effort) {
+  if (j && want.agent === j.agent && want.model === j.model && want.effort === j.effort) {
     // 没变也回发一份当前配置，解开对话页下拉框的禁用态
     talks.get(id)?.contentWindow?.postMessage({ catbox: 'tune', models: j.models, tunes: j.tunes || {}, image: j.image, agent: j.agent, model: j.model, effort: j.effort }, '*');
     return;
   }
-  const r = await api('/api/chat/model', { id, ...want }).catch(() => null);
+  const r = await api('/api/chat/model', { id, ...want }).catch(err => { void sayAlert(err.message); return null; });
   // 框一律不动：同一个 Agent 当场换；要重开的（换了一家、没法当场换），后台收掉重开时对话页收到「我们关的」会静默接回新的那段
   if (r && !r.live) talks.get(id)?.contentWindow?.postMessage({ catbox: 'active', on: !talks.get(id).hasAttribute('data-off') }, '*');
   if (pick === id) {
-    const ok = await loadAgent(id).then(() => true, () => false);
-    if (!ok || !r) talks.get(id)?.contentWindow?.postMessage({ catbox: 'tune', models: j.models, tunes: j.tunes || {}, image: j.image, agent: j.agent, model: j.model, effort: j.effort }, '*');
+    if (await loadAgent(id).catch(() => false)) return;
+    // 现在的配置没读到：换成了的照新选的说，没换成的照原来的说；都不知道就只让对话页放开按钮
+    const now = r && j ? { ...j, ...want } : j;
+    talks.get(id)?.contentWindow?.postMessage(now ? { catbox: 'tune', models: now.models, tunes: now.tunes || {}, image: now.image, agent: now.agent, model: now.model, effort: now.effort } : { catbox: 'pick-over' }, '*');
   }
 });
 function iconOf(n) {
@@ -1090,8 +1096,6 @@ function menu(id, x, y) {
   $('foldkids').textContent = closed.has(id) ? '展开下级' : '收起下级';
   $('pin').hidden = id === 'catbox';
   $('pin').textContent = byId(id)?.pinned ? '取消置顶' : '置顶';
-  $('hide').hidden = id === 'catbox';
-  $('hide').textContent = byId(id)?.hidden ? '取消隐藏' : '隐藏';
   $('rename').hidden = id === 'catbox';
   $('drop').hidden = id === 'catbox';
   // 按菜单实际多大摆（中英文、字号不同）：右边放不下往左挪，底下放不下往上开（手机底边还有手势条）
@@ -1136,14 +1140,6 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') menu(''); })
 $('new').onclick = () => { const n = byId(menuFor); menu(''); if (n) void addChat(n.id); };
 $('foldkids').onclick = () => { const id = menuFor; menu(''); if (id) foldChat(id); };
 $('pin').onclick = async () => { const n = byId(menuFor); menu(''); if (!n) return; try { await api('/api/tree/pin', { id: n.id, on: !n.pinned }); await loadTree(); } catch (e) { await sayAlert(e.message); } };
-$('hide').onclick = async () => {
-  const n = byId(menuFor); menu('');
-  if (!n || n.id === 'catbox') return;
-  try { await api('/api/tree/hide', { id: n.id, on: !n.hidden }); await loadTree(); } catch (e) { await sayAlert(e.message); return; }
-  // 藏起来的正是开着的这段（或它上级）：换到最近的还露着的上级
-  if (!showVeiled && veiled(byId(pick))) { let p = byId(pick); while (p && veiled(p)) p = byId(p.parent); choose(p?.id || 'catbox'); }
-};
-$('veiled').onclick = () => { showVeiled = !showVeiled; drawTree(); };
 // 左栏搜索：输入法拼字时先不过滤（选好字再过滤）；回车打开第一个对上的，Esc、✕ 清空
 const treeq = $('treeq'), treeqX = $('treeq-x');
 const setTreeQ = v => { if (v === treeQ) return; treeQ = v; treeqX.hidden = !v; if (v) { $('tree').scrollTop = 0; drawTree(); } else { drawTree(); revealPick(); } };
@@ -1318,6 +1314,7 @@ function markPicked(elm, id) {
 const GROUP_BADGES = {
   '草稿': ['draft', '<path d="M4 20l1-4L16 5l3 3L8 19z"/>'],
   '定时': ['timed', '<circle cx="12" cy="12" r="8"/><path d="M12 7.5V12l3 2"/>'],
+  '发布中': ['publishing', '<path d="M12 19V5m-5 5 5-5 5 5"/>'],
   '已发布': ['done', '<path d="M5.5 12.5l4 4 9-9"/>'],
 };
 function treeIcon(n, src) {
@@ -1717,8 +1714,10 @@ window.catboxOpenConn = () => {
   const send = () => {
     const f = views.get('catbox|settings')?.querySelector('iframe[src*="tabs/settings/"]');
     if (!f) return false;
-    f.contentWindow?.postMessage({ catbox: 'settings-tab', tab: 'conn' }, '*');
-    f.addEventListener('load', () => f.contentWindow?.postMessage({ catbox: 'settings-tab', tab: 'conn' }, '*'), { once: true });
+    const go = () => f.contentWindow?.postMessage({ catbox: 'settings-tab', tab: 'conn' }, '*');
+    const loaded = !f.dataset.loading && f.contentDocument?.readyState === 'complete' && f.contentWindow?.location?.href !== 'about:blank';
+    if (loaded) go();
+    else f.addEventListener('load', go, { once: true });
     return true;
   };
   if (!send()) setTimeout(send, 120);
@@ -1883,17 +1882,12 @@ function revealPick() {
   const t = tree.getBoundingClientRect(), r = row.getBoundingClientRect();
   if (r.top < t.top || r.bottom > t.bottom) tree.scrollTop += r.top - t.top - (t.height - r.height) / 2;
 }
-// 左栏以外替列表亮的黄点：「列表」页签上的、「已隐藏」上的。整棵树重画和原地换选中（markPick）都要重算，
+// 「列表」页签上的黄点。整棵树重画和原地换选中（markPick）都要重算，
 // 不然点开干完没看的那段后，那一行的点没了，页签上的还亮着
 function syncDots() {
   const badge = $('navbadge');
   // 「列表」页签的黄点只跟列表里的黄点一致：有在等你回答或干完没看的才亮，在跑的不算
   if (badge) badge.hidden = !nodes.some(n => n.id !== pick && ['ask', 'done'].includes(phaseOf(n)));
-  const vb = $('veiled');
-  if (!vb) return;
-  const vp = showVeiled ? [] : nodes.filter(veiled).map(phaseOf);
-  const vph = vp.includes('ask') ? 'ask' : vp.includes('done') ? 'done' : '';
-  if (vph) vb.dataset.phase = vph; else vb.removeAttribute('data-phase');
 }
 // 仅原地切换左栏选中态，不重建整棵树 DOM（找不到目标行时再兜底 drawTree）
 function markPick(id) {

@@ -1,5 +1,4 @@
-// 左栏刷新互相顶掉：藏掉、新建这类「等左栏刷新完再换对话」的操作，刷新途中又来了一次刷新（定时刷新、服务器事件、窗口获得焦点），
-// 等着的那次不能拿旧数据往下做：藏掉开着的照样换到上级，新建的照样打开
+// 左栏刷新互相顶掉：归档或新建时还要等列表刷新，后发的刷新顶掉先前的请求时也要打开正确的对话。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -29,7 +28,7 @@ async function raceNextTree(page) {
   return () => page.unroute('**/api/tree');
 }
 
-test('左栏刷新被后一次顶掉：藏掉开着的照样换到上级，新建的照样打开', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+test('左栏刷新被后一次顶掉：归档后照样换到上级，新建的照样打开', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
   const top = await mkdtemp(path.join(tmpdir(), 'catbox-race-'));
   const home = path.join(top, 'home'), life = path.join(top, 'life');
   const chat = async (dir, j) => { await mkdir(path.join(dir, '.catbox'), { recursive: true }); await writeFile(path.join(dir, '.catbox', 'chat.json'), JSON.stringify(j)); };
@@ -58,21 +57,19 @@ test('左栏刷新被后一次顶掉：藏掉开着的照样换到上级，新�
     await page.goto(base);
     await page.waitForSelector('.node[data-id="life.trip"]');
     await page.click('.node[data-id="life.trip"] .name');
-    await page.click('.node[data-id="life"] .name', { button: 'right' });
+    await page.click('.node[data-id="life.trip"] .name', { button: 'right' });
     await page.waitForSelector('#menu:not([hidden])');
     let done = await raceNextTree(page);
-    await page.click('#hide');
-    await page.waitForFunction(() => !document.querySelector('.node[data-id="life"]'));
+    await page.click('#drop');
+    await page.click('#notice-yes');
+    await page.waitForFunction(() => !document.querySelector('.node[data-id="life.trip"]'));
     // 扣着的那几次取左栏都回来、外壳处理完，再看停在哪（拿旧数据的话这时没换过去）
     await treesIdle();
     await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
     await done();
-    assert.equal(await current(), 'catbox', '开着的被藏了：换到最近还露着的上级');
+    assert.equal(await current(), 'life', '开着的对话归档后回到上级');
 
     // 新建对话：建好立刻打开它
-    await page.click('#veiled'); await page.click('.node[data-id="life"] .name', { button: 'right' }); await page.click('#hide');
-    await page.waitForFunction(() => !document.querySelector('.node[data-veiled]'));
-    await page.click('.node[data-id="life"] .name');
     await page.click('.node[data-id="life"] .name', { button: 'right' });
     await page.click('#new');
     await page.waitForSelector('#ask[open]:not(:has(.cb-loading))');

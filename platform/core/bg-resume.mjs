@@ -1,6 +1,6 @@
 // 重启后接着做后台的活：对话服务一停，挂在后台的东西（后台命令、Monitor、工作流、后台子 Agent、定好的回来时间）跟着 Agent 一起没了，
 // 也不会再有完成通知把对话叫醒。这一轮已经说完、只在后台等着的对话，不在「被打断的对话」里（那只记正在说话的），得另外接上。
-// 主服务每 30 秒记一次各对话在后台等什么、当时是哪一个对话服务（term.json 的钥匙每次启动都换）；
+// 主服务每 30 秒记一次各对话在后台等什么、当时是哪一个对话服务（term.json 的 boot 每次启动都换）；
 // 发现对话服务换了，就给记录里还在等的对话发一句，让它查做到哪了、接着做完。只重启主服务时对话服务没换，后台的东西还在，不发。
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -28,21 +28,23 @@ export function createBgResume({ file, gen, waitingAll, send, now = Date.now }) 
     const g = await gen();
     if (!g) return [];
     const saved = await read(), sent = [];
-    if (saved?.gen && saved.gen !== g && now() - (saved.at || 0) < MAX_AGE) {
-      const left = {};
-      for (const [id, items] of Object.entries(saved.chats || {})) {
+    // owed：上一圈没发出去的，单独存着接着发，不耽误记新的
+    const left = {}, owed = saved?.owed && now() - (saved.owedAt || 0) < MAX_AGE ? saved.owed : {};
+    const changed = !!saved?.gen && saved.gen !== g && now() - (saved.at || 0) < MAX_AGE;
+    let owedAt = Object.keys(owed).length ? saved.owedAt : 0;
+    if (changed || owedAt) {
+      if (changed) owedAt = saved.at;
+      for (const [id, items] of Object.entries({ ...owed, ...(changed ? saved.chats : {}) })) {
         if (!items?.length) continue;
         if (await send(id, resumeText(items)).catch(() => false)) sent.push(id); else left[id] = items;
       }
-      // 有没发出去的（对话服务刚起来、还打不开那段）：旧记录只留这几段，下一圈再发
-      if (Object.keys(left).length) { await save({ ...saved, chats: left }); return sent; }
     }
     const chats = {};
     for (const [id, items] of Object.entries(await waitingAll())) {
       const keep = (items || []).filter(it => KINDS.has(it.kind));
       if (keep.length) chats[id] = keep;
     }
-    await save({ gen: g, at: now(), chats });
+    await save({ gen: g, at: now(), chats, ...(Object.keys(left).length ? { owed: left, owedAt } : {}) });
     return sent;
   }
   return { tick };

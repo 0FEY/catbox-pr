@@ -1,6 +1,6 @@
 # CatBox 工作台
 
-本机的 Agent 工作台：对话是一棵树，每段对话一个目录，随时换 Agent（Claude Code / Codex / Antigravity）。三个核心概念：**模板（Template）**、**对话（Chat）**、**页（Tab）**。
+本机的 Agent 工作台：对话是一棵树，每段对话一个目录，随时换 Agent（Claude Code / Codex / Antigravity）。三个核心概念：**模板（Template）**、**对话（Chat）**、**页面（Tab）**。
 
 | 目录 | 职责 |
 |---|---|

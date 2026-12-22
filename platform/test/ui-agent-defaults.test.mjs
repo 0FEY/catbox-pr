@@ -103,3 +103,69 @@ test('跨对话切换厂商时，最近确认的模型排首位并带上强度',
     await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test('换模型：配置还没读到就选也照样换；晚到的旧回应不盖新的；换不成说原因、按钮放开', { skip: !browser }, async t => {
+  const home = await mkdtemp(path.join(tmpdir(), 'catbox-pick-')), dir = path.join(home, 'alpha');
+  await mkdir(path.join(dir, '.catbox'), { recursive: true });
+  await writeFile(path.join(dir, '.catbox', 'chat.json'), JSON.stringify({ id: 'alpha', name: 'alpha' }));
+  await writeFile(path.join(home, 'roots.json'), JSON.stringify([{ id: 'alpha', dir }]));
+  await writeFile(path.join(home, 'chats.json'), JSON.stringify({ alpha: { agent: 'claude', tunes: { claude: { model: 'sonnet', effort: 'low' } } } }));
+  await mkdir(path.join(home, 'run'));
+  await writeFile(path.join(home, 'run', 'term.json'), JSON.stringify({ port: 1, token: 'test' }));
+  const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(home, 'nest'), agentOptions: { has: a => a.id === 'claude', models: async () => ({}) }, fetchImpl: async url => Response.json(new URL(url).pathname === '/api/sessions' ? { sessions: [] } : {}) });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const ui = await chatPageServer((req, res, p) => {
+    if (p === '/term/api/open') res.end(JSON.stringify({ kind: 'chat' }));
+    if (p === '/term/api/agent/stream') { res.writeHead(200, { 'Content-Type': 'text/event-stream' }); res.end(`data: ${JSON.stringify({ op: 'reset', items: [], phase: 'idle', now: Date.now() })}\n\n`); }
+  });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: 'zh-CN' });
+  t.after(async () => { await page.close(); ui.close(); box.server.closeAllConnections(); box.server.close(); await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
+  page.setDefaultTimeout(8000);
+  await page.route('**/term/**', async route => { const u = new URL(route.request().url()); await route.fulfill({ response: await route.fetch({ url: ui.base + u.pathname + u.search }) }); });
+  await page.route('**/api/chat/usage?*', route => route.fulfill({ json: { windows: [], byModel: {} } }));
+  // get：怎么回读配置的请求；refuse：换模型回什么错
+  let get = null, refuse = '';
+  await page.route(u => u.pathname === '/api/chat/model', async route => {
+    if (route.request().method() === 'POST') return refuse ? route.fulfill({ status: 400, json: { error: refuse } }) : route.continue();
+    return get ? get(route) : route.continue();
+  });
+  const base = `http://127.0.0.1:${box.server.address().port}`, frame = page.frameLocator('#talks iframe[src*="id=alpha"]'), button = frame.locator('#model-btn');
+  const now = async () => (await box.talks.ownTunes('alpha')).claude?.model;
+  const pick = async name => {
+    await button.click();
+    await frame.locator('.menu.mpicker .mp-card').first().locator('.mp-col').nth(1).getByText(name, { exact: true }).click();
+    const sent = page.waitForResponse(r => r.url().endsWith('/api/chat/model') && r.request().method() === 'POST');
+    await frame.getByRole('button', { name: '确认', exact: true }).click();
+    await sent;
+  };
+  await page.goto(`${base}/?lang=zh`);
+  await page.locator('.node[data-id="alpha"] button.name').click();
+  await button.filter({ hasText: 'Sonnet' }).waitFor();   // 对话页存下这份配置
+
+  // 重开页面，配置一直读不到：用存着的那份选，照样发出去，按钮放开
+  get = route => route.fulfill({ status: 503, body: '{}' });
+  await page.reload();
+  await pick('Opus');
+  assert.equal(await now(), 'opus');
+  await page.waitForFunction(() => { const f = [...document.querySelectorAll('#talks iframe')].find(x => x.src.includes('id=alpha')); const d = f.contentDocument; return d.getElementById('switching').hidden && !d.getElementById('model-btn').disabled; });
+
+  // 旧的一次读卡着，换完再放它回来：不盖
+  get = null;
+  await page.reload();
+  await button.filter({ hasText: 'Opus' }).waitFor();
+  const old = Promise.withResolvers(), stuck = Promise.withResolvers(), back = Promise.withResolvers();
+  get = async route => { get = null; const response = await route.fetch(); stuck.resolve(); await old.promise; await route.fulfill({ response }); back.resolve(); };
+  await frame.locator('body').evaluate(() => parent.postMessage({ catbox: 'want-tune' }, '*'));
+  await stuck.promise;
+  await pick('Sonnet');
+  await button.filter({ hasText: 'Sonnet' }).waitFor();
+  old.resolve(); await back.promise;
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  assert.match(await button.innerText(), /Sonnet/);
+
+  // 服务端不收：说原因，回到原来的
+  refuse = '没有这个模型';
+  await pick('Opus');
+  await page.getByText('没有这个模型').first().waitFor();
+  await button.filter({ hasText: 'Sonnet' }).waitFor();
+});

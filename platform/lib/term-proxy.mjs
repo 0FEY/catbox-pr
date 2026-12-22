@@ -1,6 +1,7 @@
 // 对话服务（term/term-server.mjs，单独一个进程、只听本机）的转发：客户端只认CatBox主服务这一个入口，/term/ 下面的请求去掉 /term 原样转过去、带上它的口令（口令不出服务端）。
 // 改东西的请求只认同一个来源发的；对话服务“只许本机页面嵌”放宽成同一个来源（页面和对话都在这个入口下面）。
 import http from 'node:http';
+import { relayBody, relayRequest } from './proxy-relay.mjs';
 
 // 整页打开对话页（浏览器要 HTML）时对话服务不在：给一张自己重试的等待页，通了换回真页面；接口请求照旧回 JSON（对话页靠 proxy: true 认出是暂时的）
 const WAIT_PAGE = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -37,7 +38,9 @@ export function createTermProxy({ termInfo }) {
       res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': body.length, 'Cache-Control': 'no-store' });
       return res.end(body);
     }
+    if (sub === '/api/agent/note' || sub.startsWith('/api/agent/note/')) return proxyErr(res, 403, '只允许平台写入运行记录');
     const t = await termInfo();
+    if (res.destroyed) return;   // 等的时候对方走了
     if (!t) return proxyErr(res, 503, '对话服务正在重启', req);
     const headers = { ...req.headers, host: `127.0.0.1:${t.port}`, authorization: `Bearer ${t.token}` };
     delete headers.cookie; delete headers.origin; delete headers.referer;
@@ -48,10 +51,9 @@ export function createTermProxy({ termInfo }) {
       if (out['content-security-policy']) out['content-security-policy'] = String(out['content-security-policy']).replace(/frame-ancestors [^;]*/, "frame-ancestors 'self'");
       delete out['set-cookie'];
       res.writeHead(r.statusCode || 502, out);
-      r.pipe(res);
+      relayBody(r, res);
     });
     up.on('error', () => proxyErr(res, 502, '对话服务正在重启', req));
-    req.pipe(up);
-    res.on('close', () => up.destroy());
+    relayRequest(req, res, up);
   };
 }

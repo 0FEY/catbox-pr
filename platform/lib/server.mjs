@@ -162,23 +162,29 @@ export function createPlatform({ devices, term, svc = null, handlers = [], files
       return await serve(file, url.pathname);   // 要 await：直接 return 一个 Promise，读文件出错时下面的 catch 接不住
     } catch (error) {
       // 客户端主动断连：不算服务出错，不刷日志也不写 500
-      if (req.destroyed || res.destroyed || error.code === 'ECONNRESET' || error.code === 'EPIPE') return;
+      // （请求体读完后 req 会自己标成 destroyed，那不是断开）
+      if (res.destroyed || (req.destroyed && !req.complete) || error.code === 'ECONNRESET' || error.code === 'EPIPE') return;
       // 系统层的报错（找不到文件、没权限……）带着本机路径：不原样回给客户端，记日志、回一句通用的
       const sys = !error.status && typeof error.code === 'string' && /^E[A-Z]+$/.test(error.code);
-      if (sys) console.error('[服务出错]', url?.pathname || '', error);
+      // 写给人看的话（带 status，或者是中文的）才原样回；程序自己的英文报错只进日志
+      const plain = !!error.status || /[\u3400-\u9fff]/.test(error.message || '');
+      if (sys || !plain) console.error('[服务出错]', url?.pathname || '', error);
       if (!res.headersSent) {
-        const status = sys ? 500 : (error.status || 400);
+        const status = sys ? 500 : (error.status || (plain || error instanceof SyntaxError ? 400 : 500));
         if (status === 413) {
           // 不带 Connection: close 也不立刻掐断 socket，让 req.resume() 排空剩余请求体，避免客户端还在写时触发 TCP RST 冲掉 413 响应；2 秒后仍未结束再强关防慢速占连接
           send(413, { error: error.message });
           const killer = setTimeout(() => req.destroy(), 2000);
           killer.unref();
           req.once('end', () => clearTimeout(killer));
-        } else send(status, { error: sys ? '服务出错了' : error.message });
+        } else send(status, { error: sys ? '服务出错了' : plain ? error.message : error instanceof SyntaxError ? '请求内容读不懂' : '服务出错了' });
       } else res.end();
     }
   };
   const server = http.createServer(handler(false));
   const site = tls ? https.createServer(tls, handler(true)) : null;
+  // 手机传大文件要好几分钟：不按 Node 默认的五分钟掐断（只收请求头仍有时限）
+  server.requestTimeout = 0;
+  if (site) site.requestTimeout = 0;
   return { server, site };
 }

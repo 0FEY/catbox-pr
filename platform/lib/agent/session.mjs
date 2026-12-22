@@ -21,22 +21,24 @@ const BOOT_LOST = new RegExp(`${SESSION_LOST.source}|no such file or directory|e
 const NAMES = { antigravity: 'Antigravity', claude: 'Claude', codex: 'Codex', goose: 'Goose (本地)', ...Object.fromEntries(ACP_AGENTS.map(a => [a.id, a.name])) };
 
 // 每个底层 Agent 用哪个驱动、命令是什么。别家会说 ACP 的 Agent 加在 acp-agents.mjs 里
+const asks = o => !!(o.askBeforeAct || o.tune?.askBeforeAct);
 export const DRIVERS = {
-  claude: (o, emit) => createClaudeDriver({ ...o, askBeforeAct: !!(o.askBeforeAct || o.tune?.askBeforeAct) }, emit),
+  claude: (o, emit) => createClaudeDriver({ ...o, askBeforeAct: asks(o) }, emit),
   codex: (o, emit) => createCodexDriver({ ...o, askBeforeAct: !!(o.askBeforeAct || o.tune?.askBeforeAct) }, emit),
-  antigravity: (o, emit) => createAcpDriver({ bin: 'agy', args: (o.askBeforeAct || o.tune?.askBeforeAct) ? ['acp'] : ['acp', '--dangerously-skip-permissions'], ...o }, emit),
+  antigravity: (o, emit) => createAcpDriver({ bin: 'agy', args: asks(o) ? ['acp'] : ['acp', '--dangerously-skip-permissions'], ...o, askBeforeAct: asks(o) }, emit),
   goose: (o, emit) => createAcpDriver({
     bin: 'goose',
     args: ['acp', '--with-builtin', 'developer'],
     ...o,
+    askBeforeAct: asks(o),
     env: agentEnv(o.env || process.env, {
       GOOSE_PROVIDER: 'ollama',
       GOOSE_MODEL: o.model || DEFAULT_LOCAL_MODEL,
       OLLAMA_HOST: OLLAMA_URL,
-      GOOSE_MODE: (o.askBeforeAct || o.tune?.askBeforeAct) ? 'approve' : 'auto',
+      GOOSE_MODE: asks(o) ? 'approve' : 'auto',
     }),
   }, emit),
-  ...Object.fromEntries(ACP_AGENTS.map(a => [a.id, (o, emit) => createAcpDriver({ bin: a.bin, args: (o.askBeforeAct || o.tune?.askBeforeAct) && a.auto ? a.acp.filter(x => x !== a.auto) : a.acp, tune: 'config', ...o }, emit)])),
+  ...Object.fromEntries(ACP_AGENTS.map(a => [a.id, (o, emit) => createAcpDriver({ bin: a.bin, args: asks(o) && a.auto ? a.acp.filter(x => x !== a.auto) : a.acp, tune: 'config', ...o, askBeforeAct: asks(o) }, emit)])),
 };
 
 // bgBusy()：这段在后台还等着什么（后台命令、Monitor、定好的回来时间……），平台要重起底下的 Agent 前先问，等着的不重起；holdMs：等着时隔多久再问一次；
@@ -307,6 +309,8 @@ export function createSession({ id, agent, options = {}, drivers = DRIVERS, cach
       }
       holdTimer = setTimeout(() => { if (held) void swapWhenFree(held.why, held.label); }, holdMs);
       holdTimer.unref?.();
+      // 换还要等，用户排着的话不跟着等
+      if (queue.length && phase !== 'run' && phase !== 'ask') flush();
       return;
     }
     if (!held || phase === 'gone' || warming || swapping || phase === 'run' || phase === 'ask') return;
@@ -450,8 +454,17 @@ export function createSession({ id, agent, options = {}, drivers = DRIVERS, cach
         const r = reloadReason; laterReload = false; reloadReason = '';
         void swapWhenFree(r);
       }
-      if (options.prompt) this.send(options.prompt);
-      else if (queue.length && !swapping) flush();
+      const initPrompt = options.prompt;
+      options.prompt = '';
+      if (initPrompt) {
+        const text = String(initPrompt).trim();
+        if (text) {
+          talked = true;
+          push({ k: 'me', text, at: Date.now() });
+          queue.unshift(text);
+        }
+      }
+      if (queue.length && !swapping) flush();
     },
     send(text) {
       text = String(text || '').trim();
@@ -479,7 +492,7 @@ export function createSession({ id, agent, options = {}, drivers = DRIVERS, cach
     },
     // 停下：让它停，等它应答；等不到就收掉，下一句接着原来那段
     interrupt() {
-      if (warming) { queue.length = 0; warmQueue.length = 0; setPhase('idle'); return; }
+      if (warming) { options.prompt = ''; queue.length = 0; warmQueue.length = 0; setPhase('idle'); return; }
       if (phase !== 'run' && phase !== 'ask') return;
       // 已经在停、又按了一次（隔了一会儿，不是手抖连点）：不再等它应答，当场收掉
       if (stopping && Date.now() - stopAt > 1500) { hard('停不下来，收掉了；再说话接着原来那段'); return; }
@@ -555,7 +568,7 @@ export function createSession({ id, agent, options = {}, drivers = DRIVERS, cach
       return { ok: true, deferred: false, asleep: true };
     },
     // 在对话里说一句（版本太旧这类）
-    note(text) { if (text && phase !== 'gone') push({ k: 'note', text: String(text), at: Date.now() }); },
+    note(text, at = Date.now()) { if (text && phase !== 'gone') push({ k: 'note', text: String(text), at }); },
     // 重开：直接收掉，页面重新接上原来那段
     restart() { if (phase !== 'gone') hard('重开了'); },
     get stuck() { return stuck; },

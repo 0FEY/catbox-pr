@@ -2,9 +2,11 @@
 import { mountSched } from './sched.js';
 import { createDeps } from './deps.js';
 import { parseTriage } from './triage.js';
+import { pushSummary, commitsSinceLabel, isManualTier, issuesFoundLabel, summaryLine } from './summary.js';
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const post = (u, data = {}) => fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify(data) }).catch(e => { throw e instanceof TypeError ? new Error('没连上，稍后再试') : e; }).then(async r => { const j = await r.json().catch(() => null); return r.ok ? j : { ...(j && typeof j === 'object' ? j : {}), ok: false, error: j?.error || '没连上，稍后再试' }; });
+const postOk = async (u, data = {}) => { const x = await post(u, data); if (x?.error) throw new Error(x.error); return x; };
 // 待办的勾选、删除、清掉已完成：没成（连不上、服务在重启）要说一声，不是点了没反应
 const todoPost = body => post('/api/dev/todos', body).then(j => { if (j?.error) throw new Error(j.error); return j; }).catch(e => { const m = e instanceof SyntaxError || !e?.message ? '没连上，稍后再试' : e.message; alert(window.catboxT ? window.catboxT(m) : m); return null; });
 new BroadcastChannel('catbox-theme').onmessage = () => { $('theme').href = `/theme.css?t=${Date.now()}`; };
@@ -78,7 +80,6 @@ let runErr = '';
 let runningDispatch = '';
 let pushing = false;
 let pushErr = null;
-let pushSent = false;
 
 // 看大图：弹窗一律交给外壳，盖在整个 App 上
 function showLightbox(src) {
@@ -142,18 +143,41 @@ const makeCommitRow = c => {
   row.onclick = () => openCommit(c);
   return row;
 };
-function drawTiers(tiers) {
+function openPushHistory() {
+  const url = '/raw/catbox/tabs/dev/push-history.html';
+  if (window.parent !== window) window.parent.postMessage({ catbox: 'popup', title: T0('推送历史'), url }, '*');
+  else window.open(url, '_blank');
+}
+
+function drawTiers(tiers, { pushPending, pushOverview } = {}) {
   const g = el('section', 'group tiers');
-  g.append(el('div', 'gname', '测试'));
+  const title = el('div', 'gname');
+  const titleLine = el('span', 'gname-left');
+  titleLine.append(el('span', '', '测试'));
+  if (pushOverview) titleLine.append(pushSummary(pushOverview));
+  title.append(titleLine);
+  g.append(title);
   for (const t of tiers) {
+    const pushHistory = isPlatform && t.id === 'push';
+    const manual = isManualTier(t.id);
+    const manualStats = Object.hasOwn(t, 'commitsSinceTest');
     const row = el('div', 'tier');
     row.dataset.tier = t.id;
     const head = el('div', 'tier-head');
     const name = el('button', 'tier-title');
     name.type = 'button';
-    name.append(el('span', 'tier-name', t.name), el('code', 'tier-cmd', t.command), el('span', 'tier-more', '›'));
-    name.onclick = () => openTier(t);
-    head.append(name);
+    name.append(el('span', 'tier-name', t.name));
+    if (pushHistory || manualStats) name.title = t.command;
+    else name.append(el('code', 'tier-cmd', t.command));
+    name.append(el('span', 'tier-more', '›'));
+    name.onclick = pushHistory ? openPushHistory : () => openTier(t);
+    if (pushHistory || manualStats) {
+      const titleLine = el('div', 'tier-titleline');
+      titleLine.append(name);
+      const stats = manualStats ? commitsSinceLabel(t.commitsSinceTest) : Number.isInteger(pushPending) ? `${pushPending} 条待测提交` : '';
+      if (stats) titleLine.append(el('span', 'mute tier-stat', stats));
+      head.append(titleLine);
+    } else head.append(name);
     const runs = t.runs || (t.last ? [t.last] : []);
     const openLive = t.live ? () => openRun(t, { at: t.live.at, running: true }) : null;
     if (t.live) {
@@ -161,7 +185,8 @@ function drawTiers(tiers) {
       badge.type = 'button';
       badge.onclick = openLive;
       head.append(badge);
-    } else if (t.last) head.append(el('span', `tag ${t.last.running ? 'run' : t.current ? 'ok' : 'warn'}`, t.last.running ? '正在跑' : t.current ? '测的就是它' : '改过了，要重测'));
+    } else if (t.last?.running) head.append(el('span', 'tag run', '正在跑'));
+    else if (t.last && t.current && !pushHistory) head.append(el('span', 'tag ok', '测的就是它'));
     // 正在测什么：永远单行省略（悬停看全、点开弹窗看详细进度），不把测试卡片撑高
     if (t.live) {
       const now = el('div', 'tier-now clickable');
@@ -182,10 +207,13 @@ function drawTiers(tiers) {
       }
       head.append(now);
     }
-    const last = runs[0];
+    const last = t.last || runs[0];
     if (last && !last.running) {
       const sum = el('div', 'tier-last mute');
-      sum.append(el('span', 'mono', `${whenText(last.at)} · ${durText(last.durationMs)}`), el('span', `tag ${last.ok ? 'ok' : 'bad'}`, last.ok ? `${last.pass} 通过` : `${last.fail} 失败`));
+      sum.append(el('span', 'mono', `${whenText(last.at)} · ${durText(last.durationMs)}`));
+      if (last.automated) sum.append(el('span', 'tag', '自动验收'));
+      else if (manual) sum.append(el('span', 'tag', issuesFoundLabel(last.bugs)));
+      else sum.append(el('span', `tag ${last.ok ? 'ok' : 'bad'}`, last.ok ? `${last.pass} 通过` : `${last.fail} 失败`));
       head.append(sum);
     }
     row.append(head);
@@ -197,10 +225,12 @@ function drawTiers(tiers) {
       const b = el('button', `bar${r.running ? ' running' : r.ok ? '' : ' bad'}`);
       b.type = 'button';
       b.style.height = `${Math.max(10, Math.round(((r.durationMs || 0) / maxMs) * 100))}%`;
-      if (!r.running) paintBar(b, r, FREE_TIERS.has(t.id));
+      if (!r.running) paintBar(b, r, manual);
+      const checked = r.ok ? `${r.pass} ✓` : `${r.fail} ✗`;
+      const result = r.automated ? `${T0('自动验收')} · ${checked}` : manual ? T0(issuesFoundLabel(r.bugs)) : checked + (r.bugs ? ` · ${r.bugs} 个问题` : '');
       b.title = r.running
-        ? `${whenText(r.at)} · ${window.catboxT ? window.catboxT('正在跑') : '正在跑'}`
-        : `${whenText(r.at)} · ${durText(r.durationMs)} · ${r.ok ? `${r.pass} ✓` : `${r.fail} ✗`}${r.bugs ? ` · ${r.bugs} 个问题` : ''}`;
+        ? `${whenText(r.at)} · ${T0('正在跑')}${manual && Number.isInteger(r.bugs) ? ` · ${result}` : ''}`
+        : `${whenText(r.at)} · ${durText(r.durationMs)} · ${result}`;
       b.onclick = () => openRun(t, r);
       bars.append(b);
     }
@@ -230,7 +260,6 @@ export function barHue(r, free = false) {
   if (!fail) return r.ok === false && !free ? HUE.RED : HUE.GREEN;
   return mixHue(HUE.YELLOW, HUE.RED, (fail / Math.max(1, all)) / (free ? 0.5 : 0.1));
 }
-const FREE_TIERS = new Set(['review', 'tester']);
 const paintBar = (b, r, free) => b.style.setProperty('--c', `oklch(0.72 0.17 ${barHue(r, free)})`);
 
 function drawTests(j) {
@@ -250,7 +279,7 @@ function drawTests(j) {
   if (isPlatform || j.tests?.tiers) {
     // 猫窝看四排（提交、推送、优化、模拟），配了测试的模板看自己的提交、推送两排，chat.json 点了名的再加那几档（如导出）：一框几排，点柱子看那一次的详情
     cards.hidden = true;
-    body.append(drawTiers(j.tests?.tiers || []));
+    body.append(drawTiers(j.tests?.tiers || [], j.tests));
     appendCommitsSection(body, j);
     return;
   }
@@ -427,6 +456,7 @@ async function submitTriageReply(it, payload) {
     triageErr.set(key, e instanceof SyntaxError || e instanceof TypeError ? '没连上，稍后再试' : (e?.message || '没连上，稍后再试'));
   } finally {
     if (failed && live && snap) Object.assign(live, snap);
+    if (failed && payload.text && !triageDrafts.has(key)) triageDrafts.set(key, payload.text);
     // 非异步等待（选项拍板、同步完成或出错）立刻清掉本地 busy，避免 SSE 先刷新时把「思考中…」和已完成回应画在一起
     if (!pending) {
       triageBusy.delete(key);
@@ -444,21 +474,23 @@ async function submitTriageReply(it, payload) {
 // 「执行」的下拉菜单：现在只有 swarm it!
 function toggleExecMenu(btn, picks) {
   const had = document.querySelector('.exec-menu');
-  if (had) { had.remove(); return; }
+  if (had) { had._close?.(); return; }
   const m = el('div', 'exec-menu');
   m.setAttribute('role', 'menu');
+  const close = () => { m.remove(); document.removeEventListener('pointerdown', off, true); };
+  const off = e => { if (!m.contains(e.target) && !btn.contains(e.target)) close(); };
+  m._close = close;
   const sw = el('button', 'exec-item', 'swarm it!');
   sw.type = 'button';
   sw.dataset.act = 'swarm';
   sw.setAttribute('role', 'menuitem');
   sw.translate = false;
-  sw.onclick = () => { m.remove(); openSwarm(picks.slice()); };
+  sw.onclick = () => { close(); openSwarm(picks.slice()); };
   m.append(sw);
   const r = btn.getBoundingClientRect();
   m.style.top = `${r.bottom + 4}px`;
   m.style.right = `${Math.max(4, document.documentElement.clientWidth - r.right)}px`;
   document.body.append(m);
-  const off = e => { if (!m.contains(e.target)) { m.remove(); document.removeEventListener('pointerdown', off, true); } };
   document.addEventListener('pointerdown', off, true);
 }
 
@@ -928,30 +960,29 @@ function appendCommitsSection(body, j) {
   const cg = el('section', 'group');
   const ch = el('div', 'gname');
   const left = el('span', 'gname-left');
-  const metaParts = [p.commits ? `${p.commits} 个未推送` : '全部已推送'];
+  const metaParts = [];
+  if (Number.isInteger(j.totalCommits)) metaParts.push(`${j.totalCommits} 条提交`);
+  if (p.hasUpstream !== false) metaParts.push(`${p.commits} 条未推送`);
   if (u.files) metaParts.push(`${u.files} 个未提交`);
-  left.append(el('span', '', '提交历史'), el('small', '', metaParts.join(' · ')));
+  left.append(el('span', '', '提交历史'), summaryLine(metaParts));
 
   const right = el('span', 'gname-right');
-  // 推送交给对话来跑：用户能在对话里实时看到钩子测试与推送进度；推完刷新提交数
+  // 平台后台运行推送，钩子进度同步到这段对话。
   const job = j.push || {};
   const busyPush = pushing || !!job.running;
-  if (job.running) { pushErr = null; pushSent = false; }
+  if (job.running) pushErr = null;
   if (p.commits > 0 || busyPush) {
-    const pushBtn = el('button', 'btn main sm', busyPush ? '发送中' : '推送远端');
-    if (!busyPush) pushBtn.append(` (${p.commits})`);   // 个数单独一段，「推送远端」整句才翻得到
+    const pushBtn = el('button', 'btn main sm', busyPush ? '推送中' : '推送远端');
     pushBtn.type = 'button';
     pushBtn.disabled = busyPush;
     pushBtn.onclick = async () => {
       if (pushing || job.running) return;
       pushing = true;
       pushErr = null;
-      pushSent = false;
       drawTests(lastData);
       const r = await post('/api/dev/push', { id: scopeId || 'catbox' }).catch(e => ({ ok: false, error: e.message }));
       pushing = false;
       if (!r?.ok) pushErr = r?.error || '';
-      else if (r?.sent) pushSent = true;
       await refreshDevPartial('commits');
     };
     right.append(pushBtn);
@@ -965,8 +996,6 @@ function appendCommitsSection(body, j) {
     if (pushMsg) row.append(el('span', '', pushMsg));
     cg.append(row);
   }
-  if (pushSent && p.commits > 0 && !pushMsg) cg.append(el('div', 'push-note', '已交给对话执行，进度在对话中实时查看'));
-  else if (job.running) cg.append(el('div', 'push-note', '推送前先跑推送档测试，这一版没整档测过时要跑一阵；推完自己刷新'));
   const list = j.recent || [];
   if (!list.length) {
     cg.append(el('div', 'empty', '暂无提交记录'));
@@ -1020,6 +1049,7 @@ let dbPickedTable = '';
 let dbSql = '';
 let dbRes = null;
 let dbBusy = false;
+let dbReqId = 0;
 
 const quoteId = n => `"${String(n || '').replace(/"/g, '""')}"`;
 const TIME_COLS = ['occurred_at', 'published_at', 'updated_at', 'created_at', 'day', 'at'];
@@ -1033,10 +1063,13 @@ function dbOrder(t) {
 async function runDbSql(sql) {
   const curDb = (dbList || []).find(x => x.path === dbPickedPath) || dbList?.[0];
   if (!curDb) return;
+  const reqId = ++dbReqId;
   dbSql = sql;
   dbBusy = true;
   renderDbs();
-  dbRes = await post('/api/dev/db/query', { id: scopeId, db: curDb.path, sql }).catch(e => ({ error: e.message }));
+  const res = await post('/api/dev/db/query', { id: scopeId, db: curDb.path, sql }).catch(e => ({ error: e.message }));
+  if (reqId !== dbReqId) return;
+  dbRes = res;
   dbBusy = false;
   if (activeTab === 'dbs') renderDbs();
 }
@@ -1074,6 +1107,8 @@ function renderDbs() {
     dbSel.onchange = () => {
       const next = list.find(x => x.path === dbSel.value);
       if (!next || dbPickedPath === next.path) return;
+      dbReqId++;
+      dbBusy = false;
       dbPickedPath = next.path;
       dbPickedTable = '';
       dbRes = null;
@@ -1366,7 +1401,12 @@ async function drawResOnce() {
     const acts = el('div', 'acts');
     if (l?.holder) {
       const b = el('button', 'btn sm', T0('强制放开')); b.type = 'button';
-      b.onclick = async () => { if (!confirm(T0('还被占着，强制放开后排队的会马上接着用，占着的那头可能正在半路。确定？'))) return; b.disabled = true; await post('/api/locks/give', { name: r.name, force: true }); await drawRes(); };
+      b.onclick = async () => {
+        if (!confirm(T0('还被占着，强制放开后排队的会马上接着用，占着的那头可能正在半路。确定？'))) return;
+        b.disabled = true;
+        try { await postOk('/api/locks/give', { name: r.name, force: true }); } catch (e) { alert(T0(e.message)); }
+        await drawRes();
+      };
       acts.append(b);
     }
     row.append(el('span', 'lamp'), what, acts);
@@ -1378,6 +1418,45 @@ async function drawResOnce() {
   shared.append(el('div', 'reshead', T0('共用服务')));
   body.append(shared);
   drawServices(shared, j);
+  if (isPlatform) {
+    const box = el('section', 'group maintenance');
+    // 上一份先画着，取到新的原地换，不先塌成转圈
+    if (maintenanceData) paintMaintenance(box, maintenanceData); else box.append(el('span', 'cb-loading inline'));
+    shared.append(box);
+    void refreshMaintenance(box);
+  }
+}
+
+let maintenanceRequest = 0, maintenanceData = null;
+async function refreshMaintenance(box = document.querySelector('.maintenance')) {
+  if (!box) return;
+  const request = ++maintenanceRequest;
+  const data = await fetch('/api/maintenance').then(r => r.ok ? r.json() : null).catch(() => null);
+  if (request !== maintenanceRequest || !box.isConnected || activeTab !== 'res') return;
+  if (!data) { box.replaceChildren(el('div', 'gname', T0('维护服务')), offline(() => void refreshMaintenance(box))); return; }
+  maintenanceData = data;
+  paintMaintenance(box, data);
+}
+function paintMaintenance(box, data) {
+  box.replaceChildren(el('div', 'gname', T0('维护服务')));
+  for (const task of data.tasks || []) {
+    const row = el('div', 'svc');
+    if (data.enabled) row.dataset.up = '1';
+    const what = el('div', 'what');
+    what.append(el('b', '', T0(task.name)));
+    const bits = [];
+    if (task.running) bits.push(T0('执行中'));
+    if (task.error) bits.push(T0('维护失败'));
+    if (task.result?.stale) bits.push(T0('部分版本来源暂不可用'));
+    if (task.finishedAt) bits.push(`${T0('上次运行')} ${new Date(task.finishedAt).toLocaleString()}`);
+    if (task.nextAt) bits.push(`${T0('下次运行')} ${new Date(task.nextAt).toLocaleString()}`);
+    const detail = el('small', '', bits.join(' · ') || T0('尚未运行'));
+    if (task.error) detail.title = task.error;
+    detail.translate = false;
+    what.append(detail);
+    row.append(el('span', 'lamp'), what);
+    box.append(row);
+  }
 }
 
 // 各项目的服务：按项目分组，上级看得到下级所有的服务，每个项目一组，组名是项目名
@@ -1402,14 +1481,14 @@ function drawServices(body, j) {
         b.type = 'button';
         b.onclick = async () => {
           b.disabled = true;
-          try { await job(); } catch (e) { alert(e.message); }
+          try { await job(); } catch (e) { alert(T0(e.message)); }
           await drawRes();
         };
         acts.append(b);
       };
       if (s.managed) {
-        if (s.running) act('停', () => post('/api/procs/stop', { owner: s.owner, name: s.name }));
-        else if (!s.up) act('启动', async () => { await post('/api/procs/start', { owner: s.owner, name: s.name }); await new Promise(r => setTimeout(r, 1200)); }, 'main');
+        if (s.running) act('停', () => postOk('/api/procs/stop', { owner: s.owner, name: s.name }));
+        else if (!s.up) act('启动', async () => { await postOk('/api/procs/start', { owner: s.owner, name: s.name }); await new Promise(r => setTimeout(r, 1200)); }, 'main');
         act(openLogs.has(key) ? '收起日志' : '日志', async () => { if (openLogs.has(key)) openLogs.delete(key); else openLogs.add(key); });
       }
       row.append(el('span', 'lamp'), what, acts);
@@ -1525,6 +1604,7 @@ const onDevEvent = (topic, d) => {
   else if (topic === 'tests' && (!d.id || d.id === scopeId)) void refreshDevPartial('tests');
   else if (topic === 'procs' && activeTab === 'procs') void drawProcs();
   else if (topic === 'procs' && activeTab === 'res') void drawRes();
+  else if (topic === 'maintenance' && activeTab === 'res' && isPlatform) void refreshMaintenance();
   else if (topic === 'schedules' && activeTab === 'todo') redrawSched?.();
   else if ((topic === 'tools' || topic === 'skills') && activeTab === 'deps') void deps.render();
 };
@@ -1536,7 +1616,7 @@ if (window.parent !== window && 'BroadcastChannel' in window) {
 } else if (typeof EventSource !== 'undefined') {
   const es = new EventSource('/api/events');
   const parse = e => { try { return JSON.parse(e.data || '{}'); } catch { return {}; } };
-  for (const topic of ['commits', 'todos', 'tests', 'procs', 'logs', 'schedules', 'tools', 'skills']) {
+  for (const topic of ['commits', 'todos', 'tests', 'procs', 'maintenance', 'logs', 'schedules', 'tools', 'skills']) {
     es.addEventListener(topic, e => onDevEvent(topic, parse(e)));
   }
 }

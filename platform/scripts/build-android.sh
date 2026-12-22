@@ -25,10 +25,12 @@ swift "$here/icon.swift" "$repo/web/logo.svg" "$tmp/res/drawable-nodpi/icon_fron
 mkdir -p "$tmp/classes" "$tmp/dex"
 # 编译出错要停下：只滤掉警告再显示，退出码照 javac 的（以前被 || true 吞了，编译失败也打出一个空壳 APK 说「打好了」）
 javac_ok=0
-javac -nowarn -source 11 -target 11 -cp "$jar" -d "$tmp/classes" $(find "$tmp/gen" "$src/src" -name '*.java') >"$tmp/javac.log" 2>&1 || javac_ok=$?
+java_files=("$tmp/gen"/**/*.java(N) "$src/src"/**/*.java(N))
+javac -nowarn -source 11 -target 11 -cp "$jar" -d "$tmp/classes" "${java_files[@]}" >"$tmp/javac.log" 2>&1 || javac_ok=$?
 grep -v '^警告\|^warning\|^注\|^Note' "$tmp/javac.log" || true
 (( javac_ok == 0 )) || { echo "安卓编译出错，没打包" >&2; exit 1; }
-"$bt/d8" --lib "$jar" --min-api 29 --output "$tmp/dex" $(find "$tmp/classes" -name '*.class')
+class_files=("$tmp/classes"/**/*.class(N))
+"$bt/d8" --lib "$jar" --min-api 29 --output "$tmp/dex" "${class_files[@]}"
 (cd "$tmp/dex" && zip -q -j "$tmp/base.apk" classes.dex)
 "$bt/zipalign" -f 4 "$tmp/base.apk" "$tmp/aligned.apk"
 
@@ -65,11 +67,14 @@ echo "打好了：$out"
 
 [[ "$mode" != "--apk-only" ]] || exit 0
 command -v adb >/dev/null || exit 0
+# 装机时占住这台手机：别的对话也在用它就排队
+with_phone() { local dev="$1"; shift; node "$repo/bin/lock.mjs" "adb:$dev" --what "装安卓 App" -- "$@"; }
 
 if [[ "$mode" == "--staging" ]]; then
   dev="${2:?--staging 后面写 adb 设备号}"
   adb -s "$dev" reverse tcp:4510 tcp:4510 >/dev/null
-  adb -s "$dev" install -r "$out" >/dev/null && echo "装到 $dev 上了（试用版 4510）"
+  with_phone "$dev" adb -s "$dev" install -r "$out" >/dev/null
+  echo "装到 $dev 上了（试用版 4510）"
   adb -s "$dev" shell am start -n local.catbox.workbench/.MainActivity --es direct "http://127.0.0.1:4510/" >/dev/null
   exit 0
 fi
@@ -77,13 +82,15 @@ fi
 phones=(${(f)"$(adb devices 2>/dev/null | awk -F'\t' '$2=="device" && $1 !~ /^emulator-/ {print $1}')"})
 (( ${#phones} )) || { echo "没检测到 USB 真手机，APK 在 $out"; exit 0; }
 for phone in $phones; do
-  adb -s "$phone" install -r "$out" >/dev/null && echo "装到手机 $phone 上了"
+  with_phone "$phone" adb -s "$phone" install -r "$out" >/dev/null
+  echo "装到手机 $phone 上了"
   api="${CATBOX_API:-http://127.0.0.1:${CATBOX_PORT:-4500}}"
   info="$(curl -s --max-time 3 -X POST -H 'X-Catbox: 1' "$api/api/devices/pair" || true)"
   links="$(print -r -- "$info" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log((d.links||[]).join(','));" 2>/dev/null || true)"
   pin="$(print -r -- "$info" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.pin||'');" 2>/dev/null || true)"
   if [[ -n "$links" && -n "$pin" ]]; then
-    adb -s "$phone" shell am start -n local.catbox.workbench/.MainActivity --es links "$links" --es pin "$pin" >/dev/null && echo "配对地址和证书指纹已带入 $phone"
+    adb -s "$phone" shell am start -n local.catbox.workbench/.MainActivity --es links "$links" --es pin "$pin" >/dev/null
+    echo "配对地址和证书指纹已带入 $phone"
   else
     echo "正式版服务没开或没配证书，未自动带入地址" >&2
   fi

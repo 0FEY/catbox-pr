@@ -1,4 +1,4 @@
-// 左栏最底下的搜索：只留名字对得上的和它们的上级（收起的也展开、隐藏的也找得到），对上的字标出来；回车打开第一个，Esc 清空
+// 左栏搜索匹配对话和上级，展开收起的分支；回车打开第一个，Esc 清空。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -12,7 +12,7 @@ const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const browser = await openBrowser();
 test.after(() => browser?.close());
 
-test('左栏搜索：过滤、标字、展开收起的、找得到隐藏的；回车打开、Esc 清空、没结果说一声', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+test('左栏搜索：过滤、标字、展开收起的分支；回车打开、Esc 清空、没结果说一声', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
   const top = await mkdtemp(path.join(tmpdir(), 'catbox-tsearch-'));
   const home = path.join(top, 'home');
   const chat = async (dir, j) => { await mkdir(path.join(dir, '.catbox'), { recursive: true }); await writeFile(path.join(dir, '.catbox', 'chat.json'), JSON.stringify(j)); };
@@ -31,15 +31,19 @@ test('左栏搜索：过滤、标字、展开收起的、找得到隐藏的；�
   try {
     await page.goto(`http://127.0.0.1:${box.server.address().port}/`);
     await page.waitForSelector('.node[data-id="life.a"]');
+    assert.deepEqual(await page.locator('.leftfoot button').allInnerTexts(), ['归档']);
+    await page.click('.node[data-id="old"] .name', { button: 'right' });
+    assert.ok((await page.locator('#menu button:visible').allInnerTexts()).includes('归档'));
+    assert.ok(!(await page.locator('#menu button:visible').allInnerTexts()).includes('隐藏'));
+    await page.press('body', 'Escape');
     // 收起「生活」：点右边的小箭头
     await page.click('.node[data-id="life"] .caret');
     await page.waitForFunction(() => !document.querySelector('.node[data-id="life.a"]'));
-    assert.ok(!(await rows()).includes('old'), '隐藏的平时不显示');
+    assert.deepEqual(await rows(), ['life', 'work', 'old'], '折叠只影响选中的分支');
 
     await page.fill('#treeq', '旅行');
     await page.waitForFunction(() => document.querySelector('.node[data-id="life.a"]'));
-    assert.deepEqual(await rows(), ['life', 'life.a', 'life.b', 'old'], '只留对上的和上级，收起的展开，隐藏的也找得到');
-    assert.equal(await page.$eval('.node[data-id="old"]', e => e.dataset.veiled), '1', '隐藏的淡淡地露出来');
+    assert.deepEqual(await rows(), ['life', 'life.a', 'life.b', 'old'], '只留对上的和上级，收起的展开');
     assert.equal(await page.$eval('.node[data-id="life.a"] mark', e => e.textContent), '旅行', '对上的字标出来');
     assert.equal(await page.$$eval('#tree .addroot', l => l.length), 0, '搜的时候不放「新对话」');
 
@@ -56,7 +60,7 @@ test('左栏搜索：过滤、标字、展开收起的、找得到隐藏的；�
 
     await page.press('#treeq', 'Escape');
     await page.waitForFunction(() => document.querySelector('#treeq').value === '' && document.querySelector('#tree .addroot'));
-    assert.ok(!(await rows()).includes('old'), '清空后隐藏的又藏起来');
+    assert.ok((await rows()).includes('old'), '清空后还原列表');
     assert.ok(await page.$eval('#treeq-x', e => e.hidden), '清空后叉子收起');
   } finally {
     await page.close();

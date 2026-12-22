@@ -148,3 +148,13 @@ test('发版说明：没写、空的、上次导出前写的都不让推；发�
     assert.match(src, /releases\[r\] = \{ version, commit: st\.commit \}/);
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test('复查没过时打出挂了的那套：从第一处 ✖ 往后全打、不打跳过的，没有 ✖ 才打尾巴', async () => {
+  const { failedPart } = await import('../core/release.mjs');
+  const text = ['✔ a：过 1', '✖ b：过 1，挂 1，跳过 1', '    跳过：某条', '    挂了：某个测试', ...Array.from({ length: 30 }, (_, i) => `✔ c${i}：过 1`)].join('\n');
+  const out = failedPart(text);
+  assert.match(out, /^✖ b/);
+  assert.match(out, /挂了：某个测试/);
+  assert.doesNotMatch(out, /跳过：某条/);
+  assert.equal(failedPart(Array.from({ length: 20 }, (_, i) => `行${i}`).join('\n')).split('\n').length, 15);
+});

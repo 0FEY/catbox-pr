@@ -36,7 +36,7 @@ Skills, guidelines, instructions and comments state current rules only: no case 
 
 ## 5. Security
 
-- The main service listens only on `127.0.0.1:4500`; phones and tablets pair over HTTPS on `4502`, and a paired device is your own device.
+- The main service listens only on `127.0.0.1:4500`; HTTPS `4502` opens on demand for paired phones and tablets, or browsers signed in with the web password; those count as your own devices.
 - Cross-site requests, spoofed Host headers and `Origin: null` are rejected; unpaired devices get no data; pages cannot be framed by other sites.
 
 ## 6. Development

@@ -5,7 +5,7 @@ import { execFile, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { pickSnapshot, snapshotPaths } from '../core/snapshot-plan.mjs';
 import { findCommand, processRows, withPath } from '../lib/os.mjs';
 
@@ -148,8 +148,8 @@ test('快照：统计失败不改写成功的备份和清理，恢复失败后�
     };
     syncBuiltinESMExports();
   `);
-  const env = { ...process.env, CATBOX_ROOT: root, CATBOX_HOME: home, CATBOX_DATA: home, CATBOX_USER_HOME: top, CATBOX_SNAPSHOT_REPO: path.join(top, 'repo'), TMPDIR: top, TMP: top, TEMP: top };
-  const run = (...args) => runCmd(process.execPath, ['--import', fake, path.join(here, '..', 'bin', 'snapshot.mjs'), ...args], { env, timeout: 20e3 });
+  const env = { ...process.env, CATBOX_ROOT: root, CATBOX_HOME: home, CATBOX_DATA: home, CATBOX_USER_HOME: top, CATBOX_SNAPSHOT_REPO: path.join(top, 'repo'), CATBOX_TEST_TMP: top, TMPDIR: top };
+  const run = (...args) => runCmd(process.execPath, ['--import', pathToFileURL(fake).href, path.join(here, '..', 'bin', 'snapshot.mjs'), ...args], { env, timeout: 20e3 });
   try {
     for (const op of ['backup', 'prune']) {
       const result = await run(op);
@@ -280,10 +280,11 @@ test('快照：进程被半路收掉留下的死锁不挡清理', resticOpt, asy
   const run = (...a) => runCmd(process.execPath, [path.join(here, '..', 'bin', 'snapshot.mjs'), ...a], { env });
   const restic = findCommand('restic', withPath(process.env));
   const renv = { ...process.env, RESTIC_REPOSITORY: repo, RESTIC_PASSWORD: 'catbox' };
+  let held;
   try {
     assert.equal((await run('backup')).status, 0);
     // 一个拿着锁的 restic 被 kill -9：等着读标准输入的 backup 一直拿着锁
-    const held = spawn(restic, ['backup', '--stdin', '--stdin-filename', 'x'], { env: renv, stdio: ['pipe', 'ignore', 'ignore'] });
+    held = spawn(restic, ['backup', '--stdin', '--stdin-filename', 'x'], { env: renv, stdio: ['pipe', 'ignore', 'ignore'] });
     const locks = async () => (await runCmd(restic, ['list', 'locks', '--no-lock'], { env: renv })).stdout.trim();
     for (let i = 0; i < 50 && !(await locks()); i++) await new Promise(r => setTimeout(r, 200));
     assert.ok(await locks(), '测试前提：仓库里有锁');
@@ -293,7 +294,10 @@ test('快照：进程被半路收掉留下的死锁不挡清理', resticOpt, asy
     const p = await run('prune');
     assert.equal(p.status, 0, p.stderr);
     assert.match(p.stdout, /清理完了/);
-  } finally { rmSync(top, { recursive: true, force: true }); }
+  } finally {
+    if (held && held.exitCode === null && held.signalCode === null) { try { held.kill('SIGKILL'); } catch { /* ignore */ } await new Promise(r => held.once('exit', r)); }
+    rmSync(top, { recursive: true, force: true });
+  }
 });
 
 test('快照：清理开头锁的主人还活着、等锁时死了，留下的过期锁也不挡清理（再清一次重试）', resticOpt, async () => {
@@ -304,14 +308,15 @@ test('快照：清理开头锁的主人还活着、等锁时死了，留下的�
   const env = { ...process.env, CATBOX_ROOT: root, CATBOX_HOME: home, CATBOX_USER_HOME: user, CATBOX_SNAPSHOT_REPO: repo, CATBOX_SNAPSHOT_RETRY_LOCK: '6s' };
   const restic = findCommand('restic', withPath(process.env));
   const renv = { ...process.env, RESTIC_REPOSITORY: repo, RESTIC_PASSWORD: 'catbox' };
+  let held, prune;
   try {
     assert.equal((await runCmd(process.execPath, [path.join(here, '..', 'bin', 'snapshot.mjs'), 'backup'], { env })).status, 0);
-    const held = spawn(restic, ['backup', '--stdin', '--stdin-filename', 'x'], { env: renv, stdio: ['pipe', 'ignore', 'ignore'] });
+    held = spawn(restic, ['backup', '--stdin', '--stdin-filename', 'x'], { env: renv, stdio: ['pipe', 'ignore', 'ignore'] });
     const locks = async () => (await runCmd(restic, ['list', 'locks', '--no-lock'], { env: renv })).stdout.trim();
     for (let i = 0; i < 50 && !(await locks()); i++) await new Promise(r => setTimeout(r, 200));
     assert.ok(await locks(), '测试前提：仓库里有锁');
     // 清理开始时锁的主人还活着（开头清死锁清不掉它），等锁的时候被 kill -9
-    const prune = spawn(process.execPath, [path.join(here, '..', 'bin', 'snapshot.mjs'), 'prune'], { env });
+    prune = spawn(process.execPath, [path.join(here, '..', 'bin', 'snapshot.mjs'), 'prune'], { env });
     let out = '', err = '';
     prune.stdout.on('data', d => { out += d; }); prune.stderr.on('data', d => { err += d; });
     // 清理开头先清死锁（锁主人活着，清不掉），然后起 restic forget 等锁：看到它起来了再杀锁的主人，就是「等锁时死了」
@@ -321,6 +326,11 @@ test('快照：清理开头锁的主人还活着、等锁时死了，留下的�
     assert.equal(code, 0, err);
     assert.match(out, /清理完了/);
     assert.match(err, /过期的锁/, '撞上过期锁时再清一次重试');
-  } finally { rmSync(top, { recursive: true, force: true }); }
+  } finally {
+    for (const p of [held, prune]) {
+      if (p && p.exitCode === null && p.signalCode === null) { try { p.kill('SIGKILL'); } catch { /* ignore */ } await new Promise(r => p.once('exit', r)); }
+    }
+    rmSync(top, { recursive: true, force: true });
+  }
 });
 });

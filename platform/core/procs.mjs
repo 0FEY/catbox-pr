@@ -37,6 +37,8 @@ export function createProcs({ home, tree, shell = shellArgv(), onChange = null, 
   const logOf = key => path.join(logs, `${key.replace(/[^\p{L}\p{N}_.-]+/gu, '_')}.log`);
   // 主动停掉（手动停、闲置休眠、重启）时放进集合，退出回调里不当作异常崩溃
   const expectStop = new Set();
+  // 平台自己停掉的进程编号：退出的消息常常比 stop 做完晚到，按编号认，不当成异常退出
+  const stopped = new Set();
   // 串行读写 procs.json，防止并发 start/stop 互相覆盖
   let bookLock = Promise.resolve();
   const withBook = fn => {
@@ -90,9 +92,10 @@ export function createProcs({ home, tree, shell = shellArgv(), onChange = null, 
       }
       child.on('error', () => onChange?.({ owner, name }));
       child.unref();
+      stopped.delete(child.pid);
       child.once('exit', (code, signal) => {
         onChange?.({ owner, name });
-        if (onCrash && !expectStop.has(key) && !held.has(key) && (code !== 0 || signal)) {
+        if (onCrash && !stopped.delete(child.pid) && !expectStop.has(key) && !held.has(key) && (code !== 0 || signal)) {
           Promise.resolve(onCrash({ owner, name, port: Number(s.port) || 0, code, signal })).catch(() => {});
         }
       });
@@ -179,6 +182,7 @@ export function createProcs({ home, tree, shell = shellArgv(), onChange = null, 
     for (const m of ms.values()) {
       const talkBusy = [...m.users].some(id => busyTalks.has(id));
       if (!listen.has(m.s.port)) { lastUsed.delete(m.key); if (talkBusy && await wakeOne(m)) dirty = true; continue; }
+      if (!canStart) continue;
       if (!lastUsed.has(m.key)) lastUsed.set(m.key, now());
       const idle = Number(m.s.idle ?? IDLE_MIN);
       if (!(idle > 0)) continue;
@@ -201,9 +205,13 @@ export function createProcs({ home, tree, shell = shellArgv(), onChange = null, 
     if (hold) held.add(key);
     expectStop.add(key);
     const kill = async p => {
+      stopped.add(p);
       killTree(p, 'SIGTERM');
       for (let i = 0; i < 20 && alive(p); i++) await sleep(150);
-      if (alive(p)) killTree(p, 'SIGKILL');
+      if (!alive(p)) return;
+      killTree(p, 'SIGKILL');
+      // 等它真没了、端口放开再往下走（重启紧接着就要起新的）
+      for (let i = 0; i < 20 && alive(p); i++) await sleep(50);
     };
     try {
       await withBook(async pids => {

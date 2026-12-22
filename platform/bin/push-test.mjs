@@ -8,7 +8,7 @@
 // 英文界面巡检、攻击测试在优化那类里跑（bin/export-checks.mjs），导出的仓库审不审归导出测试（bin/export-review.mjs）。结果记进数据目录的 push-tests.json（测试页「推送」那一档）。
 //   node platform/bin/push-test.mjs [unit pushunit tpl-<模板> windows]   只跑这几步
 //   node platform/bin/push-test.mjs --hook   pre-push 钩子用：这份代码已经整档全过就直接放行
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -28,6 +28,13 @@ const only = process.argv.slice(2).filter(a => !a.startsWith('--'));
 const started = Date.now(), stamp = codeStamp(plat);
 // 模板的代码也算：钩子放行要平台和模板都是测过的那份
 const tplStamp = codeStamp(path.join(path.dirname(plat), 'templates'));
+const gitRev = (cwd, ref) => {
+  try { return execFileSync('git', ['rev-parse', ref], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000 }).trim(); }
+  catch { return ''; }
+};
+const head = gitRev(plat, 'HEAD');
+const testedHead = head && stamp && gitRev(plat, `${head}:./`).slice(0, 12) === stamp
+  && gitRev(path.join(path.dirname(plat), 'templates'), `${head}:./`).slice(0, 12) === tplStamp ? head : '';
 
 // 跑一条命令（quiet 时攒着结束整段打出来，避免并行输出交错），回 { code, text }
 const sh = (cmd, args, opts = {}) => new Promise(resolve => {
@@ -97,10 +104,10 @@ const stepDefs = [
       for (const d of dirs) await sh('git', ['init', '-q', d], { quiet: true });
       const c = await winCheck(dirs);
       for (const x of c.results) console.log(`${x.ok ? '✔' : '✖'} Windows 实机 ${x.name}：${x.note}`);
-      if (!c.ok) return { ok: false, note: c.results.filter(x => !x.ok).map(x => `${x.name}：${x.note}`).join('；') + '（那台睡着了先叫醒；实在要先推用 git push --no-verify）' };
+      if (!c.ok) return { ok: false, note: c.results.filter(x => !x.ok).map(x => `${x.name}：${x.note}`).join('；') };
       // 等本机推送档与模板全过后才换装，避免把未过本机测试的版本装到 Windows 上
       const localOk = await localAllOk;
-      if (!localOk) return { ok: true, note: `${c.results.length} 个仓库全过；本机测试未全过，暂不换装` };
+      if (!localOk) return { ok: true, note: `${c.results.length} 个仓库全过；${only.length ? '只跑了部分步骤' : '本机测试未全过'}，暂不换装` };
       // 测过了：把那台装着的换成这份。换不成（那台的对话一直在跑之类）不拦推送，写进备注
       const d = await winDeploy(dirs);
       for (const n of d.notes || []) console.log(`${d.ok ? '✔' : '·'} Windows 实机 ${n}`);
@@ -157,7 +164,7 @@ const localPromise = (async () => {
     localStep ? (console.log(`\n=== ${localStep.name} ===`), execStep(localStep)) : null,
     tplSteps.length ? runTemplates() : [],
   ]);
-  const ok = unitOk && (!lr || lr.ok || lr.skipped) && trs.every(x => x.ok || x.skipped);
+  const ok = !only.length && unitOk && (!lr || lr.ok || lr.skipped) && trs.every(x => x.ok || x.skipped);
   localAllOkResolve(ok);
 })();
 
@@ -165,10 +172,16 @@ const winPromise = winStep ? (console.log(`\n=== ${winStep.name}（与本机并�
 await Promise.all([localPromise, winPromise]);
 
 unlive();
+// 跑的工夫代码换了（别的对话合进了新提交）：测的是两份代码混着的，不算这份全过
+if (codeStamp(plat) !== stamp || codeStamp(path.join(path.dirname(plat), 'templates')) !== tplStamp) {
+  console.error('测试期间代码有变动，请对当前代码重跑');
+  resultsById.set('changed', { id: 'changed', name: '测试期间代码没变', ok: false, skipped: false, note: '跑的时候合进了新提交，重跑一遍', durationMs: 0 });
+  stepDefs.push({ id: 'changed' });
+}
 const results = orderedResults();
 const pass = results.filter(r => r.ok).length, fail = results.filter(r => !r.ok && !r.skipped).length, skipped = results.filter(r => r.skipped).length;
 // 只跑了其中几步的记成 partial：测试页不拿它算「测的就是这份代码」
-const entry = { at: started, stamp, tplStamp, durationMs: Date.now() - started, ok: fail === 0, pass, fail, skipped, ...(only.length ? { partial: true } : {}), steps: results, failed: results.filter(r => !r.ok && !r.skipped).map(r => r.name), platform: process.platform };
-await recordTestRun(path.join(home, 'push-tests.json'), entry);
+const entry = { at: started, stamp, tplStamp, durationMs: Date.now() - started, ok: fail === 0, pass, fail, skipped, ...(only.length ? { partial: true } : {}), ...(testedHead ? { head: testedHead } : {}), steps: results, failed: results.filter(r => !r.ok && !r.skipped).map(r => r.name), platform: process.platform };
+await recordTestRun(path.join(home, 'push-tests.json'), entry, { keep: Infinity });
 console.log(`\n推送档测试：${results.map(r => `${r.ok ? '✔' : r.skipped ? '﹣' : '✖'} ${r.name}${r.note ? `（${r.note}）` : ''}`).join('\n            ')}\n过了 ${pass}，没过 ${fail}，跳过 ${skipped}，用了 ${Math.round(entry.durationMs / 60000)} 分钟`);
 process.exit(fail ? 1 : 0);

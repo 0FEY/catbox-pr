@@ -28,7 +28,7 @@ if (git -C $Dir status --porcelain --untracked-files=no) {
   $keep = Join-Path $base 'local-changes'
   New-Item -ItemType Directory -Force $keep | Out-Null
   $f = Join-Path $keep ($Name + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.patch')
-  git -C $Dir diff HEAD --output=$f
+  git -C $Dir diff --binary HEAD --output=$f
   Write-Output "SAVED LOCAL CHANGES $f"
 }
 git -C $Dir fetch -q $bundle refs/wincheck/snap
@@ -46,6 +46,7 @@ if ($Name -eq 'catbox') {
   cmd /c "npm install --no-audit --no-fund >nul 2>&1"
   if ($LASTEXITCODE -ne 0) { Write-Output 'NPM INSTALL FAILED' }
   node bin/chat-agents-migrate.mjs --write | Out-Null
+  if ($LASTEXITCODE -ne 0) { Write-Output 'MIGRATE FAILED' }
   Pop-Location
 }
 if ($Name -eq 'cupcat') { node (Join-Path $Dir 'install.mjs') | Out-Null; if ($LASTEXITCODE -ne 0) { Write-Output 'CUPCAT INSTALL FAILED' } }
@@ -63,14 +64,28 @@ $log = Join-Path $base 'restart.log'
   $rc = $LASTEXITCODE
   if ($rc -eq 0 -and $App) {
     $exe = Join-Path $env:LOCALAPPDATA 'Programs\\CatBox\\CatBox.exe'
-    $wasOpen = [bool](Get-Process CatBox -ErrorAction SilentlyContinue)
-    Get-Process CatBox -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Sleep -Seconds 2
-    node platform\\scripts\\build-app.mjs --no-shortcut
-    $rc = $LASTEXITCODE
-    # 打包成了记下这份外壳代码，下次一样就不再打
-    if ($rc -eq 0) { (git rev-parse HEAD:platform/app).Trim() | Out-File -FilePath (Join-Path $base 'app-built.txt') -Encoding ascii }
-    if ($wasOpen -and (Test-Path $exe)) { Start-Process $exe }
+    $session = (Get-Process -Id $PID).SessionId
+    $findShells = { Get-Process CatBox -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session -and $_.Path -eq $exe } }
+    $shells = @(& $findShells)
+    $wasOpen = $shells.Count -gt 0
+    if ($wasOpen) {
+      $packed = Get-Content -Raw (Join-Path (Split-Path $exe) 'resources\\repo.json') -ErrorAction SilentlyContinue | ConvertFrom-Json
+      if ($packed.quitForUpdate) {
+        Start-Process -FilePath $exe -ArgumentList '--quit-for-update' -Wait
+        $shells | Wait-Process -Timeout 30
+      }
+      if (@(& $findShells).Count) {
+        Write-Output 'APP STILL OPEN'
+        $rc = 4
+      }
+    }
+    if ($rc -eq 0) {
+      node platform\\scripts\\build-app.mjs --no-shortcut
+      $rc = $LASTEXITCODE
+      # 打包成了记下这份外壳代码，下次一样就不再打
+      if ($rc -eq 0) { (git rev-parse HEAD:platform/app).Trim() | Out-File -FilePath (Join-Path $base 'app-built.txt') -Encoding ascii }
+      if ($wasOpen -and (Test-Path $exe)) { Start-Process $exe }
+    }
   }
   "EXIT $rc"
 } *>&1 | Out-File -FilePath $log -Encoding utf8
@@ -81,7 +96,7 @@ const runInDesktop = app => [
   `$base = Join-Path $HOME '${REMOTE_DIR}'`,
   `Remove-Item -Force (Join-Path $base 'restart.log') -ErrorAction SilentlyContinue`,
   // conhost --headless：连一闪的黑窗口都不出
-  `$arg = '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File ' + (Join-Path $base 'restart.ps1')${app ? " + ' -App'" : ''}`,
+  `$arg = '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $base 'restart.ps1') + '"'${app ? " + ' -App'" : ''}`,
   `$a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument $arg`,
   `$p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive`,
   `Register-ScheduledTask -TaskName CatBoxDeploy -Action $a -Principal $p -Force | Out-Null`,
@@ -120,7 +135,7 @@ async function deployNow(dirs, { config, log, waitMs }) {
       if (/NOT INSTALLED/.test(t)) { notes.push(`${name}：那台没装，跳过`); continue; }
       if (r.code !== 0 || !/UPDATED/.test(t)) { ok = false; notes.push(`${name}：没换成（${t.trim().split('\n').pop()}）`); continue; }
       const saved = /SAVED LOCAL CHANGES (.+)/.exec(t)?.[1]?.trim();
-      const warn = [...t.matchAll(/^(NPM INSTALL FAILED|CUPCAT INSTALL FAILED)/gm)].map(m => m[1]);
+      const warn = [...t.matchAll(/^(NPM INSTALL FAILED|MIGRATE FAILED|CUPCAT INSTALL FAILED)/gm)].map(m => m[1]);
       if (warn.length) ok = false;
       if (/APP CHANGED/.test(t)) app = true;
       notes.push(`${name}：换好了${saved ? `（原来的本地改动存在 ${saved}）` : ''}${warn.length ? `，但 ${warn.join('、')}` : ''}`);
@@ -142,7 +157,9 @@ async function deployNow(dirs, { config, log, waitMs }) {
     if (code === 0) notes.push(app ? '服务重启了，外壳重新打包好了' : '服务重启了');
     else {
       ok = false;
-      const why = /暂不重启对话服务/.test(last) ? '那台有对话一直在跑，等了也没空下来，服务没重启（代码已经换了，下次重启生效）' : Number.isNaN(code) ? '等了太久还没重启完' : `重启没成（退出码 ${code}）`;
+      const why = /暂不重启对话服务/.test(last) ? '那台有对话一直在跑，等了也没空下来，服务没重启（代码已经换了，下次重启生效）'
+        : /^APP STILL OPEN/m.test(last) ? 'Windows 外壳仍在运行，请从托盘退出猫窝后再重试换装'
+          : Number.isNaN(code) ? '等了太久还没重启完' : `重启没成（退出码 ${code}）`;
       notes.push(why);
     }
   } finally { rmSync(tmp, { recursive: true, force: true }); }

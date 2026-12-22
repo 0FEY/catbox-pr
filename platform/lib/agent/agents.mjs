@@ -190,10 +190,10 @@ export function withTune(command, id, tune = {}, base) {
   const model = safe(tune.model), effort = TUNES[id].efforts.includes(tune.effort) ? tune.effort : '', context = TUNES[id].contexts?.includes(tune.context) ? tune.context : '';
   let out = String(command || '');
   const kind = id === 'codex' ? 'codex' : 'other';
-  if (model || context) out = out.replace(FLAG_RE.model[kind], '');
-  if (effort) out = out.replace(FLAG_RE.effort[kind], '');
-  // 命令里本来写死的模型（比如 sonnet）不跟着 Claude 设置走：模型没选、上下文也没选时，不动它
+  // 命令里本来写死的模型（比如 sonnet）不跟着 Claude 设置走：只有真要换模型时才删旧参数
   const flags = tuneFlags(id, { model, effort, context }, model || context ? base : '');
+  if (new RegExp(FLAG_RE.model[kind].source).test(` ${flags}`)) out = out.replace(FLAG_RE.model[kind], '');
+  if (effort) out = out.replace(FLAG_RE.effort[kind], '');
   return flags ? `${out.trimEnd()} ${flags}` : out;
 }
 export function shellOf(agent, tune, base) {
@@ -220,6 +220,8 @@ export function runAgentCommand(command, prompt, { timeoutMs = 360e3, cwd = tmpd
     let out = '', err = '', settled = false;
     const finish = (fn, value) => { if (settled) return; settled = true; clearTimeout(timer); fn(value); };
     const timer = setTimeout(() => { job.kill(); finish(reject, new Error(`${Math.round(timeoutMs / 60e3)} 分钟没答`)); }, timeoutMs);
+    job.stdout.setEncoding('utf8');
+    job.stderr.setEncoding('utf8');
     job.stdout.on('data', d => { if (out.length < MAX_OUTPUT) out += d; });
     job.stderr.on('data', d => { err = (err + d).slice(-2000); });
     job.on('error', e => finish(reject, new Error(e.code === 'ENOENT' ? `找不到命令 ${argv[0]}` : e.message)));
@@ -275,7 +277,17 @@ function makeAgents({ store, has = installed, workDir = tmpdir(), runner = (comm
   const tunes = async () => {
     if (!finding || Date.now() - foundAt > keepMs) {
       foundAt = Date.now(); keepMs = Infinity;
-      finding = models().catch(() => ({})).then(got => { foundAt = Date.now(); keepMs = Object.keys(TUNES).every(id => TUNES[id].models || got[id]) ? MODELS_MS : MODELS_RETRY_MS; lastFound = got; return got; });
+      const pending = models().catch(() => ({})).then(got => {
+        if (finding === pending) {
+          foundAt = Date.now();
+          keepMs = Object.keys(TUNES).every(id => TUNES[id].models || got[id]) ? MODELS_MS : MODELS_RETRY_MS;
+          // 某家探测失败时保留上次查到的清单和强度。明确返回空清单时仍以新结果为准。
+          lastFound = { ...lastFound, ...got };
+          return lastFound;
+        }
+        return got;
+      });
+      finding = pending;
     }
     const found = await finding;
     return Object.fromEntries(Object.entries(TUNES).map(([id, t]) => { const models = t.models || found[id]; return [id, models ? { ...t, models: byPrice(models) } : t]; }));
@@ -283,7 +295,7 @@ function makeAgents({ store, has = installed, workDir = tmpdir(), runner = (comm
   const read = async () => (await store.read(null)) || { current: 'claude', overrides: {}, custom: [] };
   const listOf = cfg => [...BUILTIN_AGENTS.filter(a => has(a)).map(a => ({ ...a, builtin: true, defaultCommand: withTune(a.command, a.id, cfg.tune?.[a.id]), command: withTune(cfg.overrides?.[a.id] || a.command, a.id, cfg.tune?.[a.id]) })), ...(cfg.custom || []).map(a => ({ ...a, builtin: false }))];
   const current = async () => { const cfg = await read(), list = listOf(cfg); return list.find(a => a.id === cfg.current) || list[0]; };
-  const ask = async (prompt, opts) => runner((await current()).command, prompt, opts);
+  const ask = async (prompt, opts) => { const cur = await current(); if (!cur) throw new Error('没有可用的 Agent'); return runner(cur.command, prompt, opts); };
   const builtinIds = new Set(BUILTIN_AGENTS.map(a => a.id));
   const imageIds = cfg => {
     const installed = new Set(listOf(cfg).map(a => a.id));
@@ -392,7 +404,7 @@ function makeAgents({ store, has = installed, workDir = tmpdir(), runner = (comm
   // 终端里怎么开：want 是这一段对话自己选的 Agent（没选或已经没有这个 Agent 就用设置里的）；
   // own 是这一段自己选的模型、强度（{ Agent 编号: { model, effort } }），选了的盖过设置里的，没选的跟设置
   const tuneFor = (cfg, id, own) => { const mine = own?.[id], base = { ...splitLevel(id, cfg.tune?.[id] || {}), window: okWindow(cfg.window), askBeforeAct: !!cfg.askBeforeAct }; return mine ? { ...base, model: safe(mine.model), effort: TUNES[id]?.efforts.includes(mine.effort) ? mine.effort : '' } : base; };
-  const shell = async (want, own) => { const cfg = await read(), list = listOf(cfg), a = (want && list.find(x => x.id === want)) || await current(); return { ...shellOf(a, tuneFor(cfg, a.id, own)), tune: tuneFor(cfg, a.id, own) }; };
+  const shell = async (want, own) => { const cfg = await read(), list = listOf(cfg), a = (want && list.find(x => x.id === want)) || await current(); if (!a) throw new Error('没有可用的 Agent'); return { ...shellOf(a, tuneFor(cfg, a.id, own)), tune: tuneFor(cfg, a.id, own) }; };
   // 这个 Agent 能选的模型（{ id, name, efforts }，efforts 空的是这个模型不能选强度）和强度
   const choices = async id => { const t = (await tunes())[id]; return t ? { models: (t.models || []).map(m => (typeof m === 'string' ? { id: m, name: m, efforts: t.efforts } : m)), efforts: t.efforts } : { models: [], efforts: [] }; };
   // 有哪些 Agent（编号、名字），剪辑页每段对话的下拉框用
@@ -401,5 +413,6 @@ function makeAgents({ store, has = installed, workDir = tmpdir(), runner = (comm
   const hiddenModels = async () => { const cfg = await read(); return Array.isArray(cfg.hiddenModels) ? cfg.hiddenModels : []; };
   const onLimit = async () => onLimitOf(await read());
   const lastTunes = async () => { const cfg = await read(); return Object.fromEntries(Object.entries(cfg.tune || {}).map(([id, t]) => [id, splitLevel(id, t)])); };
-  return { ask, current, image, handle, shell, names, choices, save, hiddenModels, onLimit, lastTunes };
+  const refreshModels = () => { finding = null; lastFound = {}; };
+  return { ask, current, image, handle, shell, names, choices, save, hiddenModels, onLimit, lastTunes, refreshModels };
 }

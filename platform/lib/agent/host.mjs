@@ -40,7 +40,7 @@ export function versionNote(agent, have) {
 }
 
 // onNative(条, Agent, 新会话编号, 目录)：底下新开了一段时报出来，由CatBox服务记下（以后按它接）
-// version(Agent)：查装的版本（每个 Agent 这次只查一次）
+// version(Agent)：查装的版本（内置驱动默认查版本，每个 Agent 只查一次）
 // 对话页能显示的本机图片：图片后缀、在给的几个目录里面（按真实路径算，软链绕不出去）
 export const IMAGE_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
 const HOME_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -54,14 +54,17 @@ const AGENT_IMAGE_ROOTS = [
 export async function imageIn(want, roots) {
   if (want.startsWith('file://')) { try { want = fileURLToPath(want); } catch { return ''; } }
   if (!path.isAbsolute(want) || !IMAGE_TYPES[path.extname(want).toLowerCase()]) return '';
-  const real = await realpath(want).catch(() => '');
+  // 先照字面找，没有再当成网址编码过的（空格写成 %20）找一次
+  let plain = want;
+  try { plain = decodeURIComponent(want); } catch { /* 名字里真有 % */ }
+  const real = await realpath(want).catch(() => realpath(plain)).catch(() => '');
   if (!real || !(await stat(real).catch(() => null))?.isFile()) return '';
   for (const r of roots.filter(Boolean)) { const top = await realpath(r).catch(() => ''); if (top && (real === top || real.startsWith(top + path.sep))) return real; }
   return '';
 }
 // 没人看着、闲着的对话最多留这么多个热着（一个 Agent 进程两三百兆）：一口气点开二十段，超出的先收最早闲下来的，再点开从对话记录接上
 export const MAX_IDLE = 3;
-export function createAgentHost({ runtimeDir, archiveDir = '', drivers = DRIVERS, tune = {}, onNative = () => {}, onLimit = () => {}, stillWaiting = async () => false, version = cliVersion, ensureLocal = ensureOllama, unloadLocal = unloadOllama, localIdleMs = LOCAL_IDLE_MS, localLeaveMs = 3000, maxIdle = MAX_IDLE }) {
+export function createAgentHost({ runtimeDir, archiveDir = '', drivers = DRIVERS, tune = {}, onNative = () => {}, onLimit = () => {}, stillWaiting = async () => false, version = agent => drivers[agent] === DRIVERS[agent] ? cliVersion(agent) : '', ensureLocal = ensureOllama, unloadLocal = unloadOllama, localIdleMs = LOCAL_IDLE_MS, localLeaveMs = 3000, maxIdle = MAX_IDLE }) {
   const versions = new Map();
   const file = path.join(runtimeDir, 'agent-modes.json');
   const cacheDir = path.join(runtimeDir, 'chat-cache');
@@ -240,6 +243,13 @@ export function createAgentHost({ runtimeDir, archiveDir = '', drivers = DRIVERS
     if (wasLocal && !hasLiveLocal()) void Promise.resolve(unloadLocal()).catch(() => {});
   }
   const list = () => [...sessions.values()].filter(s => s.phase !== 'gone').map(s => ({ id: s.id, kind: 'chat', agent: s.agent, startedAt: s.startedAt, outAt: s.outAt, doneAt: s.doneAt, phase: s.phase, why: s.why(), native: s.native(), queued: s.queued?.() || [], limit: s.limit?.() || null }));
+  let lastNoteAt = 0;
+  async function platformNote(id, text, cwd) {
+    const s = sessions.get(id);
+    const at = lastNoteAt = Math.max(Date.now(), lastNoteAt + 1);
+    s?.note(text, at);
+    await archive?.append(id, [{ k: 'note', text, at }], { home: cwd, agent: s?.agent, native: s?.native() });
+  }
   const get = id => sessions.get(id);
 
   // send、readBody 由终端服务给（它已经认过口令）
@@ -277,8 +287,18 @@ export function createAgentHost({ runtimeDir, archiveDir = '', drivers = DRIVERS
     if (req.method === 'GET' && p === '/api/agent/image') {
       const file = await imageIn(String(url.searchParams.get('path') || ''), [cwds.get(id), HOME_DIR, path.dirname(runtimeDir), ...AGENT_IMAGE_ROOTS]);
       if (!file) { send(404, { error: '没有这张图' }); return true; }
-      res.writeHead(200, { 'Content-Type': IMAGE_TYPES[path.extname(file).toLowerCase()], 'Cache-Control': 'no-cache' });
-      createReadStream(file).pipe(res);
+      const mime = IMAGE_TYPES[path.extname(file).toLowerCase()];
+      if (!mime) { send(404, { error: '没有这张图' }); return true; }
+      const stream = createReadStream(file);
+      res.on('close', () => { if (!res.writableEnded) stream.destroy(); });
+      stream.on('error', () => {
+        if (!res.headersSent) send(404, { error: '没有这张图' });
+        else res.destroy();
+      });
+      stream.once('open', () => {
+        res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'no-cache' });
+        stream.pipe(res);
+      });
       return true;
     }
     if (req.method !== 'POST') return false;
@@ -362,6 +382,7 @@ export function createAgentHost({ runtimeDir, archiveDir = '', drivers = DRIVERS
     return reason;
   }
   function reloadAll({ agent = '', reason = '' } = {}) {
+    if (agent) versions.delete(agent); else versions.clear();
     const ids = [], deferred = [];
     for (const s of [...sessions.values()]) {
       if (s.phase === 'gone') continue;
@@ -392,5 +413,5 @@ export function createAgentHost({ runtimeDir, archiveDir = '', drivers = DRIVERS
     for (const id of [...sessions.keys()]) close(id);
     return interrupted;
   }
-  return { modeOf, setMode, sweep, canChat, open, close, clearCache, reload, reloadAll, holdForBackground, shutdown, pendingInterrupted, list, get, handle, closeAll: () => { for (const id of [...sessions.keys()]) close(id); } };
+  return { modeOf, setMode, sweep, canChat, open, close, clearCache, reload, reloadAll, holdForBackground, shutdown, pendingInterrupted, list, get, handle, platformNote, closeAll: () => { for (const id of [...sessions.keys()]) close(id); } };
 }

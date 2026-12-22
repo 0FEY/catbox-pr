@@ -12,6 +12,53 @@ const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const browser = await openBrowser();
 test.after(() => browser?.close());
 
+test('设置 › Agent：复选框启停对话模型，展示安装与发行版本', { skip: !browser }, async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-agent-settings-'));
+  const home = path.join(top, 'home');
+  await mkdir(home, { recursive: true });
+  const claude = {
+    current: '2.1.337', latest: '2.1.354', installedAt: Date.now() - 5 * 86400e3, canUpdate: true, models: { opus: 'Opus 5.5', fable: 'Fable 5.2' },
+  };
+  const cache = () => writeFile(path.join(home, 'agent-versions.json'), JSON.stringify({ agents: { claude } }));
+  await cache();
+  const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), templatesDir: path.join(top, 'templates'), agentOptions: { has: a => a.id === 'claude', models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  page.setDefaultTimeout(8000);
+  try {
+    const url = `http://127.0.0.1:${box.server.address().port}/raw/catbox/tabs/settings/index.html?lang=zh#agent`;
+    await page.goto(url);
+    const opus = page.getByRole('checkbox', { name: 'Opus 5.5' });
+    await opus.waitFor();
+    assert.equal(await opus.evaluate(input => input.tagName + ':' + input.type), 'INPUT:checkbox');
+    assert.equal(await opus.isChecked(), true);
+    const saved = page.waitForResponse(r => r.url().endsWith('/api/agents/models') && r.request().method() === 'POST');
+    await opus.press('Space');
+    assert.deepEqual((await (await saved).json()).hidden, ['claude:opus']);
+    await page.reload();
+    await opus.waitFor();
+    assert.equal(await opus.isChecked(), false);
+    assert.equal(await page.getByRole('checkbox', { name: 'Fable 5.2' }).isChecked(), true);
+    const release = page.locator('[data-agent-version="claude"] .ag-version-release');
+    const update = release.getByRole('button', { name: '有新版 · 更新' });
+    await update.waitFor();
+    assert.match(await release.textContent(), /^最新版本2\.1\.354有新版 · 更新$/);
+    assert.deepEqual(await page.locator('[data-agent-version="claude"] .ag-version-value').allTextContents(), ['2.1.337', '2.1.354', '5天前']);
+    assert.equal(await page.getByRole('button', { name: /全选|仅留默认/ }).count(), 0);
+    assert.doesNotMatch(await page.locator('#chat-models .ag-head').textContent(), /\b\d+\/\d+\b/);
+
+    Object.assign(claude, { current: claude.latest, canUpdate: false });
+    await cache();
+    await page.reload();
+    await release.getByText('已是最新', { exact: true }).waitFor();
+    assert.equal(await release.getByRole('button').count(), 0);
+  } finally {
+    await page.close();
+    box.server.closeAllConnections?.(); box.server.close();
+    await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test('设置页：存储旁边写一共占多大；备用模型那块只在「换备用模型」时出现；滑条、统计格和列表一样宽，跟着右栏变', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
   const top = await mkdtemp(path.join(tmpdir(), 'catbox-settings-'));
   const home = path.join(top, 'home');
@@ -267,7 +314,7 @@ test('设置页英文界面：Agent 名、模型名、生图档位、备份说�
     await page.goto(`http://127.0.0.1:${box.server.address().port}/raw/catbox/tabs/settings/index.html?lang=en`);
     await page.waitForSelector('.int-val', { state: 'attached' });
     await page.waitForSelector('#image-models .mchip', { state: 'attached' });
-    const han = await page.evaluate(() => [...document.querySelectorAll('#chat-models .ag-head b, #chat-models .mchip, #image-models .ag-head b, #image-models .mchip, .int-val')].map(e => e.textContent).join('\n').match(/[一-鿿]+/g));
+    const han = await page.evaluate(() => [...document.querySelectorAll('#chat-models .ag-head b, #chat-models .model-check, #image-models .ag-head b, #image-models .mchip, .int-val')].map(e => e.textContent).join('\n').match(/[一-鿿]+/g));
     assert.equal(han, null, `没有中文：${han}`);
     const text = await page.evaluate(() => document.body.textContent);
     for (const want of ['Goose (local)', 'Hy4 flash', 'gpt-image-1.5 · high', 'Local (Z-Image)', 'Hourly incremental snapshots', 'No remote repository set up']) assert.ok(text.includes(want), want);
@@ -437,4 +484,91 @@ test('皮肤命名与默认黑夜 + 桌面三栏与分割线零空隙', { skip: 
     box.server.closeAllConnections?.(); box.server.close();
     await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
+});
+
+// 一套带两家模型的设置页；reply 收每个 /api/agents* 请求，回 'pass' 就交给真服务
+async function settingsPage(t, agents, reply) {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-settings-fail-')), home = path.join(top, 'home');
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(home, 'roots.json'), '[]');
+  await writeFile(path.join(home, 'agents.json'), JSON.stringify(agents));
+  const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), templatesDir: path.join(top, 'templates'), agentOptions: { has: a => a.id === 'claude', models: async () => ({}) } });
+  await new Promise(r => box.server.listen(0, '127.0.0.1', r));
+  const page = await browser.newPage({ viewport: { width: 700, height: 900 } }), said = [];
+  t.after(async () => { await page.close(); box.server.closeAllConnections?.(); box.server.close(); await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
+  page.on('dialog', d => { said.push(d.message()); void d.accept(); });
+  await page.route(u => /^\/api\/agents(\/models)?$/.test(u.pathname), async route => { if (await reply(route) === 'pass') await route.continue(); });
+  const base = `http://127.0.0.1:${box.server.address().port}`;
+  const saved = async () => JSON.parse(await readFile(path.join(home, 'agents.json'), 'utf8'));
+  return { page, base, said, saved };
+}
+const noUi = browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）';
+
+test('设置页和备用模型弹窗：没读到就说没连上、给重试，不摆能点的假控件；连上后原来选的都在', { skip: noUi }, async t => {
+  const fallbacks = ['claude:opus|high', 'claude:sonnet|high'];
+  let down = true;
+  const { page, base, saved } = await settingsPage(t, { onLimit: { mode: 'wait', fallbacks }, askBeforeAct: true }, route => (down && route.request().method() === 'GET' ? route.fulfill({ status: 503, body: '{}' }) : 'pass'));
+  await page.goto(`${base}/raw/catbox/tabs/settings/index.html?lang=zh#agent`);
+  await page.waitForSelector('#pane-agent > .load-fail');
+  assert.equal(await page.locator('#limit-modes .pill:visible, #askact:visible, #windows:visible').count(), 0);
+  down = false;
+  await page.click('#pane-agent > .load-fail button');
+  await page.waitForSelector('#limit-modes .pill:visible');
+  assert.equal(await page.isChecked('#askact'), true);
+  const post = page.waitForResponse(r => r.url().endsWith('/api/agents') && r.request().method() === 'POST');
+  await page.click('#limit-modes .pill:nth-child(3)');
+  await post;
+  assert.deepEqual((await saved()).onLimit, { mode: 'switch', fallbacks });
+
+  down = true;
+  await page.goto(`${base}/raw/catbox/tabs/settings/fallback.html?lang=zh`);
+  await page.waitForSelector('#card .load-fail');
+  assert.equal(await page.isDisabled('#ok'), true);
+  down = false;
+  await page.click('#card .load-fail button');
+  await page.waitForFunction(() => document.querySelectorAll('#order .mp-chip').length === 2 && !document.getElementById('ok').disabled);
+});
+
+test('停用模型：连点几个都存上，存着的时候晚到的旧清单不盖；没存上就说一声、勾选退回', { skip: noUi }, async t => {
+  let hold = null, broken = false;
+  const posts = [];
+  const { page, base, said, saved } = await settingsPage(t, {}, async route => {
+    const r = route.request();
+    if (r.method() === 'POST' && r.url().endsWith('/models')) { posts.push(1); if (broken) return route.fulfill({ status: 500, body: '{}' }); if (hold) await hold.promise; }
+    return 'pass';
+  });
+  await page.goto(`${base}/raw/catbox/tabs/settings/index.html?lang=zh#agent`);
+  const boxes = page.locator('#chat-models .model-check input');
+  await boxes.first().waitFor();
+  const n = await boxes.count();
+  assert.ok(n >= 3, `要有三个以上的模型（${n}）`);
+  hold = Promise.withResolvers();
+  await boxes.nth(0).uncheck();
+  // 第一次还没存完，别处的变动让页面重取清单
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await boxes.nth(1).uncheck();
+  hold.resolve(); hold = null;
+  for (const end = Date.now() + 5000; ((await saved()).hiddenModels || (await saved()).hidden || []).length !== 2;) {
+    if (Date.now() > end) assert.fail('停用两个模型后未在 5 秒内都存上');
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+  }
+  assert.deepEqual([await boxes.nth(0).isChecked(), await boxes.nth(1).isChecked()], [false, false]);
+  broken = true;
+  if (n > 3) {
+    await boxes.nth(2).click();
+    await page.waitForFunction(() => document.querySelectorAll('#chat-models .model-check input')[2].checked);
+    assert.equal(said.length, 1);
+  }
+});
+
+test('备份页没读到：说没连上、给重试，不说「还没选备份存到哪」', { skip: noUi }, async t => {
+  const { page, base } = await settingsPage(t, {}, () => 'pass');
+  let down = true;
+  await page.route('**/api/dev/backup-stats', r => (down ? r.fulfill({ status: 503, body: '{}' }) : r.fulfill({ json: { target: { kind: 'timemachine', configured: true }, runs: {}, stats: null } })));
+  await page.goto(`${base}/raw/catbox/tabs/settings/index.html?lang=zh#data`);
+  await page.waitForSelector('#bk-head .load-fail');
+  assert.doesNotMatch(await page.textContent('#bk-head'), /还没选/);
+  down = false;
+  await page.click('#bk-head .load-fail button');
+  await page.waitForFunction(() => /整机备份/.test(document.getElementById('bk-head').textContent));
 });

@@ -15,7 +15,7 @@ const lines = f => existsSync(f) ? readFileSync(f, 'utf8').split(/\r?\n/).map(s 
 
 test('Git 跟踪的代码里没有私人词（白名单里的除外）', { skip: !existsSync(path.join(docs, '私人词.txt')) || !existsSync(path.join(root, '.git')) }, () => {
   const words = lines(path.join(docs, '私人词.txt')), allow = lines(path.join(docs, '导出白名单.txt'));
-  const files = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 }).split('\0').filter(Boolean);
+  const files = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 }).split('\0').filter(f => f && existsSync(path.join(root, f)));
   const esc = w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const pats = words.map(w => [w, new RegExp(/^[\x00-\x7f]+$/.test(w) ? `(?<=^|[^A-Za-z0-9]|\\\\[ntrfvb0]|\\\\x[0-9A-Fa-f]{2}|\\\\u[0-9A-Fa-f]{4}|%[0-9A-Fa-f]{2})${esc(w)}(?![A-Za-z0-9])` : esc(w), 'i')]);
   const hits = [];
@@ -48,8 +48,8 @@ test('钥匙只在 runtime/：代码、模板、技能和对话目录里都没�
   assert.deepEqual(found, [], '钥匙搬进 ~/CatBox/runtime/（不进 Git、不进快照、不导出），程序从那里读');
 });
 
-test('数据库、视频原片、大模型不进 Git：仓库里没有，.gitignore 兜底拦着', () => {
-  const tracked = execFileSync('git', ['ls-files'], { cwd: root, encoding: 'utf8' }).split('\n').filter(f => /\.(sqlite3?|db|mp4|mov|mkv|gguf|safetensors|ckpt)$/i.test(f));
+test('数据库、视频原片、大模型不进 Git：仓库里没有，.gitignore 兜底拦着', { skip: !existsSync(path.join(root, '.git')) && '不是 Git 仓库' }, () => {
+  const tracked = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(f => /\.(sqlite3?|db|mp4|mov|mkv|gguf|safetensors|ckpt)$/i.test(f));
   assert.deepEqual(tracked, []);
   for (const f of ['x/a.sqlite3', 'x/a.db', 'x/a.mp4', 'x/a.mov', 'x/a.gguf']) {
     let ignored = true;

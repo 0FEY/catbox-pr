@@ -66,35 +66,6 @@ test('对话页：加载记录的遮罩、往上翻读更早的记录都是转�
   } finally { older.open(); await page.close(); srv.close(); }
 });
 
-test('猫窝欢迎卡：查 Agent、读模板时转圈；模板读失败说没连上、能重试，不说还没装', { skip }, async () => {
-  let tpl = gate(), fail = true;
-  const srv = await chatPageServer(async (req, res, p) => {
-    if (p === '/term/api/open') return json(res, { kind: 'chat' });
-    if (p === '/term/api/agent/stream') { res.writeHead(200, { 'Content-Type': 'text/event-stream' }); res.write(`data: ${JSON.stringify({ op: 'reset', items: [], phase: 'idle', now: Date.now() })}\n\n`); return; }
-    if (p === '/api/templates') { await tpl.wait(); return fail ? json(res, { error: 'x' }, 500) : json(res, { templates: [{ id: 'trip', name: '旅行' }] }); }
-  });
-  const page = await browser.newPage({ viewport: { width: 1000, height: 900 } });
-  const steps = () => page.evaluate(() => [...document.querySelectorAll('.welcome .wstep')].map(s => ({ spin: !!s.querySelector('.cb-loading.inline'), text: s.innerText })));
-  try {
-    await page.goto(`${srv.base}/term/chat?id=catbox`);
-    await page.waitForSelector('.welcome .wstep');
-    let [a, b] = await steps();
-    assert.ok(a.spin && !/正在查/.test(a.text), '还不知道装了哪些 Agent：转圈、不写字');
-    assert.ok(b.spin && !/还没装模板/.test(b.text), '模板还没读到：转圈，不先说还没装');
-    await page.evaluate(() => postMessage({ catbox: 'tune', models: [{ agent: 'claude', model: 'opus', name: 'Opus', group: 'Claude' }], agent: 'claude', model: 'opus', effort: '' }, '*'));
-    await page.waitForFunction(() => document.querySelector('.welcome .wstep')?.innerText.includes('Claude'));
-    tpl.open();
-    await page.waitForFunction(() => document.querySelector('.welcome')?.innerText.includes('没连上'));
-    [, b] = await steps();
-    assert.ok(!b.spin && !/还没装模板/.test(b.text), `读失败不说还没装：${b.text}`);
-    fail = false; tpl = gate();
-    await page.evaluate(() => [...document.querySelectorAll('.welcome .wlink')].find(x => x.textContent === '重试').click());
-    await page.waitForFunction(() => document.querySelector('.welcome .wstep:nth-of-type(2) .cb-loading, .welcome .wstep .cb-loading'));
-    tpl.open();
-    await page.waitForFunction(() => [...document.querySelectorAll('.welcome .wbtn')].some(x => x.textContent.includes('旅行')));
-  } finally { tpl.open(); await page.close(); srv.close(); }
-});
-
 test('对话页：额度圈没到前转圈，到了换成圈；选模型卡额度没读完转圈', { skip }, async () => {
   const srv = await chatPageServer(async (req, res, p) => {
     if (p === '/term/api/open') return json(res, { kind: 'chat' });

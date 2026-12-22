@@ -114,10 +114,17 @@ export function createGoogleAuth({ dir, fetch: get = fetch, now = Date.now, onDe
   // 断开：在谷歌那边吊销再删本机的（客户端凭据留着，下次连还用）。给了 group 只撤含它的那几把钥匙，别的钥匙不动；
   // 回这几把钥匙里除了 group 还有哪些范围（要重新授权补回来）。remote: false 只删本机（试用版的钥匙是从正式版抄来的同一把）
   async function revoke(group = '', { remote = true } = {}) {
-    const all = await tokens(), hit = group ? all.filter(t => groupsOf(t.scope).includes(group)) : all;
-    if (remote) for (const t of hit) await get(`${REVOKE}?${new URLSearchParams({ token: t.refresh_token })}`, { method: 'POST' }).catch(() => null);
-    const rest = all.filter(t => !hit.includes(t));
-    if (rest.length) await save(rest); else await rm(tokensFile, { force: true });
+    const pickHit = list => (group ? list.filter(t => groupsOf(t.scope).includes(group)) : list), hit = pickHit(await tokensStrict());
+    // 谷歌那边没撤成（断网、它出错）就先不删本机的：删了就再也没有钥匙去撤。400 是这把早就失效了，照删
+    if (remote) for (const t of hit) {
+      const r = await get(`${REVOKE}?${new URLSearchParams({ token: t.refresh_token })}`, { method: 'POST', signal: AbortSignal.timeout(15000) }).catch(() => null);
+      if (!r || (!r.ok && r.status !== 400)) throw new Error('没连上谷歌，授权还没撤掉，稍后再试');
+    }
+    // 等谷歌的工夫可能新授权了一把：重读再去掉命中的那几把
+    await inLine(async () => {
+      const gone = new Set(hit.map(t => t.refresh_token)), rest = (await tokensStrict()).filter(t => !gone.has(t.refresh_token));
+      if (rest.length) await save(rest); else await rm(tokensFile, { force: true });
+    });
     return [...new Set(hit.flatMap(t => groupsOf(t.scope)))].filter(g => g !== group);
   }
   return { client, tokens, status, authUrl, exchange, access, revoke, add, dir };

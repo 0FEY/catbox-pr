@@ -27,6 +27,9 @@ let chatModels = [];
 let hiddenSet = new Set();
 let agentInfo = null;
 let integrations = null;
+let updates = null, updatesLoaded = false, startingUpdate = '';
+const updateChat = new URLSearchParams(location.search).get('id') || 'catbox';
+
 
 const post = (u, got) => fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify(got) }).then(async r => { const j = await r.json().catch(() => null); return r.ok ? j : { ...(j && typeof j === 'object' ? j : {}), ok: false, error: j?.error || '没连上，稍后再试' }; }, e => { if (!(e instanceof TypeError)) throw e; return { ok: false, error: '没连上，稍后再试' }; });
 // 存设置没成（连不上、服务在重启）：说一声，页面上留着原来的值，不装作存好了
@@ -34,6 +37,16 @@ const post = (u, got) => fetch(u, { method: 'POST', headers: { 'Content-Type': '
 const T = s => (window.catboxT ? window.catboxT(s) : s);
 const sayFail = m => { const t = m || '没连上，稍后再试'; alert(window.catboxT ? window.catboxT(t) : t); };
 
+
+// 读接口：没连上、服务出错回 null（跟「真的空」分得开）
+const read = url => fetch(url).then(r => (r.ok ? r.json() : null)).catch(() => null);
+// 没读到的那块：说一声、给重试，不画成空的或默认值（照着假的一点就把真的盖掉）
+function failBox() {
+  const box = el('div', 'empty load-fail'), again = el('button', 'pickbtn', '重试');
+  again.type = 'button'; again.onclick = () => { box.replaceChildren(el('span', 'cb-loading inline')); void load().then(drawAll); };
+  box.append(el('span', '', '没连上'), ' ', again);
+  return box;
+}
 
 function syncTabs() {
   for (const b of $('subtabs').querySelectorAll('button[data-tab]')) {
@@ -117,7 +130,7 @@ function drawWindows() {
 const LIMIT_MODES = [{ key: 'stop', name: '停下' }, { key: 'wait', name: '等恢复后接着做' }, { key: 'switch', name: '换备用模型' }];
 const limitOf = () => agentInfo?.onLimit || { mode: 'wait', fallbacks: [] };
 async function saveLimit(patch) {
-  const saved = await post('/api/agents', { onLimit: { ...limitOf(), ...patch } }).catch(() => null);
+  const saved = await post('/api/agents', { onLimit: patch }).catch(() => null);   // 只发改的那样，别的由服务端留着
   if (!saved || saved.error) sayFail(saved?.error);
   if (saved?.onLimit) agentInfo = { ...agentInfo, onLimit: saved.onLimit };
   drawLimit();
@@ -141,8 +154,111 @@ function drawLimit() {
 }
 new BroadcastChannel('catbox-fallbacks').onmessage = e => { if (e.data?.onLimit) { agentInfo = { ...agentInfo, onLimit: e.data.onLimit }; drawLimit(); } };
 
-async function saveHidden() {
-  await post('/api/agents/models', { hidden: [...hiddenSet] }).catch(() => {});
+// 排队存，每次存那一刻的样子；存着的时候不拿重取的清单盖掉还没存的勾选，存完再对一次。没存上就说一声、照服务端的来
+let savingHidden = 0, hiddenLine = Promise.resolve();
+function saveHidden() {
+  savingHidden++;
+  hiddenLine = hiddenLine.then(async () => {
+    const saved = await post('/api/agents/models', { hidden: [...hiddenSet] }).catch(() => null);
+    savingHidden--;
+    if (!saved || saved.error) sayFail(saved?.error);
+    if (!savingHidden) await refreshChatModels(!saved || !!saved.error);
+  });
+  return hiddenLine;
+}
+
+function updatedAgo(at) {
+  if (!at) return '—';
+  const hours = Math.floor(Math.max(0, Date.now() - at) / 3600e3);
+  const format = new Intl.RelativeTimeFormat(window.catboxLang === 'en' ? 'en' : 'zh', { numeric: 'auto' });
+  return hours >= 24 ? format.format(-Math.floor(hours / 24), 'day') : hours ? format.format(-hours, 'hour') : T('刚刚');
+}
+function paintUpdates() {
+  const versions = updates?.versions?.agents || {};
+  for (const box of document.querySelectorAll('[data-agent-version]')) {
+    if (!updatesLoaded) { box.replaceChildren(el('span', 'cb-loading inline')); continue; }
+    const agent = box.dataset.agentVersion;
+    const v = versions[agent] || {};
+    const badge = (label, value) => {
+      const span = el('span'), datum = el('span', 'ag-version-value', value || '—');
+      datum.translate = false;
+      span.append(el('span', '', T(label)), datum);
+      return span;
+    };
+    const latest = badge('最新版本', v.latest);
+    if (v.latestAt) latest.title = new Date(v.latestAt).toLocaleString();
+    const release = el('span', 'ag-version-release');
+    release.append(latest);
+    const thisRunning = updates?.agents?.[agent]?.running || startingUpdate === agent;
+    if (box.hasAttribute('data-agent-upgradable') && (thisRunning || v.canUpdate)) {
+      const button = updateButton(agent);
+      button.disabled = !!(thisRunning || updates?.running || startingUpdate);
+      button.textContent = T(thisRunning ? '更新中' : '有新版 · 更新');
+      release.append(button);
+    } else if (v.current && v.latest && !v.canUpdate && !v.stale) {
+      release.append(el('span', 'ag-version-status', T('已是最新')));
+    }
+    // 上次点的更新没成：写在这，原因放悬停提示里（经过发起的对话也收得到）
+    const last = updates?.agents?.[agent];
+    if (last?.ok === false && !thisRunning) { const bad = el('span', 'ag-version-stale', T('更新失败')); bad.title = T(last.error || ''); release.append(bad); }
+    const age = badge('上次更新', updatedAgo(v.installedAt));
+    if (v.installedAt) age.title = new Date(v.installedAt).toLocaleString();
+    box.replaceChildren(badge('当前版本', v.current), release, age);
+    if (v.stale) box.append(el('span', 'ag-version-stale', T('版本来源暂不可用')));
+  }
+}
+let updatesRequest = 0;
+async function loadUpdates() {
+  const request = ++updatesRequest;
+  const next = await fetch('/api/agents/update').then(r => r.ok ? r.json() : null).catch(() => null);
+  if (request !== updatesRequest) return;
+  if (next) updates = next;
+  updatesLoaded = true;
+  paintUpdates();
+}
+let modelsRequest = 0;
+async function refreshChatModels(force = false) {
+  if (savingHidden) return;
+  const request = ++modelsRequest;
+  const next = await fetch('/api/agents/models').then(r => r.ok ? r.json() : null).catch(() => null);
+  if (savingHidden || request !== modelsRequest) return;
+  if (!Array.isArray(next?.models) || document.getElementById('pane-agent').dataset.wait) return;
+  const models = list => JSON.stringify(list.map(({ enabled, ...m }) => m));
+  const hidden = next.hidden || [];
+  if (!force && models(next.models) === models(chatModels) && hidden.length === hiddenSet.size && hidden.every(key => hiddenSet.has(key))) return;
+  chatModels = next.models;
+  hiddenSet = new Set(hidden);
+  drawChatModels();
+}
+function updateEvent(topic, data) {
+  if (topic === 'agent-update') void loadUpdates();
+  if (topic === 'usage' && data?.agent === 'models') void refreshChatModels();
+}
+if (window.parent !== window && 'BroadcastChannel' in window) {
+  new BroadcastChannel('catbox-events').onmessage = e => updateEvent(e.data?.topic, e.data?.data);
+} else if (typeof EventSource !== 'undefined') {
+  const source = new EventSource('/api/events');
+  source.addEventListener('agent-update', () => updateEvent('agent-update'));
+  source.addEventListener('usage', e => { try { updateEvent('usage', JSON.parse(e.data)); } catch { /* 忽略损坏的事件 */ } });
+}
+function updateButton(agent) {
+  const button = el('button', 'ag-update');
+  button.type = 'button';
+  button.dataset.agentUpdate = agent;
+  button.onclick = async () => {
+    if (startingUpdate || updates?.running) return;
+    startingUpdate = agent;
+    paintUpdates();
+    try {
+      const result = await post('/api/agents/update', { id: updateChat, agent });
+      if (!result?.ok) sayFail(result?.error);
+      await loadUpdates();
+    } finally {
+      startingUpdate = '';
+      paintUpdates();
+    }
+  };
+  return button;
 }
 
 function drawChatModels() {
@@ -162,42 +278,43 @@ function drawChatModels() {
     const head = el('div', 'ag-head');
     const left = el('div');
     const title = el('b', '', T(g.name)); title.translate = false;
-    const onCount = g.list.filter(m => !hiddenSet.has(`${m.agent}:${m.model}`)).length;
-    left.append(title, el('small', '', `${onCount}/${g.list.length}`));
-    const allOn = onCount === g.list.length;
-    const allBtn = el('button', 'ag-all', allOn ? '仅留默认' : '全选');
-    allBtn.type = 'button';
-    allBtn.onclick = async () => {
-      if (allOn) {
-        g.list.forEach((m, idx) => { const k = `${m.agent}:${m.model}`; if (idx === 0) hiddenSet.delete(k); else hiddenSet.add(k); });
-      } else {
-        for (const m of g.list) hiddenSet.delete(`${m.agent}:${m.model}`);
-      }
-      drawChatModels();
-      await saveHidden();
-    };
-    head.append(left, allBtn);
+    left.append(title);
+    const canUpgrade = ['claude', 'codex', 'antigravity'].includes(g.agent);
+    if (canUpgrade || agentInfo?.agents?.some(a => a.id === g.agent && a.builtin)) {
+      const versions = el('div', 'ag-version');
+      versions.dataset.agentVersion = g.agent;
+      versions.toggleAttribute('data-agent-upgradable', canUpgrade);
+      left.append(versions);
+    }
+    head.append(left);
 
     const wrap = el('div', 'ag-models');
+    const checks = [];
+    const syncChecks = () => {
+      const enabled = checks.filter(input => input.checked).length;
+      for (const input of checks) input.disabled = input.checked && enabled === 1;
+    };
     for (const m of g.list) {
       const key = `${m.agent}:${m.model}`;
-      const on = !hiddenSet.has(key);
-      const chip = el('button', 'mchip'); chip.type = 'button';
-      chip.setAttribute('aria-pressed', String(on));
+      const label = el('label', 'model-check');
+      const check = el('input');
+      check.type = 'checkbox';
+      check.checked = !hiddenSet.has(key);
       const nm = el('span', '', T(m.name)); nm.translate = false;
-      chip.append(el('i'), nm);
-      chip.onclick = async () => {
-        const curOn = g.list.filter(x => !hiddenSet.has(`${x.agent}:${x.model}`));
-        if (on && curOn.length <= 1) return;
-        if (on) hiddenSet.add(key); else hiddenSet.delete(key);
-        drawChatModels();
-        await saveHidden();
+      label.append(check, nm);
+      checks.push(check);
+      check.onchange = () => {
+        if (check.checked) hiddenSet.delete(key); else hiddenSet.add(key);
+        syncChecks();
+        void saveHidden();
       };
-      wrap.append(chip);
+      wrap.append(label);
     }
+    syncChecks();
     card.append(head, wrap);
     box.append(card);
   }
+  paintUpdates();
 }
 
 function drawImageModels() {
@@ -271,7 +388,8 @@ async function pickBackup(kind, folder = '') {
     const res = await post('/api/dev/backup-target', { kind, folder }).catch(() => null);
     if (!res?.ok) { pickErr = res?.error || '没存上，稍后再试'; return; }
     picking = false; pickKind = ''; pickFolder = '';
-    integrations = await fetch('/api/dev/integrations').then(r => r.json()).catch(() => integrations);
+    const next = await fetch('/api/dev/integrations').then(r => (r.ok ? r.json() : null)).catch(() => null);
+    if (next) integrations = next;
   } finally {
     pickBusy = false;
     drawIntegrations();
@@ -284,6 +402,7 @@ function backupPicker(b) {
   const input = el('input'); input.type = 'text'; input.spellcheck = false; input.translate = false;
   const cur = pickKind || b.kind;
   input.placeholder = '/Volumes/…'; input.value = pickKind === 'folder' ? pickFolder : b.kind === 'folder' ? (b.folder || '') : '';
+  input.oninput = () => { pickKind = 'folder'; pickFolder = input.value; };
   const save = el('button', 'int-btn main', '保存'); save.type = 'button'; save.disabled = pickBusy;
   const lockAll = () => { save.disabled = true; for (const x of seg.children) x.disabled = true; };
   save.onclick = () => { if (pickBusy || save.disabled) return; lockAll(); void pickBackup('folder', input.value.trim()); };
@@ -297,7 +416,7 @@ function backupPicker(b) {
     btn.onclick = () => {
       if (pickBusy || btn.disabled) return;
       for (const x of seg.children) x.setAttribute('aria-pressed', String(x === btn));
-      if (kind === 'folder') { folderBox.hidden = false; input.focus(); } else { folderBox.hidden = true; lockAll(); void pickBackup(kind); }
+      if (kind === 'folder') { pickKind = 'folder'; pickFolder = input.value; folderBox.hidden = false; input.focus(); } else { folderBox.hidden = true; lockAll(); void pickBackup(kind); }
     };
     seg.append(btn);
   }
@@ -309,6 +428,7 @@ function backupPicker(b) {
 function drawIntegrations() {
   const box = $('integrations');
   if (!box) return;
+  if (!integrations) { box.replaceChildren(failBox()); return; }
   box.textContent = '';
   const b = integrations?.backup || {};
   const g = integrations?.git || {};
@@ -349,7 +469,8 @@ const when = iso => { const d = new Date(iso); return Number.isNaN(+d) ? '' : `$
 
 // 连接：平台统一管的账号（Google、GitHub、各平台网页登录），所有项目都能用；没人用的标「闲置」；已连接的都能点两下删除（在用的第二下写明在用）
 let conns = [];
-const loadConns = () => fetch('/api/connections').then(r => r.json()).then(j => { conns = Array.isArray(j.list) ? j.list : []; }).catch(() => {});
+let connsFailed = false;
+const loadConns = () => read('/api/connections').then(j => { connsFailed = !j; if (j) conns = Array.isArray(j.list) ? j.list : []; });
 function connState(c) {
   if (c.kind === 'web' && c.unknown) return ['', '外壳未开'];
   if (!c.connected) return [c.users.length ? 'warn' : '', c.kind === 'web' ? '未登录' : '未连接'];
@@ -358,6 +479,7 @@ function connState(c) {
 }
 function drawConnections() {
   const box = $('connections');
+  if (connsFailed && !conns.length) { box.replaceChildren(failBox()); return; }
   if (!box) return;
   box.textContent = '';
   const used = c => c.connected || c.users.length;
@@ -402,6 +524,7 @@ function drawConnections() {
       btn.disabled = true;
       // Google 删一项是整个吊销后按剩下的重新授权：给了地址就直接打开谷歌授权页
       const res = await post('/api/connections/remove', { id: c.id, force: true }).catch(() => null);
+      if (!res || res.error) sayFail(res?.error);
       if (res?.url) window.open(res.url, '_blank');
       await loadConns(); drawConnections();
     });
@@ -409,7 +532,7 @@ function drawConnections() {
     box.append(row);
   }
 }
-const onConnEvent = async () => { const [, ig] = await Promise.all([loadConns(), fetch('/api/dev/integrations').then(r => r.json()).catch(() => null)]); if (ig) integrations = ig; drawConnections(); drawIntegrations(); };
+const onConnEvent = async () => { const [, ig] = await Promise.all([loadConns(), read('/api/dev/integrations')]); if (ig) integrations = ig; drawConnections(); drawIntegrations(); };
 const onDevices = () => { if (activeTab === 'conn') { void drawWebAccess(); void drawDevices(); } };
 // 存储：通用里一个按钮，点开在整个 App 上弹出
 // 存储旁边先写 CatBox 一共占了多大（和弹窗里「下面这些占」同一个数），算不出来就不写
@@ -424,20 +547,30 @@ if ('BroadcastChannel' in window && window.parent !== window) new BroadcastChann
 else if (typeof EventSource !== 'undefined') { const es = new EventSource('/api/events'); for (const t of ['connections', 'devices', 'inventory']) es.addEventListener(t, () => onTopic(t)); }
 
 // 皮肤和语言一取到就先画（这一步快）；Agent、连接要问各家命令行和账号，可能要好几秒，取到之前那几块转圈（data-wait）
-const loadTheme = () => fetch('/api/theme').then(r => r.json()).catch(() => ({})).then(t => { mode = t.mode || ''; lang = t.lang || 'zh'; });
+const loadTheme = () => read('/api/theme').then(t => { if (t) { mode = t.mode || ''; lang = t.lang || 'zh'; } });
 async function load() {
   const [, am, ag, ig] = await Promise.all([
     loadTheme(),
-    fetch('/api/agents/models').then(r => r.json()).catch(() => ({})),
-    fetch('/api/agents').then(r => r.json()).catch(() => ({})),
-    fetch('/api/dev/integrations').then(r => r.json()).catch(() => null),
+    read('/api/agents/models'),
+    read('/api/agents'),
+    read('/api/dev/integrations'),
     loadConns(),
   ]);
-  chatModels = Array.isArray(am.models) ? am.models : [];
-  hiddenSet = new Set(Array.isArray(am.hidden) ? am.hidden : []);
-  agentInfo = ag;
-  integrations = ig;
+  // 这次没读到的，留着上次读到的
+  if (am) { chatModels = Array.isArray(am.models) ? am.models : []; if (!savingHidden) hiddenSet = new Set(Array.isArray(am.hidden) ? am.hidden : []); modelsRead = true; }
+  if (ag) agentInfo = ag;
+  if (ig) integrations = ig;
 }
+let modelsRead = false;
+// Agent 那一页靠两份数据：没读齐就整页换成「没连上 · 重试」
+function drawAgentPane() {
+  const pane = $('pane-agent'), ready = !!agentInfo && modelsRead;
+  pane.querySelector(':scope > .load-fail')?.remove();
+  pane.toggleAttribute('data-fail', !ready);
+  if (!ready) { pane.prepend(failBox()); return; }
+  drawWindows(); drawAskAct(); drawLimit(); drawChatModels(); drawImageModels();
+}
+function drawAll() { drawPrefs(); drawIntegrations(); drawConnections(); drawAgentPane(); }
 
 // 安卓 App 专用：WebView 调试默认关，验收时在设置里打开
 function drawWebDebug() {
@@ -479,21 +612,14 @@ function drawAskAct() {
     cb.checked = !!agentInfo.askBeforeAct;
   };
 }
-drawWindows();
-drawAskAct();
-drawLimit();
-drawChatModels();
-drawImageModels();
+drawAgentPane();
+void loadUpdates();
 
-// 重启：「重启猫窝」让电脑上的猫窝 App 退出再打开（在 Mac 外壳里就是它自己；手机、浏览器里通知电脑上开着的那个）；
-// 手机、浏览器里另有「重启服务」（只把电脑上的服务重起，App 不动）。都借外壳问一声再动手
-{
-  const kind = (() => { try { return window.parent !== window && window.parent.catboxCanRelaunch?.() ? window.parent.catboxRelaunchKind?.() || 'app' : ''; } catch { return ''; } })();
-  $('sec-relaunch').hidden = !kind;
-  if (kind === 'remote') {
-    $('relaunch-hint').textContent = '让电脑上的猫窝 App 退出再自动打开，服务全部重起';
-    $('relaunch-svc-row').hidden = false;
+// 由外壳确认并执行重启。
+try {
+  if (window.parent !== window && typeof window.parent.catboxRelaunch === 'function') {
+    $('relaunch').onclick = () => void window.parent.catboxRelaunch('app');
+    $('relaunch-svc').onclick = () => void window.parent.catboxRelaunch('services');
+    $('sec-relaunch').hidden = false;
   }
-  const go = what => { try { void window.parent.catboxRelaunch(what); } catch { /* 外壳不在 */ } };
-  if (kind) { $('relaunch').onclick = () => go('app'); $('relaunch-svc').onclick = () => go('services'); }
-}
+} catch { /* 跨域框读不到外壳 */ }

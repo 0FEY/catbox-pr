@@ -11,6 +11,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createWriteStream, existsSync } from 'node:fs';
 import { once } from 'node:events';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
@@ -51,15 +52,25 @@ function runFile(cmd, args, opts = {}) {
 }
 async function defaultTranscribe(bytes, mime = '') {
   const model = findWhisperModel();
-  if (!model) throw new Error('没找到本机语音模型（whisper-ggml）');
+  if (!model) throw Object.assign(new Error('没找到本机语音模型（whisper-ggml）'), { userMessage: true });
   const tag = randomBytes(6).toString('hex');
   const ext = /mp4|m4a/.test(mime) ? '.m4a' : /ogg/.test(mime) ? '.ogg' : /wav/.test(mime) ? '.wav' : '.webm';
   const raw = path.join(tmpdir(), `catbox-voice-${tag}${ext}`), wav = path.join(tmpdir(), `catbox-voice-${tag}-16k.wav`);
   await writeFile(raw, bytes);
   try {
-    await runFile('ffmpeg', ['-y', '-i', raw, '-ar', '16000', '-ac', '1', '-f', 'wav', wav]);
-    const out = await runFile('whisper-cli', ['-m', model, '-l', 'zh', '-nt', '-np', '--prompt', '以下是中文和英文混合的日常工作对话。', '-f', wav]);
-    return out.split('\n').map(s => s.trim()).filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+    try {
+      await runFile('ffmpeg', ['-y', '-i', raw, '-ar', '16000', '-ac', '1', '-f', 'wav', wav]);
+    } catch (e) {
+      console.error(`语音转码失败：${e?.message || e}`);
+      throw Object.assign(new Error(/ENOENT/i.test(String(e?.message || '')) ? '没装 ffmpeg，转不了语音' : '音频格式不对，转不了文字'), { userMessage: true });
+    }
+    try {
+      const out = await runFile('whisper-cli', ['-m', model, '-l', 'zh', '-nt', '-np', '--prompt', '以下是中文和英文混合的日常工作对话。', '-f', wav]);
+      return out.split('\n').map(s => s.trim()).filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+    } catch (e) {
+      console.error(`语音识别失败：${e?.message || e}`);
+      throw Object.assign(new Error(/ENOENT/i.test(String(e?.message || '')) ? '没装 whisper-cli，转不了语音' : '语音识别失败，请重试'), { userMessage: true });
+    }
   } finally {
     await rm(raw, { force: true }).catch(() => {});
     await rm(wav, { force: true }).catch(() => {});
@@ -114,13 +125,17 @@ export async function createTerm({ port = 4359, runtimeDir, archiveDir = '', she
     child.stdout.on('data', out);
     // 跑的那条命令接上这一条的对话：找得到做这个视频的那段 Claude 对话就是 claude --resume 它的编号；找不到、又是正在剪的，
     // 就是设置里选的那个 Agent，先试“接着这个目录里上一次的聊”，没聊过（它报错退出）就新开。对话记录由各家命令行自己存在本机。
-    child.on('error', () => { s.exited = true; });
-    child.on('exit', () => {
+    let ended = false;
+    const onEnd = () => {
+      if (ended) return;
+      ended = true;
       s.exited = true;
       // 起来没多久就结束的记一笔：连着几次就是起不来，别一直重开（见 /api/open）
       if (!s.closing && Date.now() - s.startedAt < 15000) fails.set(id, [...(fails.get(id) || []).filter(t => Date.now() - t < 120000), Date.now()]);
       for (const res of s.clients) res.write('event: gone\ndata: 1\n\n');
-    });
+    };
+    child.on('error', onEnd);
+    child.on('exit', onEnd);
     for (const pipe of [child.stdin, child.stdio[3]]) pipe.on('error', () => {});
     sessions.set(id, s);
     return s;
@@ -168,7 +183,7 @@ export async function createTerm({ port = 4359, runtimeDir, archiveDir = '', she
     req.on('data', d => {
       if (failed) return;
       size += d.length;
-      if (size > max) { failed = true; reject(Object.assign(new Error('请求太大'), { status: 413 })); req.destroy(); }
+      if (size > max) { failed = true; req.pause(); reject(Object.assign(new Error('请求太大'), { status: 413 })); }
       else parts.push(d);
     });
     req.on('end', () => { if (!failed) resolve(Buffer.concat(parts)); });
@@ -203,15 +218,20 @@ export async function createTerm({ port = 4359, runtimeDir, archiveDir = '', she
     while (Buffer.byteLength(stem) > 150) stem = [...stem].slice(0, -1).join('');
     const fileName = `${stamp}-${randomBytes(2).toString('hex')}-${stem || '文件'}${ext}`;
     const saved = path.join(dir, fileName);
-    const out = createWriteStream(saved, { mode: 0o600 });
     let size = 0, over = false;
-    try {
-      for await (const chunk of req) {
+    const keep = async function* (from) {
+      for await (const chunk of from) {
         size += chunk.length;
         if (over || size > UPLOAD_MAX) { over = true; continue; } // 超了接着收完（丢掉不存），浏览器才拿得到 413 这句话
-        if (!out.write(chunk)) await once(out, 'drain');
+        yield chunk;
       }
-    } finally { out.end(); await once(out, 'close').catch(() => {}); }
+    };
+    // 写不进去（磁盘满、没权限）、对方半路断了：半截的删掉，回一句看得懂的
+    try { await pipeline(req, keep, createWriteStream(saved, { mode: 0o600 })); } catch (e) {
+      await rm(saved, { force: true }).catch(() => {});
+      console.error(`附件没存上：${e.message}`);
+      throw Object.assign(new Error('文件没存上，看看磁盘是不是满了'), { status: 500 });
+    }
     if (over) { await rm(saved, { force: true }); await tooBig(false); }
     // HEIC 照片（iPhone、Mac「照片」拖出来的）：Agent 看不了，转一份 JPEG 交出去，原图留着
     if (/^\.hei[cf]$/.test(ext) || /^image\/hei[cf]/.test(mime)) {
@@ -313,6 +333,9 @@ export async function createTerm({ port = 4359, runtimeDir, archiveDir = '', she
         if (!command) return send(409, { revive: true });
         // 终端方式靠伪终端（pty-bridge.py），Windows 上没有：只能用对话方式
         if (!hasPty()) return send(501, { error: '这台电脑上没有终端方式，请在设置里选一个能对话的 Agent' });
+        // 等着查目录、换方式的时候别的窗口先开好了：接那一个，不起第二个
+        const other = sessions.get(id);
+        if (other && !other.exited) return send(200, { id, kind: 'term', startedAt: other.startedAt });
         const s = open(id, where.cwd, command, cols, rows);
         return send(200, { id: s.id, kind: 'term', startedAt: s.startedAt });
       }
@@ -336,7 +359,21 @@ export async function createTerm({ port = 4359, runtimeDir, archiveDir = '', she
       }
       if (req.method === 'POST' && url.pathname === '/api/voice') {
         try { const bytes = await readBody(req, VOICE_MAX); const text = await transcribe(bytes, String(req.headers['content-type'] || '')); return send(200, { text }); }
-        catch (e) { return send(500, { error: String(e?.message || e).slice(0, 200) }); }
+        catch (e) {
+          if (e?.status === 413) return send(413, { error: '请求太大' });
+          if (e?.userMessage) return send(500, { error: String(e.message).slice(0, 200) });
+          console.error(`语音转文字失败：${e?.message || e}`);
+          return send(500, { error: '语音转文字失败，请重试' });
+        }
+      }
+      if (req.method === 'POST' && url.pathname === '/api/agent/note') {
+        if (!tokenOk(bearer)) return send(403, { error: '只允许平台写入运行记录' });
+        const body = await readJsonBody(req, 4096);
+        const text = String(body.text || '').trim().slice(0, 800);
+        const where = await resolve(id);
+        if (!where?.cwd || !text) return send(400, { error: '没有这个对话或记录为空' });
+        await agents.platformNote(id, text, where.cwd);
+        return send(200, { ok: true });
       }
       if (await agents.handle({ req, res, url, id, send, readBody })) return;
       if (req.method === 'POST' && url.pathname === '/api/file' && agents.get(id) && !sessions.get(id)) return send(200, await saveUpload(req, agents.get(id).cwd, id));
@@ -375,7 +412,8 @@ export async function createTerm({ port = 4359, runtimeDir, archiveDir = '', she
   // 覆盖了，主服务就会转发到这里，这里一收掉、端口又被别的实例占上，主服务拿着口令去敲别人家的门，所有对话一起打不开
   const mine = server.address().port, cur = await readJson(file, {});
   if (cur?.port && cur.port !== mine && cur.token && await alive(cur)) console.error(`${new Date().toISOString()} 运行目录 ${runtimeDir} 已有对话服务在 127.0.0.1:${cur.port}，这一份（${mine}）不登记`);
-  else await writeJson(file, { port: mine, token });
+  // boot：每次启动都换，主服务靠它知道对话服务重启过（口令不换）
+  else await writeJson(file, { port: mine, token, boot: randomBytes(8).toString('hex') });
   return { server, token, port: server.address().port, sessions, agents, close: () => { clearInterval(sweep); for (const k of [...sessions.keys()]) close(k); agents.closeAll(); const done = new Promise(r => server.close(r)); server.closeAllConnections?.(); return done; } };
 }
 

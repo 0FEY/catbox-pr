@@ -209,6 +209,51 @@ test('手机：输入框有焦点时点一下发送就发出去，键盘不收�
   }
 });
 
+test('手机：技能清单晚到也能点选待办技能，显示标签并带着前缀发送', ui, async () => {
+  const s = await chatPageServer((req, res, p) => {
+    if (p !== '/term/api/agent/stream') return;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write(`data: ${JSON.stringify({ op: 'reset', phase: 'run', items: [] })}\n\n`);
+  });
+  const page = await phonePage(browser);
+  try {
+    await page.goto(`${s.base}/term/chat?id=x&phone=1`);
+    await page.locator('#go[aria-label="停"]').waitFor({ timeout: 5000 });
+    await page.tap('#text');
+    await page.fill('#text', '/todo');
+    await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', {
+      source: window, data: { catbox: 'slash', skills: [{ name: 'todo', description: '加待办' }] },
+    })));
+    const pickTodo = async () => {
+      await page.getByRole('option', { name: /^\/todo/ }).tap({ timeout: 3000 });
+      const label = page.locator('#say .skilltag');
+      assert.equal(await label.isVisible(), true, '选中后输入框里有技能标签');
+      assert.equal(await label.textContent(), '/todo');
+      assert.equal(await label.locator('[translate="no"]').innerText(), 'todo');
+      assert.equal(await page.inputValue('#text'), '');
+      assert.equal(await page.getAttribute('#go', 'aria-label'), '发送', '输入框只有技能标签时也显示发送钮');
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'text');
+    };
+    await pickTodo();
+    await page.getByRole('button', { name: '去掉技能' }).tap();
+    assert.equal(await page.locator('#say .skilltag').count(), 0);
+    assert.equal(await page.getAttribute('#go', 'aria-label'), '停');
+    await page.fill('#text', '/todo');
+    await pickTodo();
+    await page.fill('#text', '核对明天的安排');
+    const [request] = await Promise.all([
+      page.waitForRequest(r => r.url().includes('/api/agent/send?'), { timeout: 3000 }),
+      page.tap('#go'),
+    ]);
+    assert.equal(request.postDataJSON().text, '/todo 核对明天的安排');
+    assert.equal(await page.locator('#log .me .skilltag').textContent(), '/todo');
+    assert.equal(await page.locator('#say .skilltag').count(), 0);
+  } finally {
+    await page.context().close();
+    s.close();
+  }
+});
+
 test('对话页：样式没加载好只显示加载点；加载失败自动重取，好了才露出页面', ui, async () => {
   const s = await chatServer({ fail: { '/term/chat.css': 2 } });
   const page = await phonePage(browser);

@@ -372,31 +372,23 @@ body.resizing { user-select: none; cursor: row-resize; }
 .me .sent > .skilltag { align-self: flex-end; margin-bottom: 4px; }
 .me .bubble > .skilltag { display: inline-flex; max-width: none; vertical-align: 1px; margin-right: 7px; padding: 1px 8px 1px 8px; font-size: 12.5px; line-height: 1.45; }
 
-/* 新用户引导（最上层「猫窝」这一段还没说过话时）：一张卡，三步 */
-.welcome { max-width: 620px; margin: 8vh auto 24px; padding: 22px 24px 20px; border: 1px solid var(--line); border-radius: 14px; background: var(--paper); color: var(--ink); font: 14px/1.6 -apple-system, "PingFang SC", sans-serif; }
-.welcome:not(:first-child) { margin-top: 16px; }
-.welcome h2 { margin: 0 0 4px; font-size: 20px; font-weight: 700; }
-.welcome .wlead { margin: 0 0 16px; color: var(--mute); }
-.welcome .wstep { display: flex; gap: 12px; padding: 12px 0; border-top: 1px solid var(--line); }
-.welcome .wnum { flex: none; width: 24px; height: 24px; border-radius: 50%; background: color-mix(in oklab, var(--honey) 35%, var(--paper)); color: var(--ink); font: 700 13px/24px -apple-system, sans-serif; text-align: center; }
-.welcome .wbody { flex: 1; min-width: 0; }
-.welcome h3 { margin: 1px 0 4px; font-size: 15px; font-weight: 650; }
-.welcome p { margin: 0 0 8px; }
-.welcome .wmuted { color: var(--mute); }
-.welcome .wcmd { display: block; margin: 4px 0; padding: 6px 10px; border-radius: 8px; background: var(--wash); font: 12.5px/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-all; user-select: all; }
-.welcome .wrow { display: flex; flex-wrap: wrap; gap: 8px; margin: 2px 0 6px; }
-.welcome .wbtn { padding: 7px 14px; border: 1px solid var(--honey); border-radius: 10px; background: color-mix(in oklab, var(--honey) 14%, var(--paper)); color: var(--ink); font: 600 13px/1.3 -apple-system, "PingFang SC", sans-serif; cursor: pointer; white-space: nowrap; }
-.welcome .wbtn:hover { background: color-mix(in oklab, var(--honey) 28%, var(--paper)); }
-.welcome .wlink { padding: 0; border: 0; background: none; color: var(--mute); font: 13px/1.6 -apple-system, "PingFang SC", sans-serif; text-decoration: underline; cursor: pointer; white-space: nowrap; }
-.welcome .wlink:hover { color: var(--ink); }
-.welcome .qchip { white-space: normal; text-align: left; }
-.welcome.wsub { padding: 16px 20px; }
-.welcome.wsub h2 { font-size: 17px; }
-.welcome.wsub .wlead { margin: 0; }
-.welcome .wlist { margin: -8px 0 16px; padding-left: 1.2em; color: var(--mute); line-height: 1.7; }
-.welcome.wsub .wlist { margin: 6px 0 0; }
-.welcome .wact { margin: 0 0 14px; padding: 12px 14px; border: 1px solid #d9a441; border-left-width: 4px; border-radius: 8px; background: color-mix(in srgb, #d9a441 12%, var(--paper)); }
-.welcome .wact h3 { margin: 0 0 4px; font-size: 15px; }
-.welcome .wact p { margin: 0 0 10px; }
-.welcome .wact button { white-space: nowrap; }
-:root[data-phone] .welcome { margin: 12px 0 16px; padding: 16px 16px 14px; }
+.welcome { max-width: 560px; margin: clamp(12px, 4vh, 40px) auto 24px; color: var(--ink); }
+.welcome-logo { display: block; width: 96px; height: 96px; object-fit: contain; margin-bottom: 10px; }
+.welcome-intro { margin: 0; font-size: 18px; line-height: 1.5; }
+.welcome h2.welcome-intro { font-size: 22px; font-weight: 650; }
+.welcome-detail { margin: 6px 0 0; line-height: 1.6; }
+.welcome-label { margin: 20px 0 4px; font-size: 14px; font-weight: 600; }
+.welcome-actions { margin: 0; padding: 0; list-style: none; }
+.welcome-action { --welcome-action-hit-height: 36px; display: flex; align-items: flex-start; gap: 10px; }
+.welcome-action:has(.welcome-action-logo) { margin-bottom: 10px; }
+.welcome-action-logo { flex: none; width: 36px; height: 36px; object-fit: contain; margin-top: calc((var(--welcome-action-hit-height) - 1em) / 2); }
+.welcome-action-content { min-width: 0; }
+.welcome-actions button { min-height: var(--welcome-action-hit-height); padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; white-space: nowrap; }
+.welcome-actions button:hover, .welcome-actions button:focus-visible { text-decoration: underline; }
+.welcome-actions button:disabled { cursor: wait; }
+.welcome-repo { display: block; width: fit-content; max-width: 100%; margin-top: 3px; color: var(--mute); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
+.welcome > .welcome-repo { margin-top: 6px; }
+.welcome-description { margin: 0; color: var(--mute); font-size: 14px; line-height: 1.5; }
+.welcome-status { margin: 4px 0 0; color: var(--mute); }
+.welcome-status:empty { margin: 0; }
+@media (pointer: coarse) { .welcome-action { --welcome-action-hit-height: 44px; } }

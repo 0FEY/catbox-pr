@@ -4,12 +4,12 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInventory } from '../core/inventory.mjs';
-import { createDev, parseTestOutput, recordE2eRun } from '../core/dev.mjs';
+import { codeStamp, codeStampAsync, createDev, parseTestOutput, recordE2eRun, TEST_TIERS } from '../core/dev.mjs';
 
 const platRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 // 等条件成立（超时只做兜底，等不到就失败并说是在等什么）
@@ -284,7 +284,7 @@ test('开发日志：对话编号拼不出 ../ 去读外壳数据目录以外的
     process.env.CATBOX_APP_DATA = customApp;
     assert.match(await get('catbox'), /隔离外壳日志/, '显式 CATBOX_APP_DATA 时读取对应外壳日志');
   } finally {
-    process.env.HOME = was;
+    if (was === undefined) delete process.env.HOME; else process.env.HOME = was;
     if (prevHome === undefined) delete process.env.CATBOX_HOME; else process.env.CATBOX_HOME = prevHome;
     if (prevAppData === undefined) delete process.env.CATBOX_APP_DATA; else process.env.CATBOX_APP_DATA = prevAppData;
     await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
@@ -354,8 +354,6 @@ test('平台待办汇总全树子项目与存储页 SSE 去轮询', async () => 
 });
 
 test('测试四类：测完记下代码指纹，跟现在的一样才算「测的就是它」；没提交的改动也算进去', async () => {
-  const { codeStamp, codeStampAsync, TEST_TIERS } = await import('../core/dev.mjs');
-  const { execFileSync } = await import('node:child_process');
   const top = await mkdtemp(path.join(tmpdir(), 'catbox-stamp-'));
   const git = (...a) => execFileSync('git', ['-C', top, ...a], { stdio: 'ignore' });
   try {
@@ -391,7 +389,6 @@ test('测试四类：每档带最近 30 次的时间、耗时和结果，不带�
     const runs = Array.from({ length: 35 }, (_, i) => ({ at: 1e12 - i * 1000, durationMs: 40000 + i, ok: i !== 1, pass: 290, fail: i === 1 ? 2 : 0, cases: [{ name: '甲', ok: i !== 1 }, { name: '甲', ok: i !== 1 }, { name: '乙', ok: true }] }));
     await writeFile(path.join(home, 'dev-tests.json'), JSON.stringify({ runs }));
     await writeFile(path.join(home, 'push-tests.json'), JSON.stringify({ runs: [{ at: 5, durationMs: 9, ok: false, pass: 1, fail: 1, failed: ['导出体检', '导出体检'] }] }));
-    const { codeStamp } = await import('../core/dev.mjs');
     const stamp = codeStamp(platRoot);
     await writeFile(path.join(home, 'release-tests.json'), JSON.stringify({ runs: [{ at: 9, durationMs: 1, ok: true, pass: 1, fail: 0, stamp, partial: true }, { at: 8, durationMs: 1, ok: true, pass: 9, fail: 0, stamp: 'old' }] }));
     const tiers = (await dev.status()).tests.tiers;
@@ -414,7 +411,6 @@ test('导出那档只在 chat.json 的 tests 点了名的对话里显示，猫�
   await writeFile(path.join(chatDir, '.catbox', 'chat.json'), JSON.stringify({ id: 'pub', tests: ['export', 'commit'] }));
   await writeFile(path.join(plainDir, '.catbox', 'chat.json'), JSON.stringify({ id: 'plain' }));
   // 记录里带着指纹（真记录都有）：比的是整个仓库的
-  const { codeStamp } = await import('../core/dev.mjs');
   // 导出的仓库没有自己的 Git，拿不到指纹（空的就不算测过这份）
   const stamp = codeStamp(path.dirname(platRoot));
   await writeFile(path.join(home, 'export-tests.json'), JSON.stringify({ runs: [{ at: 7, durationMs: 3, ok: true, pass: 7, fail: 0, stamp, steps: [{ name: '密钥扫描', ok: true }] }] }));
@@ -529,40 +525,24 @@ test('试用版、测试另起的一套不推送：跟正在用的那份共用�
   } finally { if (was == null) delete process.env.CATBOX_STAGING; else process.env.CATBOX_STAGING = was; }
 });
 
-test('推送交给对话来跑：发进指定对话实时看进度，对话服务未起或打不开时返回错误', async () => {
+test('推送按钮把指定对话与固定 Git 命令交给平台任务，配对设备也能触发', async () => {
   const top = await mkdtemp(path.join(tmpdir(), 'catbox-push-'));
-  const sent = [];
-  const emitted = [];
-  const chat = {
-    ensure: async id => ({ ok: true, kind: 'chat', id }),
-    term: async (ep, opts) => { sent.push({ ep, opts }); return { ok: true }; },
+  const calls = [];
+  const jobs = {
+    state: () => ({ running: true }),
+    start: async (key, spec) => { calls.push({ key, spec }); return { ok: true, running: true, chat: spec.chatId }; },
   };
-  const dev = createDev({ home: top, selfDir: platRoot, tree: { nodes: async () => [] }, chat, events: { emit: t => emitted.push(t), addWatcher: () => {} } });
-  const call = async (method, body = {}, remote = false) => {
-    let got = null;
-    await dev.handle({ req: { method }, url: new URL('http://x/api/dev/push'), remote, send: (status, j) => { got = { status, ...j }; }, body: async () => body });
+  const dev = createDev({ home: top, selfDir: platRoot, tree: { nodes: async () => [] }, buttonJobs: jobs });
+  const call = async method => {
+    let got;
+    await dev.handle({ req: { method }, url: new URL('http://x/api/dev/push'), remote: true, send: (status, j) => { got = { status, ...j }; }, body: async () => ({ id: 'catbox', command: 'custom' }) });
     return got;
   };
   try {
-    const r = await call('POST', { id: 'catbox' }, true);
-    assert.equal(r.status, 200, '配过对的设备也能触发');
-    assert.equal(r.ok, true);
-    assert.equal(r.sent, true);
-    assert.equal(r.chat, 'catbox');
-    assert.equal(sent.length, 1);
-    assert.equal(sent[0].ep, 'agent/send');
-    assert.equal(sent[0].opts.id, 'catbox');
-    assert.match(sent[0].opts.body.text, /git push/);
-    assert.ok(emitted.includes('commits'));
-    const st = await call('GET');
-    assert.equal(st.sent, true);
-    // 对话服务未起：返回 502 错误
-    const devNoChat = createDev({ home: top, selfDir: platRoot, tree: { nodes: async () => [] } });
-    let errGot = null;
-    await devNoChat.handle({ req: { method: 'POST' }, url: new URL('http://x/api/dev/push'), send: (status, j) => { errGot = { status, ...j }; }, body: async () => ({}) });
-    assert.equal(errGot.status, 502);
-    assert.equal(errGot.ok, false);
-    assert.match(errGot.error, /对话服务没起来/);
+    assert.deepEqual(await call('POST'), { status: 202, ok: true, running: true, chat: 'catbox' });
+    assert.equal(calls[0].key, 'push');
+    assert.deepEqual(calls[0].spec.command, ['git', 'push']);
+    assert.equal((await call('GET')).running, true);
   } finally { await rm(top, { recursive: true, force: true }); }
 });
 
@@ -870,7 +850,6 @@ test('待议选定对话边界加固：忙时先等上一轮结束不串回复�
 });
 
 test('提交详情接口（GET /api/dev/commit）：校验编号、返回提交说明/改动文件/代码差异，只读不发事件', async () => {
-  const { execFileSync } = await import('node:child_process');
   const top = await mkdtemp(path.join(tmpdir(), 'catbox-commit-api-'));
   const repo = path.join(top, 'repo'), home = path.join(top, 'home');
   await mkdir(repo, { recursive: true });
@@ -926,6 +905,92 @@ test('提交详情接口（GET /api/dev/commit）：校验编号、返回提交�
     assert.ok(cnFile, '中文文件名不乱码、不丢失');
     assert.equal(cnFile.status, 'A');
     assert.deepEqual(emitted, [], '只读提交详情接口不发任何事件');
+  } finally {
+    await rm(top, { recursive: true, force: true });
+  }
+});
+
+test('推送和测试统计：分别计算实际推送、待测提交与测试后新增提交', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-push-history-'));
+  const home = path.join(top, 'runtime');
+  const selfDir = path.join(top, 'platform');
+  const templateDir = path.join(top, 'templates');
+  const second = 1790000020;
+  const git = (...args) => execFileSync('git', ['-C', top, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }).trim();
+  const commit = async n => {
+    await writeFile(path.join(selfDir, 'app.mjs'), `export default ${n};\n`);
+    git('add', 'platform', 'templates');
+    execFileSync('git', ['-C', top, '-c', 'user.email=a@b', '-c', 'user.name=a', 'commit', '-qm', String(n)], {
+      env: { ...process.env, GIT_COMMITTER_DATE: `${second + n} +0000` },
+      stdio: 'ignore', windowsHide: true,
+    });
+    return git('rev-parse', 'HEAD');
+  };
+  try {
+    await Promise.all([mkdir(home), mkdir(selfDir), mkdir(templateDir)]);
+    await writeFile(path.join(templateDir, 'README.md'), 'Templates\n');
+    git('init', '-q');
+    await commit(0);
+    git('branch', 'pushed');
+    git('branch', '--set-upstream-to=pushed');
+    const dev = createDev({ home, selfDir, tree: { nodes: async () => [] } });
+    const pending = async () => (await dev.status()).tests.pushPending;
+    const head = await commit(1);
+    assert.equal(await pending(), 1);
+    const file = path.join(home, 'push-tests.json');
+    const passed = { at: second * 1000 + 400, durationMs: 700, ok: true, stamp: codeStamp(selfDir), tplStamp: codeStamp(templateDir) };
+    const older = Array.from({ length: 35 }, (_, i) => ({ at: 134 - i, ok: false }));
+    const writeRuns = (...runs) => writeFile(file, JSON.stringify({ runs: [...runs, ...older] }));
+    await writeRuns(passed);
+    assert.equal(await pending(), 0, '旧记录的代码指纹也能识别这批提交已测过');
+    const nextHead = await commit(2);
+    const partial = { at: passed.at + 5000, ok: true, partial: true, head: nextHead };
+    await writeRuns(partial, { ...passed, head });
+    assert.equal(await pending(), 1, '推送档只跑了一部分时，不抵消这条待测提交');
+    const updateUpstream = (sha, at, message = 'update by push') => execFileSync('git', ['-C', top, 'update-ref', '-m', message, 'refs/heads/pushed', sha], {
+      env: { ...process.env, GIT_COMMITTER_DATE: `${at} +0000`, GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' },
+      stdio: 'ignore', windowsHide: true,
+    });
+    updateUpstream(nextHead, second);
+    updateUpstream(head, second + 1);
+    updateUpstream(nextHead, second + 2);
+    const fetched = await commit(3);
+    updateUpstream(fetched, second + 3, 'fetch: fast-forward');
+    await commit(4);
+    const overview = { testRuns: 37, commitsSinceTest: 3, untestedPushes: 1 };
+    const status = await dev.status();
+    assert.equal(status.totalCommits, 5);
+    assert.equal(status.unpushed.commits, 1);
+    assert.deepEqual(status.tests.pushOverview, overview, '测试后新增提交含本地未推送的提交，未测推送另算');
+    const review = { at: (second - 1) * 1000, durationMs: 300, ok: true };
+    const tester = { at: second * 1000 + 1900, durationMs: 100, ok: true, bugs: [{ title: '页签没回到原处' }] };
+    await writeFile(path.join(home, 'review-tests.json'), JSON.stringify({ runs: [review] }));
+    await writeFile(path.join(home, 'release-tests.json'), JSON.stringify({ runs: [
+      { at: tester.at + 8000, durationMs: 100, ok: true, pass: 8, groups: ['agents'] },
+      { ...tester, at: tester.at + 6000, running: true },
+      { ...tester, at: tester.at + 4000, note: '中断：开了新的一次' },
+      tester,
+    ] }));
+    const manual = (await dev.status()).tests.tiers.filter(t => ['review', 'tester'].includes(t.id));
+    assert.deepEqual(manual.map(t => t.commitsSinceTest), [5, 2], '按完成时间统计，运行中、中断和单独的自动验收不重置手工检查次数');
+    assert.equal(manual[1].last.bugs, 1, '模拟的最近结果来自手工检查');
+    assert.equal(manual[1].runs[0].automated, true, '单独的自动验收仍保留在历史中');
+    assert.equal((await dev.tierPlan('tester')).commitsSinceTest, 2);
+    assert.equal((await dev.tierRun('review', review.at)).commitsSinceRun, 5);
+    assert.equal((await dev.tierRun('tester', tester.at + 4000)).commitsSinceRun, undefined);
+    const request = async before => {
+      let response;
+      await dev.handle({ req: { method: 'GET' }, url: new URL(`http://localhost/api/dev/push-history${before ? '?before=' + before : ''}`), send: (status, body) => { response = { status, body }; } });
+      assert.equal(response.status, 200);
+      return response.body;
+    };
+    const first = await request();
+    assert.equal(first.runs.length, 20);
+    assert.equal(first.runs[0].partial, true);
+    assert.deepEqual(first.overview, overview, '历史弹窗和测试标题用同一份统计');
+    const more = await request(first.next);
+    assert.equal(more.next, null);
+    assert.deepEqual([...first.runs, ...more.runs].map(r => r.at), [partial.at, passed.at, ...older.map(r => r.at)]);
   } finally {
     await rm(top, { recursive: true, force: true });
   }

@@ -123,24 +123,6 @@
         "win": { "user": "从 https://github.com/trufflesecurity/trufflehog/releases 下载 Windows 版，把 trufflehog.exe 放进 PATH 里的目录" },
         "linux": { "user": "从 https://github.com/trufflesecurity/trufflehog/releases 下载对应系统的版本" }
       }
-    },
-    {
-      "id": "comfyui",
-      "name": "ComfyUI",
-      "use": "本地离线生图引擎与模型（体积几十 GB，按需安装，装前会先问）",
-      "en": { "use": "Local offline image generation engine and models (tens of GB, installed on demand after asking)" },
-      "size": 20000,
-      "managed": true,
-      "usedBy": [{ "name": "本地生图", "en": "Local image generation" }],
-      "check": [
-        { "paths": { "all": ["{tools}/comfyui/main.py"] } },
-        { "paths": { "all": ["{tools}/comfyui/venv", "{tools}/comfyui/.venv"] } }
-      ],
-      "install": {
-        "mac": { "run": "([ -f \"{tools}/comfyui/main.py\" ] || git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git \"{tools}/comfyui\") && python3 -m venv \"{tools}/comfyui/venv\" && \"{tools}/comfyui/venv/bin/pip\" install -r \"{tools}/comfyui/requirements.txt\"", "needs": "python3" },
-        "win": { "user": "将 https://github.com/comfyanonymous/ComfyUI 克隆到 tools/comfyui，建 Python venv 并按显卡安装 PyTorch 与 requirements.txt，再把生图模型放进 models/checkpoints/" },
-        "linux": { "user": "将 https://github.com/comfyanonymous/ComfyUI 克隆到 tools/comfyui，建 Python venv 并按显卡安装 PyTorch 与 requirements.txt，再把生图模型放进 models/checkpoints/" }
-      }
     }
   ]
 }

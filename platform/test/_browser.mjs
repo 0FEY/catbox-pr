@@ -61,7 +61,7 @@ export async function phonePage(browser) {
 }
 
 // 对话页的假服务：handle(req, res, 路径) 写了回应就算它接了；没接的 /term/api/、/api/ 回 {}，其余照平台的路给对话页的静态文件
-const TYPES = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml' };
+const TYPES = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml', '.webp': 'image/webp' };
 export async function chatPageServer(handle = () => false) {
   const server = http.createServer(async (req, res) => {
     const p = new URL(req.url, 'http://x').pathname;
@@ -71,7 +71,12 @@ export async function chatPageServer(handle = () => false) {
     let file = '';
     if (p === '/term/chat') file = path.join(plat, 'lib/agent/chat.html');
     else if (p.startsWith('/term/') && !p.slice(6).includes('/')) file = path.join(plat, 'lib/agent', p.slice(6));
-    else if (p.startsWith('/raw/catbox/')) file = path.join(plat, decodeURIComponent(p.slice(12)));
+    else if (p.startsWith('/raw/catbox/')) {
+      let rel = '';
+      try { rel = decodeURIComponent(p.slice(12)); } catch { /* 非法编码 */ }
+      const candidate = rel ? path.resolve(plat, rel) : '';
+      if (candidate && candidate.startsWith(plat + path.sep)) file = candidate;
+    }
     else if (p === '/i18n.js') file = path.join(plat, 'web/i18n.js');
     else if (p === '/loading.css' || p === '/loading.svg') file = path.join(plat, 'web', p.slice(1));
     else if (p === '/theme.css') { res.writeHead(200, { 'Content-Type': 'text/css' }); return res.end(''); }

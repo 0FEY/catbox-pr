@@ -59,7 +59,7 @@ description: 把 CatBox 的平台、某个模板（Template）或全局技能（
    - CatBox：切到右栏对应页签。写明判断方法：只有系统提示里写明在 CatBox 工作台的对话里才算；项目文件夹叫 CatBox、本机开着 CatBox 服务都不算，否则别的 App 里的 Agent 会以为在 CatBox 里而跳过打开界面。
    - 别的 Agent App：跑 `compat/open-ui.mjs`（一条命令起好界面并打印各家打开方法）；各家怎么开到侧边栏、预览或浏览器（Claude 桌面 App 的 `launch.json` 与 `preview_start`、豆包的 `present_files` 等）写在 `compat/README.md` 和 `open-ui.mjs` 里，不写进 `SKILL.md`。静态页也走本机服务，别直接开 `file://`。
    简介（frontmatter `description`）里也写一句「第一步永远是把某页打开给用户看」。平台测试 `platform/test/template-ui-first.test.mjs` 会拦下没写的模板。
-7. **会上传技能的 App 有上限**：豆包会把用户技能目录打包上传，文件太多会被标成 FILE_COUNT_EXCEEDED 不加载（带 `node_modules` 的四千多个文件不行，三百个可以）。技能目录里别放 `node_modules`，依赖装在仓库里，README 写清楚怎么只把技能目录放进去。
+7. **会上传技能的 App 有上限**：豆包会把用户技能目录打包上传，文件太多会标成 FILE_COUNT_EXCEEDED 不加载：技能目录里不放 `node_modules`，依赖装在仓库里，README 写清楚怎么只把技能目录放进去。
 8. **README**：写清是什么、两种装法（装进 CatBox / 单独把技能目录放进 `~/.claude/skills/` 等）、运行要求、许可、仓库地址。没实测过的话不写。README、INSTALL 和配图的定稿就放在包的 `oss/root/`（或模板目录）里直接改，不另存一份再盖；导出测试会查 README 里引用的文件都在。标题前的图标不另存拷贝：照导出后的路径直接指向模板或技能自己的 `icon.svg`（平台是 `platform/web/logo.svg`），技能要有图标就放 `skills/<名>/icon.svg`，用它的对话在 `chat.json` 写 `"icon": "/api/skills/icon/<名>"`；`docs/images` 里不放 logo（`platform/test/oss-icon.test.mjs` 拦）。
 9. **测试**：在源码里各包的测试全过之后，导出目录里再跑 `node scripts/test-export.mjs <导出目录>`：每个包的 `test` 和全部 `test:*`（界面、手机这些也跑；推送档和模拟的 `test:push`、`test:release` 不在这跑），加上没有 `package.json` 的 `test/` 目录。导出版少了私有的技能、文档和本机资料，只在导出版里挂的测试照样算挂；跳过的逐条看是不是这个仓库本来就该跳。挂了回源码修（程序或测试），合回 `main` 再重新导出，不在导出目录里改。
 
@@ -108,6 +108,6 @@ node platform/bin/release.mjs publish --yes   # 提交、先合线上的改动�
 4. **确认两次再推送**：先跑不带 `--yes` 的 `publish`，把要推的仓库、版本号、发版说明和导出测试结果给用户看，问「确认上线吗」；同意后再问一句「最后确认：推送到 GitHub 并打 <版本> 标签？」。两次都明确同意才加 `--yes`；没同意、没回答或含糊，都停下不推。
 5. **发布中断后续跑**：每个仓库先记下本次版本和提交，再一起推送分支和标签。已有标签且提交一致时，继续完成同一版的 Release 或补齐附件。上一轮仍有待完成的仓库时，先完成那一轮再重新导出。
 6. **版本号**：每个有改动的仓库按它自己的上一版加修订号 0.0.1；没改动的仓库不发、不涨号。用户另说才用 `--version` 加次版本或主版本。
-7. **推完**：脚本最后从 GitHub 全新克隆复查（私人词、全部历史、自带测试），没过就马上修了再发一个修订号。状态在管上线的对话的「发布」页看（`GET /api/dev/release`）。
+7. **推完**：脚本最后从 GitHub 全新克隆复查（私人词、全部历史、自带测试），查的是本机导出测不到的差别（没推上去的文件、合进来的线上改动、漏推的标签）。没过先在同一份克隆上重跑分清是哪种：仓库真有问题（缺文件、漏了私人词、功能坏了）马上修了再发一个修订号；只是测试偶尔挂、重跑能过，查清根因修进 `main`，跟下一版一起发，不单独补发。状态在管上线的对话的「发布」页看（`GET /api/dev/release`）。
 
 改仓库可见性、删仓库、改别人的提交，都不在这一步，另外问。

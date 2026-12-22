@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import net from 'node:net';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { readJsonStrict, renameRetrySync } from '../lib/agent/jsonfile.mjs';
@@ -303,4 +303,88 @@ test('开发页未提交改动：中文文件名照原样显示，新文件和�
     const list = (await dev.status()).uncommitted.list.map(x => [x.file, x.added]).sort();
     assert.deepEqual(list, [['新笔记.md', 2], ['无换行.md', 2], ['说明.md', 2]]);
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('归档、恢复中途出错：要么完全没变，要么能重试成功；一条过期的删不掉不挡后面的，报一次', async t => {
+  const { createTree } = await import('../core/tree.mjs');
+  const top = await mkdtemp(path.join(tmpdir(), 'cb-dl-recycle-'));
+  t.after(() => rm(top, { recursive: true, force: true }));
+  const chatsDir = path.join(top, 'chats'), data = path.join(chatsDir, '.catbox'), rootsFile = path.join(data, 'roots.json'), dir = path.join(data, 'archived'), index = path.join(dir, 'index.json');
+  const chat = path.join(chatsDir, '记录');
+  await mkdir(path.join(chat, '.catbox'), { recursive: true });
+  await writeFile(path.join(chat, '.catbox', 'chat.json'), JSON.stringify({ id: 'note' }));
+  await mkdir(data, { recursive: true });
+  const roots = JSON.stringify([{ id: 'note', dir: chat }]);
+  await writeFile(rootsFile, roots);
+  const tree = createTree({ rootsFile, chatsDir, trash: dir, self: { id: 'catbox', name: '猫窝', dir: path.join(top, 'nest') } });
+  let putBackFails = false;
+  const book = { note: { native: 'x' } }, reports = [];
+  const talks = { all: async () => ({ ...book }), forget: async ids => { for (const i of ids) delete book[i]; }, putBack: async r => { if (putBackFails) throw new Error('存不进'); Object.assign(book, r); } };
+  let clock = Date.now();
+  const recycle = createRecycle({ dir, tree, talks, now: () => clock, log: () => {}, alerts: { report: async m => { reports.push(m); } } });
+  const there = p => stat(p).then(() => true, () => false);
+  const intact = async why => { assert.ok(await there(chat), why); assert.ok((await tree.nodes()).some(n => n.id === 'note'), why); assert.ok(book.note, why); };
+
+  // 索引坏了：目录不动
+  await mkdir(dir, { recursive: true }); await writeFile(index, '{坏');
+  await assert.rejects(recycle.put('note'));
+  await intact('索引坏了');
+  await rm(dir, { recursive: true });
+  // 归档目录建不出来（被一个文件占着）：清单不改
+  await writeFile(dir, '占着');
+  await assert.rejects(recycle.put('note'));
+  await intact('挪不走');
+  await rm(dir);
+
+  const { tid } = await recycle.put('note');
+  assert.equal(await there(chat), false);
+  const archived = async why => { assert.equal(await there(chat), false, why); assert.equal((await recycle.items()).length, 1, why); };
+  await writeFile(rootsFile, '{坏');
+  await assert.rejects(recycle.restore(tid));
+  await archived('清单读不懂');
+  assert.equal(book.note, undefined);
+  await writeFile(rootsFile, '[]');
+  putBackFails = true;
+  await assert.rejects(recycle.restore(tid));
+  await archived('会话记录放不回');
+  putBackFails = false;
+  await recycle.restore(tid);
+  await intact('修好后重试成功');
+  assert.deepEqual(await recycle.items(), []);
+
+  // 两条都过期，头一条删不掉
+  if (process.platform === 'win32' || process.getuid?.() === 0) return;
+  const old = ['aa-1', 'bb-2'];
+  for (const x of old) { await mkdir(path.join(dir, x, '记录'), { recursive: true }); await writeFile(path.join(dir, x, '记录', 'f'), 'x'); }
+  await writeFile(index, JSON.stringify(old.map(x => ({ tid: x, id: x, name: x, at: clock, ids: [x], trashed: path.join(dir, x, '记录') }))));
+  await chmod(path.join(dir, 'aa-1', '记录'), 0o500);
+  clock += 31 * 86400e3;
+  try {
+    assert.equal(await recycle.sweep(), 1);
+    assert.deepEqual((await readdir(dir)).sort(), ['aa-1', 'index.json']);
+    assert.equal(reports.length, 1);
+    assert.match(reports[0].text, /aa-1/);
+  } finally { await chmod(path.join(dir, 'aa-1', '记录'), 0o700); }
+});
+
+test('读完请求体以后接口才出错：照样回话并记日志；程序自己的英文报错不露给页面', async () => {
+  const platform = createPlatform({ devices: { check: async () => null }, term: async () => {}, root: tmpdir(), handlers: [async ({ url, body }) => {
+    if (!url.pathname.startsWith('/api/t-')) return false;
+    const j = await body();
+    if (url.pathname === '/api/t-plain') throw new Error('这个名字用过了');
+    if (url.pathname === '/api/t-sys') throw Object.assign(new Error('EACCES: /Users/x'), { code: 'EACCES' });
+    return j.none.name;
+  }] });
+  await new Promise(r => platform.server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${platform.server.address().port}`, say = console.error, logged = [];
+  console.error = (...a) => logged.push(a);
+  try {
+    const post = async (p, body) => { const r = await fetch(base + p, { method: 'POST', headers: { 'X-Catbox': '1', 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(4000) }); return [r.status, (await r.json()).error]; };
+    assert.deepEqual(await post('/api/t-plain', '{}'), [400, '这个名字用过了']);
+    assert.deepEqual(await post('/api/t-plain', '{坏'), [400, '请求格式不正确']);
+    assert.equal(logged.length, 0);
+    assert.deepEqual(await post('/api/t-sys', '{}'), [500, '服务出错了']);
+    assert.deepEqual(await post('/api/t-bug', '{}'), [500, '服务出错了']);
+    assert.equal(logged.length, 2);
+  } finally { console.error = say; await new Promise(r => { platform.server.close(r); platform.server.closeAllConnections(); }); }
 });

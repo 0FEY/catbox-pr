@@ -122,7 +122,7 @@ export function createConnections({ home, chat = null, rootDir = '', legacyDirs 
       // 有凭证却没人用：从第一次看到起记成闲置；又有人用了就清掉
       const isIdle = row.connected && !users.length;
       if (isIdle && !idle[id]) { idle[id] = Date.now(); dirty = true; }
-      if (!isIdle && idle[id]) { delete idle[id]; dirty = true; }
+      if (!row.unknown && !isIdle && idle[id]) { delete idle[id]; dirty = true; }
       return { id, kind: c.kind, name: scope ? GOOGLE_SCOPES[scope].title : c.name, ...(scope ? { scope } : {}), ...row, users, idleSince: idle[id] || 0, idle: isIdle, removable: !!row.connected };
     });
     if (dirty) await writeJson(stateFile, { ...state, idleSince: idle }, { pretty: true });
@@ -142,7 +142,7 @@ export function createConnections({ home, chat = null, rootDir = '', legacyDirs 
       const keep = await google.revoke(row.scope, { remote: !staging });
       if (keep.length && redirect) url = await google.authUrl(keep, redirect);
     }
-    if (row.kind === 'web') await callShell('clear', { domains: CATALOG[id].domains });
+    if (row.kind === 'web') await callShell('clear', { domains: [...new Set([...CATALOG[id].domains, ...(CATALOG[id].chrome || [])])] });
     webCache.at = 0;
     events?.emit('connections', { id });
     return { ok: true, ...(url ? { url } : {}) };
@@ -194,9 +194,14 @@ export function createConnections({ home, chat = null, rootDir = '', legacyDirs 
         if (!chat) throw new Error('对话服务没起来');
         const ok = await chat.ensure('catbox').catch(e => ({ ok: false, error: e.message }));
         if (!ok?.ok) throw new Error(ok?.error || '对话打不开');
-        const url = `http://${req.headers.host}/api/connections/import`;
+        const port = req.socket?.localPort;
+        const host = Number.isInteger(port) && port > 0 && port <= 65535
+          ? `127.0.0.1:${port}`
+          : (/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(String(req.headers.host || '').trim()) ? String(req.headers.host).trim() : '');
+        if (!host) throw new Error('只接受本机访问');
+        const importUrl = `http://${host}/api/connections/import`;
         const text = `【导入登录】用户在「设置 › 连接」点了「${c.name}」的登录。Google 不让外壳的内嵌窗口登录，改从主 Chrome 导入：用 browser-chrome 的 browser_run_code_unsafe 原样执行下面这段（Cookie 直接发给本机接口，不要打印、不要读出来）：\n\n` +
-          `async (page) => { const want = ${JSON.stringify(c.chrome)}; const cookies = (await page.context().cookies()).filter(x => want.some(d => x.domain.replace(/^\\./, '') === d || x.domain.endsWith('.' + d))); const r = await page.context().request.post('${url}', { headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, data: JSON.stringify({ id: '${base}', cookies }) }); return await r.text(); }\n\n` +
+          `async (page) => { const want = ${JSON.stringify(c.chrome)}; const cookies = (await page.context().cookies()).filter(x => want.some(d => x.domain.replace(/^\\./, '') === d || x.domain.endsWith('.' + d))); const r = await page.context().request.post(${JSON.stringify(importUrl)}, { headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, data: JSON.stringify({ id: ${JSON.stringify(base)}, cookies }) }); return await r.text(); }\n\n` +
           `回 imported 大于 0 就是好了，用一句话告诉用户「${c.name}」已从 Chrome 导入登录；回错或主 Chrome 里没登 Google，就请用户先在主 Chrome 里登录 YouTube 再点一次。`;
         const sent = await chat.term('agent/send', { method: 'POST', id: 'catbox', body: { text } }).catch(e => ({ ok: false, error: e.message }));
         if (!sent?.ok) throw new Error(sent?.error || '发送到对话失败');

@@ -1,5 +1,6 @@
 // 平台的「开发」页后端：统计本仓库未提交改动、未推送 commit、工作树数量、单元测试覆盖率/耗时/各端 E2E 状态，以及平台开发 Todo 清单。
 // GET /api/dev → 完整开发状态；POST /api/dev/test → 后台跑一轮带覆盖率的单测；POST /api/dev/e2e → 记一次端到端结果；POST /api/dev/todos → 增删改查开发 Todo。
+import { EMPTY_JOB, pushStage } from './button-jobs.mjs';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync, rmSync, watch } from 'node:fs';
@@ -224,12 +225,12 @@ const serialRecord = (file, fn) => {
   return next;
 };
 
-export function recordTestRun(file, entry) {
+export function recordTestRun(file, entry, { keep = KEEP_RUNS } = {}) {
   return serialRecord(file, async () => {
     const book = await readJson(file, { runs: [] });
     const runs = Array.isArray(book?.runs) ? book.runs : [];
     runs.unshift(entry);
-    if (runs.length > KEEP_RUNS) runs.length = KEEP_RUNS;
+    if (runs.length > keep) runs.length = keep;
     await writeJson(file, { runs });
     return runs;
   });
@@ -289,8 +290,6 @@ const slimRuns = runs => (Array.isArray(runs) ? runs : []).map(r => ({ at: r.at,
 // swarm it!：开几段子对话分着做待办。这台机器能同时扛几段：核数和内存（每段约 2 GB）取小，至少 1
 export const swarmMax = ({ cpus = os.availableParallelism(), mem = os.totalmem() } = {}) => Math.max(1, Math.min(cpus, Math.floor(mem / 2 ** 31)));
 
-// 推送（连钩子里的推送档测试）最多等这么久
-const PUSH_MAX_MS = 3 * 3600e3;
 // 推送没成时给人看的原因：去掉 git 自己收尾的几行（failed to push、To <地址>、hint），留最后几行真原因（钩子里哪条测试没过）
 export function pushError(text) {
   const lines = String(text || '').split('\n').map(l => l.trimEnd()).filter(l => l.trim() && !/^(error: failed to push|To |hint:|husky|remote:\s*$)/.test(l.trim()));
@@ -299,8 +298,11 @@ export function pushError(text) {
   return out;
 }
 
-export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, tree, chat, agents = null, swarmTune = null, swarmCap = swarmMax, triageDecide = null, triagePollMs = 1000, triageWaitMaxMs = 600000, events = null, schedules = null, tools = null, todoFile = path.join(catboxDir, '.catbox', 'todos.json'), now = Date.now }) {
-  let pushJob = { running: false, at: 0, ok: null, error: '', output: '' };
+// 「推送远端」怎么看进度、怎么说错（点按钮时和主服务重启后接回来时共用）
+export const pushSpec = { summarize: pushStage, explain: pushError };
+
+export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, tree, chat, buttonJobs, agents = null, swarmTune = null, swarmCap = swarmMax, triageDecide = null, triagePollMs = 1000, triageWaitMaxMs = 600000, events = null, schedules = null, tools = null, todoFile = path.join(catboxDir, '.catbox', 'todos.json'), now = Date.now }) {
+  const pushJob = () => buttonJobs?.state('push') || EMPTY_JOB;
   const testFile = path.join(home, 'dev-tests.json');
   const localBackupSizes = async () => ({ at: Date.now(), ...(await backupSizes(dataDir, await tree.nodes())) });
   const e2eFile = path.join(home, 'dev-e2e.json');
@@ -359,8 +361,9 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
     return (Array.isArray(book?.removed) ? book.removed : []).filter(x => x?.id && x.text && now() - (Number(x.removedAt) || 0) < REMOVED_MS).slice(0, REMOVED_MAX);
   }
   async function readTodosToWrite(t) {
-    const raw = await readFile(t.file, 'utf8').catch(() => null);
-    if (raw == null || !raw.trim()) return [];
+    // 没有这个文件才算空；读不出来（没权限、被占着）就停下，不拿新的一条盖掉原来全部的
+    const raw = await readFile(t.file, 'utf8').catch(e => { if (e.code === 'ENOENT') return ''; throw new Error('这段对话的待办文件暂时读不了，稍后再试'); });
+    if (!raw.trim()) return [];
     let book = null; try { book = JSON.parse(raw.replace(/^\uFEFF/, '')); } catch { /* 下面报 */ }
     if (!todoItemsOf(book)) throw new Error('这段对话的待办文件坏了，先修好再改');
     return todoList(todoItemsOf(book));
@@ -618,6 +621,7 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
       const items = await readTodosToWrite(t);
       const it = items.find(x => x.id === itemId);
       if (!it) return { status: 200, id, decided, reply, item: null, todos: items };
+      if (it.status !== 'todo' || it.kind !== 'triage') return { status: 200, id, decided: it.kind !== 'triage', already: true, reply: '', item: it, todos: items };
       const parsed = parseTriage(it);
       if (reply) it.thread = normalizeThread([...(it.thread || []), { role: 'ai', text: reply, at: now() }]);
       if (decided) {
@@ -725,127 +729,132 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
     if (!pick && !text) return { status: 400, error: '请先选一个选项或输入想法' };
     const tkey = `${id}:${itemId}`;
     if (triageThinking.has(tkey)) return { status: 409, error: '正在思考中，请稍等' };
-    const t = await resolveTodoTarget(id);
-    if (!t) return { status: 404, error: '没有这段对话' };
-    const validTarget = wantTarget && await resolveTodoTarget(wantTarget) ? wantTarget : '';
-    triageErrors.delete(tkey);
-    // 点选项是拍板：已经拍过（不再是待议）的再点一次什么都不改，不重复记「已定」（网慢时页面没跟上，用户会连点几下）
-    if (pick) {
-      const cur = (await readTodos(id)).find(x => x.id === itemId);
-      if (!cur) return { status: 404, error: '没有这条待办' };
-      if (cur.kind !== 'triage') return { status: 200, id, decided: true, already: true };
-    }
-
-    // 若要在选定对话里思考，且目标对话正停在「等你回答」，先挡住（不把待议消息误塞进对方提问里）
-    if (!pick && !triageDecide && chat) {
-      const curList = await readTodos(id);
-      const curIt = curList.find(x => x.id === itemId);
-      const preSession = validTarget || curIt?.target || id;
-      const sr = await chat.term('sessions').catch(() => null);
-      const sj = sr?.ok ? await sr.json().catch(() => null) : null;
-      const prePhase = (sj?.sessions || []).find(s => s.id === preSession)?.phase || '';
-      if (prePhase === 'ask') return { status: 409, id, decided: false, error: '选定的对话正在等你回答，先处理完或换一个对话' };
-    }
-
-    const step1 = await inLine(async () => {
-      const items = await readTodosToWrite(t);
-      const it = items.find(x => x.id === itemId);
-      if (!it) return { status: 404, error: '找不到这条待办' };
-      if (it.status !== 'todo') return { status: 400, error: '这条待办已不在待议里' };
-      if (validTarget) {
-        if (validTarget !== id) it.target = validTarget;
-        else delete it.target;
+    let handedOff = false, thinkingLocked = false;
+    if (!pick) { triageThinking.set(tkey, { sessionId: wantTarget || id, sessionLabel: '' }); thinkingLocked = true; }
+    try {
+      const t = await resolveTodoTarget(id);
+      if (!t) return { status: 404, error: '没有这段对话' };
+      const validTarget = wantTarget && await resolveTodoTarget(wantTarget) ? wantTarget : '';
+      triageErrors.delete(tkey);
+      // 点选项是拍板：已经拍过（不再是待议）的再点一次什么都不改，不重复记「已定」（网慢时页面没跟上，用户会连点几下）
+      if (pick) {
+        const cur = (await readTodos(id)).find(x => x.id === itemId);
+        if (!cur) return { status: 404, error: '没有这条待办' };
+        if (cur.kind !== 'triage') return { status: 200, id, decided: true, already: true };
       }
-      const sessionId = it.target || id;
-      const parsed = parseTriage(it);
-      const direct = pick
-        ? (parsed.options.find(o => o.key === pick) || (pickLabel ? { key: pick, label: pickLabel } : null))
-        : matchDirectPick(text, parsed.options);
-      if (direct) {
-        const decLine = `${direct.key} ${direct.label}`.trim();
-        const thread = normalizeThread([...(it.thread || []), { role: 'user', text: isEn ? `Pick ${direct.key}: ${direct.label}` : `选 ${direct.key}：${direct.label}`, at: now() }]);
-        it.text = parsed.body ? `${parsed.body}\n${isEn ? 'Decided: ' : '已定：'}${decLine}` : `${isEn ? 'Decided: ' : '已定：'}${decLine}`;
-        it.thread = thread;
-        delete it.kind;
-        delete it.options;
+
+      // 若要在选定对话里思考，且目标对话正停在「等你回答」，先挡住（不把待议消息误塞进对方提问里）
+      if (!pick && !triageDecide && chat) {
+        const curList = await readTodos(id);
+        const curIt = curList.find(x => x.id === itemId);
+        const preSession = validTarget || curIt?.target || id;
+        const sr = await chat.term('sessions').catch(() => null);
+        const sj = sr?.ok ? await sr.json().catch(() => null) : null;
+        const prePhase = (sj?.sessions || []).find(s => s.id === preSession)?.phase || '';
+        if (prePhase === 'ask') return { status: 409, id, decided: false, error: '选定的对话正在等你回答，先处理完或换一个对话' };
+      }
+
+      const step1 = await inLine(async () => {
+        const items = await readTodosToWrite(t);
+        const it = items.find(x => x.id === itemId);
+        if (!it) return { status: 404, error: '找不到这条待办' };
+        if (pick && it.kind !== 'triage') return { status: 200, done: true, decided: true, already: true, reply: '', item: it, todos: items };
+        if (it.status !== 'todo') return { status: 400, error: '这条待办已不在待议里' };
+        if (validTarget) {
+          if (validTarget !== id) it.target = validTarget;
+          else delete it.target;
+        }
+        const sessionId = it.target || id;
+        const parsed = parseTriage(it);
+        const direct = pick
+          ? (parsed.options.find(o => o.key === pick) || (pickLabel ? { key: pick, label: pickLabel } : null))
+          : matchDirectPick(text, parsed.options);
+        if (direct) {
+          const decLine = `${direct.key} ${direct.label}`.trim();
+          const thread = normalizeThread([...(it.thread || []), { role: 'user', text: isEn ? `Pick ${direct.key}: ${direct.label}` : `选 ${direct.key}：${direct.label}`, at: now() }]);
+          it.text = parsed.body ? `${parsed.body}\n${isEn ? 'Decided: ' : '已定：'}${decLine}` : `${isEn ? 'Decided: ' : '已定：'}${decLine}`;
+          it.thread = thread;
+          delete it.kind;
+          delete it.options;
+          const removed = await readRemoved(t);
+          await writeJson(t.file, removed.length ? { items, removed } : { items });
+          return { status: 200, done: true, decided: true, reply: '', item: it, todos: items };
+        }
+        it.kind = 'triage';
+        it.thread = normalizeThread([...(it.thread || []), { role: 'user', text, at: now() }]);
         const removed = await readRemoved(t);
         await writeJson(t.file, removed.length ? { items, removed } : { items });
-        return { status: 200, done: true, decided: true, reply: '', item: it, todos: items };
+        return {
+          status: 200,
+          done: false,
+          sessionId,
+          snapshot: { body: parsed.body, rawText: it.text, options: parsed.options, thread: [...it.thread] },
+        };
+      });
+      if (step1.error) return step1;
+      if (step1.done) {
+        if (step1.already) return { status: 200, id, decided: true, already: true };
+        events?.emit('todos', { id });
+        events?.emit('tree');
+        return { status: 200, id, decided: true, reply: step1.reply, item: step1.item, todos: step1.todos };
       }
-      it.kind = 'triage';
-      it.thread = normalizeThread([...(it.thread || []), { role: 'user', text, at: now() }]);
-      const removed = await readRemoved(t);
-      await writeJson(t.file, removed.length ? { items, removed } : { items });
-      return {
-        status: 200,
-        done: false,
-        sessionId,
-        snapshot: { body: parsed.body, rawText: it.text, options: parsed.options, thread: [...it.thread] },
-      };
-    });
-    if (step1.error) return step1;
-    if (step1.done) {
+      const sessionId = step1.sessionId || id;
+      const choices = await chatChoices();
+      const sessionLabel = choices.find(c => c.id === sessionId)?.name || sessionId;
+
+      // 选定了对话且对话服务可用（且未注入单测桩）：发进那个选定的对话里思考，不阻塞 HTTP，完成后由后台监听回写
+      if (!triageDecide && chat) {
+        const ens = await chat.ensure(sessionId, false, { bg: true }).catch(e => ({ ok: false, error: e.message }));
+        if (!ens?.ok || ens.kind !== 'chat') {
+          events?.emit('todos', { id });
+          return { status: 502, id, decided: false, error: ens?.busy ? '选定的对话正开在 Claude 应用里，没发进去' : `对话打不开：${ens?.error || ens?.kind || ens?.status || ''}`.replace(/：$/, '') };
+        }
+        const sr = await chat.term('sessions').catch(() => null);
+        const sj = sr?.ok ? await sr.json().catch(() => null) : null;
+        const curPhase = (sj?.sessions || []).find(s => s.id === sessionId)?.phase || '';
+        if (curPhase === 'ask') {
+          events?.emit('todos', { id });
+          return { status: 409, id, decided: false, error: '选定的对话正在等你回答，先处理完或换一个对话' };
+        }
+        const tag = randomBytes(3).toString('hex');
+        const mark = `【待议讨论 #${tag}】`;
+        const prompt = buildTriagePrompt(step1.snapshot, text, mark);
+        const info = { sessionId, sessionLabel };
+        triageThinking.set(tkey, info);
+        thinkingLocked = true;
+        events?.emit('todos', { id });
+        let alreadySent = false;
+        if (curPhase !== 'run') {
+          const sent = await chat.term('agent/send', { method: 'POST', id: sessionId, body: { text: prompt } }).catch(() => null);
+          if (!sent?.ok) {
+            events?.emit('todos', { id });
+            return { status: 502, id, decided: false, error: '没能发进选定的对话' };
+          }
+          alreadySent = true;
+        }
+        handedOff = true;
+        void watchTriageSession({ id, itemId, tkey, sessionId, mark, prompt, alreadySent, input: text, t });
+        return { status: 200, id, pending: true, thinking: info, sessionId, sessionLabel };
+      }
+
+      triageThinking.set(tkey, { sessionId, sessionLabel });
+      thinkingLocked = true;
+      events?.emit('todos', { id });
+      let verdict;
+      try {
+        verdict = await decideWithAgent({ item: step1.snapshot, input: text, dir: t.dir });
+      } catch (e) {
+        console.error(`待议思考失败：${e?.message || e}`);
+        events?.emit('todos', { id });
+        return { status: 502, id, decided: false, error: '暂时连不上 Agent，可点「转待办」手动确认' };
+      }
+      const step3 = await applyTriageVerdict({ id, itemId, t, input: text, verdict });
       events?.emit('todos', { id });
       events?.emit('tree');
-      return { status: 200, id, decided: true, reply: step1.reply, item: step1.item, todos: step1.todos };
-    }
-    const sessionId = step1.sessionId || id;
-    const choices = await chatChoices();
-    const sessionLabel = choices.find(c => c.id === sessionId)?.name || sessionId;
-
-    // 选定了对话且对话服务可用（且未注入单测桩）：发进那个选定的对话里思考，不阻塞 HTTP，完成后由后台监听回写
-    if (!triageDecide && chat) {
-      const ens = await chat.ensure(sessionId, false, { bg: true }).catch(e => ({ ok: false, error: e.message }));
-      if (!ens?.ok || ens.kind !== 'chat') {
-        events?.emit('todos', { id });
-        return { status: 502, id, decided: false, error: ens?.busy ? '选定的对话正开在 Claude 应用里，没发进去' : `对话打不开：${ens?.error || ens?.kind || ens?.status || ''}`.replace(/：$/, '') };
-      }
-      const sr = await chat.term('sessions').catch(() => null);
-      const sj = sr?.ok ? await sr.json().catch(() => null) : null;
-      const curPhase = (sj?.sessions || []).find(s => s.id === sessionId)?.phase || '';
-      if (curPhase === 'ask') {
-        events?.emit('todos', { id });
-        return { status: 409, id, decided: false, error: '选定的对话正在等你回答，先处理完或换一个对话' };
-      }
-      const tag = randomBytes(3).toString('hex');
-      const mark = `【待议讨论 #${tag}】`;
-      const prompt = buildTriagePrompt(step1.snapshot, text, mark);
-      const info = { sessionId, sessionLabel };
-      triageThinking.set(tkey, info);
-      events?.emit('todos', { id });
-      let alreadySent = false;
-      if (curPhase !== 'run') {
-        const sent = await chat.term('agent/send', { method: 'POST', id: sessionId, body: { text: prompt } }).catch(() => null);
-        if (!sent?.ok) {
-          triageThinking.delete(tkey);
-          events?.emit('todos', { id });
-          return { status: 502, id, decided: false, error: '没能发进选定的对话' };
-        }
-        alreadySent = true;
-      }
-      void watchTriageSession({ id, itemId, tkey, sessionId, mark, prompt, alreadySent, input: text, t });
-      return { status: 200, id, pending: true, thinking: info, sessionId, sessionLabel };
-    }
-
-    triageThinking.set(tkey, { sessionId, sessionLabel });
-    events?.emit('todos', { id });
-    let verdict;
-    try {
-      verdict = await decideWithAgent({ item: step1.snapshot, input: text, dir: t.dir });
-    } catch (e) {
-      triageThinking.delete(tkey);
-      events?.emit('todos', { id });
-      return { status: 502, id, decided: false, error: String(e?.message || e || '暂时连不上 Agent，可点「转待办」手动确认').slice(0, 200) };
-    }
-    let step3;
-    try {
-      step3 = await applyTriageVerdict({ id, itemId, t, input: text, verdict });
+      return step3;
     } finally {
-      triageThinking.delete(tkey);
+      if (thinkingLocked && !handedOff) triageThinking.delete(tkey);
     }
-    events?.emit('todos', { id });
-    events?.emit('tree');
-    return step3;
   }
 
   // swarm it!：在这些待办关联的对话下面新开 n 段子对话（用那段对话的模型），把待办平均分给它们，照常执行。
@@ -974,8 +983,9 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
     const list = [];
     for (const line of porcelain.split('\n').filter(Boolean)) {
       const code = line.slice(0, 2);
-      const raw = line.slice(3).replace(/^"|"$/g, '');
-      const file = raw.includes(' -> ') ? raw.split(' -> ').pop() : raw;
+      const raw = line.slice(3);
+      const unquote = s => s.replace(/^"|"$/g, '');
+      const file = raw.includes(' -> ') ? unquote(raw.split(' -> ').pop()) : unquote(raw);
       if (code === '??') {
         let lines = 0;
         try {
@@ -1010,12 +1020,19 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
       unpushedAdded = diff.added; unpushedDeleted = diff.deleted;
     }
     const unpushedSet = new Set(unpushedCommits.map(c => c.hash));
-    const totalCommits = Number((await run('git', ['-C', repo, 'rev-list', '--count', 'HEAD'])).trim()) || 0;
+    const commits = await readCommitTimes(repo);
+    const totalCommits = commits.length;
     const recent = parseLog(await run('git', ['-C', repo, 'log', '-n', '10', '--format=%h\t%ct\t%s'])).map(c => ({ ...c, unpushed: unpushedSet.has(c.hash) }));
 
     const book = await readJson(testFile, { runs: [] });
     const e2e = await readJson(e2eFile, {});
     const todos = await readAllTodos();
+    const [pushTests, pushes] = await Promise.all([readTierRuns(TEST_TIERS.find(t => t.id === 'push')), readPushes(repo, upstream)]);
+    const [tiers, pushPending, pushOverview] = await Promise.all([
+      tiersNow(null, commits),
+      pendingPushTests(repo, upstream, unpushedCommits.length, pushTests),
+      summarizePushes(pushes, pushTests, commits),
+    ]);
     return {
       at: now(),
       repo,
@@ -1023,12 +1040,12 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
       totalCommits,
       worktrees: worktrees.length,
       uncommitted: { files: list.length, added, deleted, list: list.slice(0, 40) },
-      push: pushJob,
+      push: pushJob(),
       unpushed: { hasUpstream, upstream, commits: unpushedCommits.length, added: unpushedAdded, deleted: unpushedDeleted, list: unpushedCommits.slice(0, 20) },
       recent,
       todos,
       chats: await chatChoices(),
-      tests: { configured: true, command: 'npm test', running: testingById.has('catbox'), runs: slimRuns(book?.runs), e2e: { mac: e2e.mac || null, android: e2e.android || null, ios: e2e.ios || null }, tiers: await tiersNow() },
+      tests: { configured: true, command: 'npm test', running: testingById.has('catbox'), runs: slimRuns(book?.runs), e2e: { mac: e2e.mac || null, android: e2e.android || null, ios: e2e.ios || null }, tiers, pushPending, pushOverview },
     };
   }
 
@@ -1079,8 +1096,8 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
       for (let i = 1; i < lines.length; i++) {
         const l = lines[i];
         if (!inHunk) {
-          if (l.startsWith('+++ b/')) filePath = l.slice(6);
-          else if (!filePath && l.startsWith('--- a/')) filePath = l.slice(6);
+          if (l.startsWith('+++ b/')) filePath = l.slice(6).replace(/\t$/, '');
+          else if (!filePath && l.startsWith('--- a/')) filePath = l.slice(6).replace(/\t$/, '');
           else if (l.startsWith('rename to ')) filePath = l.slice(10);
           else if (l.startsWith('Binary files ') || l === 'GIT binary patch') isBin = true;
           else if (l.startsWith('@@ ')) { inHunk = true; body.push(l); }
@@ -1169,22 +1186,114 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
 
   // 各档各自的历次（最近 30 次）和最近一次，带上测的是不是现在这份代码（stamp 对得上）
   let stampCache = { at: 0, stamp: '' }, rootStampCache = { at: 0, stamp: '' };
+  async function readTierRuns(tier) {
+    const book = await readJson(path.join(home, tier.file), { runs: [] });
+    return Array.isArray(book) ? book : Array.isArray(book?.runs) ? book.runs : [];
+  }
+
+  async function readPushes(repo, upstream) {
+    const ref = upstream ?? (await run('git', ['-C', repo, 'rev-parse', '--abbrev-ref', '@{u}'])).trim();
+    if (!ref) return null;
+    const log = await run('git', ['-C', repo, 'reflog', 'show', '--date=unix', '--format=%gD%x09%H%x09%gs', ref]);
+    return log.split('\n').map(line => /^.+@\{(\d+)\}\t([0-9a-f]+)\tupdate by push$/.exec(line)).filter(Boolean)
+      .map(([, at, head]) => ({ at: Number(at), head }));
+  }
+
+  const doneTesting = r => !r.running && !r.partial && !String(r.note || '').startsWith('中断：');
+  // 单独执行的长程验收也写进模拟历史，groups 标记脚本覆盖了哪些分组。
+  const automatedRelease = r => Array.isArray(r.groups);
+  const finishTime = r => r.at + (r.durationMs || 0);
+  async function readCommitTimes(repo) {
+    const log = await run('git', ['-C', repo, 'log', '--no-show-signature', '--format=%ct', 'HEAD']);
+    return log.trim().split(/\s+/).filter(Boolean).map(at => Number(at) * 1000);
+  }
+  const commitsSinceTest = (commits, history) => {
+    const last = history.filter(doneTesting).reduce((latest, r) => Math.max(latest, finishTime(r)), 0);
+    return last ? commits.filter(at => at > last).length : null;
+  };
+
+  async function pushTrees(ref) {
+    const rev = cwd => run('git', ['rev-parse', '--verify', `${ref}:./`], { cwd });
+    const [platform, templates] = await Promise.all([rev(selfDir), rev(path.join(path.dirname(selfDir), 'templates'))]);
+    return [platform.slice(0, 12), templates.slice(0, 12)];
+  }
+
+  async function pendingPushTests(repo, upstream, count, history) {
+    if (!count) return 0;
+    const passed = history.filter(r => r.ok && !r.partial);
+    const last = passed[0];
+    // 旧记录只有代码指纹，也能判断这批提交是不是全测过。
+    if (last?.stamp) {
+      const [platform, templates] = await pushTrees('HEAD');
+      if (last.stamp === platform && (last.tplStamp || '') === templates) return 0;
+    }
+    // 用已测过的提交作为边界，推送过的提交也不列入待测。
+    const heads = [...new Set(passed.map(r => r.head).filter(head => /^[0-9a-f]{40,64}$/.test(head || '')))];
+    if (!heads.length) return count;
+    const pending = (await run('git', ['-C', repo, 'rev-list', '--ignore-missing', '--count', 'HEAD', '--not', upstream, ...heads])).trim();
+    return pending ? Number(pending) : count;
+  }
+
+  async function summarizePushes(pushes, history, commits) {
+    const overview = { testRuns: history.length, commitsSinceTest: commitsSinceTest(commits, history), untestedPushes: null };
+    if (!pushes) return overview;
+    const passed = history.filter(r => r.ok && doneTesting(r));
+    // 引用日志精确到秒，同一秒内完成测试后发生的推送也要核对。
+    const lastPass = Math.floor(passed.reduce((latest, r) => Math.max(latest, finishTime(r)), 0) / 1000);
+    const sincePass = pushes.filter(p => p.at >= lastPass);
+    const heads = new Set(passed.map(r => r.head));
+    const stamps = new Set(passed.filter(r => r.stamp).map(r => `${r.stamp}:${r.tplStamp || ''}`));
+    const covered = new Set(heads);
+    if (stamps.size) {
+      for (const sha of new Set(sincePass.map(p => p.head))) {
+        if (!covered.has(sha) && stamps.has((await pushTrees(sha)).join(':'))) covered.add(sha);
+      }
+    }
+    overview.untestedPushes = sincePass.filter(p => !covered.has(p.head)).length;
+    return overview;
+  }
+
+  async function pushHistory(before = Infinity) {
+    const pageSize = 20;
+    const history = await readTierRuns(TEST_TIERS.find(t => t.id === 'push'));
+    const page = history.filter(r => r.at < before).sort((a, b) => b.at - a.at).slice(0, pageSize + 1);
+    const runs = slimRuns(page.slice(0, pageSize)).map((r, i) => ({ ...r, partial: !!page[i].partial }));
+    const result = { runs, next: page.length > pageSize ? runs.at(-1).at : null };
+    if (before === Infinity) {
+      const repo = await repoRoot();
+      const [pushes, commits] = await Promise.all([readPushes(repo), readCommitTimes(repo)]);
+      result.overview = await summarizePushes(pushes, history, commits);
+    }
+    return result;
+  }
+
   // only：要哪几档（不给就是猫窝测试框的那几档，scoped 的不列）
-  async function tiersNow(only = null) {
+  async function tiersNow(only = null, commits = null) {
     if (now() - stampCache.at > 10000) stampCache = { at: now(), stamp: await codeStampAsync(selfDir) };
     // 导出那档测的是整个仓库要公开的（平台、模板、技能）：比的是整个仓库的指纹
     if (only?.some(id => TEST_TIERS.find(t => t.id === id)?.scoped) && now() - rootStampCache.at > 10000) rootStampCache = { at: now(), stamp: await codeStampAsync(path.dirname(selfDir)) };
     const out = [], live = readLive(home, alive);
     for (const t of TEST_TIERS.filter(x => (only ? only.includes(x.id) : !x.scoped))) {
-      const book = await readJson(path.join(home, t.file), { runs: [] });
-      const all = Array.isArray(book) ? book : Array.isArray(book?.runs) ? book.runs : [];
+      const all = await readTierRuns(t);
       // 历次只带画历史要的几样（提交那档的记录里有每条用例，太大）
-      const runs = all.slice(0, 30).map(r => ({ at: r.at, durationMs: r.durationMs, ok: r.ok, pass: r.pass, fail: r.fail, skipped: r.skipped, failed: [...new Set(r.failed || (r.cases || []).filter(c => !c.ok).map(c => c.name))].slice(0, 6), stamp: r.stamp, platform: r.platform, ...(r.partial ? { partial: true } : {}), ...(r.running ? { running: true } : {}), ...(Array.isArray(r.bugs) ? { bugs: r.bugs.length } : {}) }));
+      const slim = r => ({
+        at: r.at, durationMs: r.durationMs, ok: r.ok, pass: r.pass, fail: r.fail, skipped: r.skipped,
+        failed: [...new Set(r.failed || (r.cases || []).filter(c => !c.ok).map(c => c.name))].slice(0, 6),
+        stamp: r.stamp, platform: r.platform,
+        ...(r.partial ? { partial: true } : {}),
+        ...(r.running ? { running: true } : {}),
+        ...(Array.isArray(r.bugs) ? { bugs: r.bugs.length } : {}),
+        ...(t.id === 'tester' && automatedRelease(r) ? { automated: true } : {}),
+      });
+      const runs = all.slice(0, 30).map(slim);
+      const scopedRuns = t.id === 'tester' ? all.filter(r => !automatedRelease(r)) : all;
       // 只跑了一部分的不算：看最近一次跑全的是不是这份代码
-      const last = runs[0] || null, full = all.find(r => !r.partial);
+      const full = scopedRuns.find(doneTesting);
+      const last = t.manual && full ? slim(full) : runs[0] || null;
       // 正在测什么：审核、模拟记在跑着的那次里，提交、推送记在 tests-live.json
       const going = all[0]?.running ? { at: all[0].at, doing: all[0].doing || [], ...(all[0].stopWhen ? { stopWhen: all[0].stopWhen } : {}) } : live[t.id] ? { at: live[t.id].at, doing: live[t.id].doing } : null;
-      out.push({ id: t.id, name: t.name, command: t.command, last, runs, current: !!(full?.stamp && full.stamp === (t.scoped ? rootStampCache : stampCache).stamp), ...(going ? { live: going } : {}) });
+      const commitStats = t.manual && commits ? { commitsSinceTest: commitsSinceTest(commits, scopedRuns) } : {};
+      out.push({ id: t.id, name: t.name, command: t.command, last, runs, current: !!(full?.stamp && full.stamp === (t.scoped ? rootStampCache : stampCache).stamp), ...commitStats, ...(going ? { live: going } : {}) });
     }
     return out;
   }
@@ -1210,16 +1319,18 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
     const t = TEST_TIERS.find(x => x.id === tierId);
     if (!t) return null;
     const tier = { id: t.id, name: t.name, command: t.command };
-    const { commit, push } = listTests(selfDir);
-    if (t.id === 'commit') return { tier, sections: [
-      { title: '核心那批', note: '一起跑、计时，按上次耗时从长到短排', items: files(commit, 'test/') },
-      { title: '跟着跑的推送档测试（不计时）', note: '这次改动碰到的推送档测试', items: [] },
-    ] };
-    if (t.id === 'push') return { tier, sections: [
-      { title: '提交档', items: [{ name: 'npm test', note: `test/*.test.mjs × ${commit.length}` }] },
-      { title: '推送档自动测试', items: files(push, 'test/') },
-      { title: '模板的推送档', items: templateTests(root).map(x => ({ name: x.name, note: x.push })) },
-    ] };
+    if (!t.manual) {
+      const { commit, push } = listTests(selfDir);
+      if (t.id === 'commit') return { tier, sections: [
+        { title: '核心那批', note: '一起跑、计时，按上次耗时从长到短排', items: files(commit, 'test/') },
+        { title: '跟着跑的推送档测试（不计时）', note: '这次改动碰到的推送档测试', items: [] },
+      ] };
+      return { tier, sections: [
+        { title: '提交档', items: [{ name: 'npm test', note: `test/*.test.mjs × ${commit.length}` }] },
+        { title: '推送档自动测试', items: files(push, 'test/') },
+        { title: '模板的推送档', items: templateTests(root).map(x => ({ name: x.name, note: x.push })) },
+      ] };
+    }
     // 审核、模拟：从技能里读列了条目的几节（「规矩」除外），每条是「1. **名**：说明」或「- **名**：说明」
     const md = await readFile(path.join(root, 'skills', t.skill, 'SKILL.md'), 'utf8').catch(() => '');
     const sections = [];
@@ -1230,7 +1341,8 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
       const items = lines.map(l => /^(?:\d+\.|-) \*\*(.+?)\*\*[：:]?\s*(.*)$/.exec(l)).filter(Boolean).map(m => ({ name: m[1], note: m[2].replace(/`/g, '') }));
       if (items.length) sections.push({ title, note: (/（(.+)）/.exec(head) || [])[1] || '', items });
     }
-    return { tier, sections };
+    const [history, commits] = await Promise.all([readTierRuns(t), repoRoot().then(readCommitTimes)]);
+    return { tier, sections, commitsSinceTest: commitsSinceTest(commits, t.id === 'tester' ? history.filter(r => !automatedRelease(r)) : history) };
   }
 
   // 某一档里某一次的详情（测试页点柱子弹窗看）：提交档的用例只带没过的和最慢的几条；正在跑的那次（tests-live.json）也能点开实时看
@@ -1275,6 +1387,7 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
     if (!r) return null;
     const { cases, coverage, ...rest } = r;
     const out = { tier: { id: t.id, name: t.name, command: t.command }, ...rest };
+    if (t.manual && doneTesting(r)) out.commitsSinceRun = commitsSinceTest(await readCommitTimes(await repoRoot()), [r]);
     if (Array.isArray(cases)) {
       out.failedCases = cases.filter(c => !c.ok).map(c => ({ name: c.name, ms: c.ms, push: !!c.push }));
       out.slowest = cases.filter(c => !c.push).slice().sort((a, b) => b.ms - a.ms).slice(0, 10).map(c => ({ name: c.name, ms: c.ms }));
@@ -1325,44 +1438,49 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
   async function runTests(id = 'catbox') {
     const key = id || 'catbox';
     if (testingById.has(key)) return testingById.get(key);
-    const spec = await resolveTestSpec(key);
-    if (!spec?.configured) return null;
-    const started = now();
-    const targetFile = spec.file || testFileOf(key);
-    const job = new Promise(resolve => {
-      const chunks = [];
-      // 模板配的测试交给 bin/test.mjs --template 去跑、去记，这里不再记一份
-      const selfRecord = !!spec.template || spec.builtin;
-      const child = spec.template
-        ? spawn(process.execPath, ['bin/test.mjs', '--template', spec.template], { cwd: selfDir, env: { ...process.env }, windowsHide: true })
-        : spec.builtin
-        ? spawn(process.execPath, ['bin/test.mjs'], { cwd: selfDir, env: { ...process.env }, windowsHide: true })
-        : spawnShell(spec.command, { cwd: spec.cwd, env: { ...process.env, CATBOX_HEADLESS: '1', CATBOX_TEST: '1' } });
-      child.stdout.on('data', d => chunks.push(d));
-      child.stderr.on('data', d => chunks.push(d));
-      child.on('close', async code => {
-        const text = Buffer.concat(chunks).toString('utf8');
-        const parsed = parseTestOutput(text);
-        const hasCounts = (parsed.pass + parsed.fail) > 0;
-        const entry = {
-          at: started,
-          ok: code === 0 && (hasCounts ? parsed.ok : true),
-          pass: hasCounts ? parsed.pass : (code === 0 ? 1 : 0),
-          fail: hasCounts ? parsed.fail : (code === 0 ? 0 : 1),
-          durationMs: parsed.durationMs || (now() - started),
-          coverage: parsed.coverage,
-          tiers: parsed.tiers,
-          cases: parsed.cases,
-        };
-        if (!selfRecord) await recordTestRun(targetFile, entry).catch(() => {});
+    const job = (async () => {
+      const spec = await resolveTestSpec(key);
+      if (!spec?.configured) {
         testingById.delete(key);
-        events?.emit('tests', { id: key, running: false });
-        resolve(entry);
+        return null;
+      }
+      const started = now();
+      const targetFile = spec.file || testFileOf(key);
+      events?.emit('tests', { id: key, running: true });
+      return new Promise(resolve => {
+        const chunks = [];
+        // 模板配的测试交给 bin/test.mjs --template 去跑、去记，这里不再记一份
+        const selfRecord = !!spec.template || spec.builtin;
+        const child = spec.template
+          ? spawn(process.execPath, ['bin/test.mjs', '--template', spec.template], { cwd: selfDir, env: { ...process.env }, windowsHide: true })
+          : spec.builtin
+          ? spawn(process.execPath, ['bin/test.mjs'], { cwd: selfDir, env: { ...process.env }, windowsHide: true })
+          : spawnShell(spec.command, { cwd: spec.cwd, env: { ...process.env, CATBOX_HEADLESS: '1', CATBOX_TEST: '1' } });
+        child.stdout.on('data', d => chunks.push(d));
+        child.stderr.on('data', d => chunks.push(d));
+        child.on('close', async code => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          const parsed = parseTestOutput(text);
+          const hasCounts = (parsed.pass + parsed.fail) > 0;
+          const entry = {
+            at: started,
+            ok: code === 0 && (hasCounts ? parsed.ok : true),
+            pass: hasCounts ? parsed.pass : (code === 0 ? 1 : 0),
+            fail: hasCounts ? parsed.fail : (code === 0 ? 0 : 1),
+            durationMs: parsed.durationMs || (now() - started),
+            coverage: parsed.coverage,
+            tiers: parsed.tiers,
+            cases: parsed.cases,
+          };
+          if (!selfRecord) await recordTestRun(targetFile, entry).catch(() => {});
+          testingById.delete(key);
+          events?.emit('tests', { id: key, running: false });
+          resolve(entry);
+        });
+        child.on('error', async () => { testingById.delete(key); events?.emit('tests', { id: key, running: false }); resolve(null); });
       });
-      child.on('error', async () => { testingById.delete(key); events?.emit('tests', { id: key, running: false }); resolve(null); });
-    });
+    })();
     testingById.set(key, job);
-    events?.emit('tests', { id: key, running: true });
     return job;
   }
 
@@ -1485,7 +1603,7 @@ try {
     const head = querySql.replace(/^(?:\s+|--[^\n]*\n?|\/\*[\s\S]*?\*\/)+/, '');
     const stripped = head.replace(/'(?:''|[^'])*'|"(?:""|[^"])*"|--[^\n]*|\/\*[\s\S]*?\*\//g, ' ');
     const roPragma = /^pragma\s+(?:(?:table_info|table_xinfo|index_list|index_info|index_xinfo|foreign_key_list)\s*\([^)]*\)|(?:table_list|database_list|compile_options|journal_mode|user_version|schema_version|page_count|page_size))\s*;?\s*$/i;
-    if ((!(/^(?:select|with|explain|values)\b/i.test(head)) && !roPragma.test(head)) || /\b(?:insert|update|delete|replace|create|drop|alter|attach|detach|vacuum|reindex)\b/i.test(stripped)) {
+    if ((!(/^(?:select|with|explain|values)\b/i.test(head)) && !roPragma.test(head)) || /\b(?:insert|update|delete|replace\s+into|create|drop|alter|attach|detach|vacuum|reindex)\b/i.test(stripped)) {
       return { status: 400, error: '只能查询（SELECT），不能改' };
     }
     const allowed = await ownDbFiles(id || 'catbox');
@@ -1493,12 +1611,13 @@ try {
     if (!target) return { status: 404, error: '找不到数据库' };
     return new Promise(resolve => {
       const job = spawn(process.execPath, ['--no-warnings', '-e', DB_QUERY_WORK, JSON.stringify({ db: target.file, sql: querySql, max: 1000 })], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-      let out = '', done = false;
+      const chunks = [];
+      let done = false;
       const end = m => { if (!done) { done = true; clearTimeout(tm); resolve({ status: 200, ...m }); } };
       const tm = setTimeout(() => { job.kill('SIGKILL'); end({ error: `查询超过 ${timeout / 1000} 秒，已停止` }); }, timeout);
-      job.stdout.on('data', d => { out += d; });
+      job.stdout.on('data', d => { chunks.push(d); });
       job.on('error', e => end({ error: e.message }));
-      job.on('close', () => { try { end(JSON.parse(out)); } catch { end({ error: '查询没有结果' }); } });
+      job.on('close', () => { try { end(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { end({ error: '查询没有结果' }); } });
     });
   }
 
@@ -1794,6 +1913,10 @@ try {
       send(200, r);
       return true;
     }
+    if (req.method === 'GET' && p === '/api/dev/push-history') {
+      send(200, await pushHistory(Number(url.searchParams.get('before')) || Infinity));
+      return true;
+    }
     if (req.method === 'GET' && p === '/api/dev/commit') {
       const r = await commitDetail(url.searchParams.get('hash') || '');
       if (r.error) { send(r.status || 400, { error: r.error }); return true; }
@@ -1891,30 +2014,17 @@ try {
       send(r.status || 200, r);
       return true;
     }
-    // 推送：交给对话（默认猫窝 catbox）来跑 git push，用户在对话里能实时看到推送档测试进度和在忙什么，挂了也能直接排查修好。
-    if (p === '/api/dev/push' && req.method === 'GET') { send(200, pushJob); return true; }
+    // 点按钮后平台直接运行 Git，钩子仍按仓库自己的规则执行。
+    if (p === '/api/dev/push' && req.method === 'GET') { send(200, pushJob()); return true; }
     if (req.method === 'POST' && p === '/api/dev/push') {
-      // 试用版和测试另起的一套跟正在用的那份共用同一个仓库：在里面点（或测试乱点）不能把真仓库推出去
-      if (process.env.CATBOX_STAGING) { send(403, { ok: false, error: '试用版不推送' }); return true; }
+      if (process.env.CATBOX_STAGING || process.env.CATBOX_TEST === '1' && !buttonJobs) { send(403, { ok: false, error: '试用版不推送' }); return true; }
+      if (!buttonJobs) { send(503, { ok: false, error: '平台任务服务未连接' }); return true; }
       const b = await body().catch(() => ({}));
-      const execId = String(b?.id || 'catbox');
-      if (!chat) { send(502, { ok: false, error: '对话服务没起来' }); return true; }
-      const r = await chat.ensure(execId).catch(e => ({ ok: false, error: e.message }));
-      if (!r.ok || r.kind !== 'chat') {
-        const error = r.busy ? '这段对话正开在 Claude 应用里，没发进去' : `对话打不开：${r.error || r.kind || r.status || ''}`.replace(/：$/, '');
-        send(502, { ok: false, error });
-        return true;
-      }
-      const repo = await repoRoot();
-      const text = [
-        `【推送远端】用户已明确指示推送仓库（${repo}）。`,
-        '请在本机执行 `git push`（pre-push 钩子会自动跑推送档测试与 Windows 实机校验），推进过程中简洁汇报各阶段进度；若测试或推送失败，按规矩排查根因修好合回 main 后再推送，全部推完汇报结果。',
-      ].join('\n');
-      const sent = await chat.term('agent/send', { method: 'POST', id: execId, body: { text } }).catch(() => null);
-      if (!sent?.ok) { send(502, { ok: false, error: '没能发进对话' }); return true; }
-      pushJob = { running: false, at: now(), ok: true, sent: true, chat: execId, error: '', output: '' };
-      events?.emit('commits');
-      send(200, { ok: true, sent: true, chat: execId });
+      const r = await buttonJobs.start('push', {
+        chatId: String(b?.id || 'catbox'), title: '推送远端', cwd: await repoRoot(),
+        command: ['git', 'push'], ...pushSpec,
+      });
+      send(r.status || 202, r);
       return true;
     }
     // 「设置 › 备份」：快照要备的个人数据各有多大（范围见 core/snapshot-plan.mjs）
@@ -1947,9 +2057,10 @@ try {
       const driveConfigured = !!(await drive?.status().catch(() => null))?.authorized;
       const authDir = drive?.status ? (await drive.status().catch(() => ({}))).dir || '' : '';
       const remoteUrl = (await run('git', ['-C', repo, 'remote', 'get-url', 'origin'])).trim();
+      const safeRemoteUrl = remoteUrl.replace(/^(https?:\/\/)[^/@]+@/i, '$1');
       const branch = (await run('git', ['-C', repo, 'rev-parse', '--abbrev-ref', 'HEAD'])).trim() || 'main';
-      const gitProvider = /github\.com/i.test(remoteUrl) ? 'GitHub' : /gitlab/i.test(remoteUrl) ? 'GitLab' : /bitbucket/i.test(remoteUrl) ? 'Bitbucket' : (remoteUrl ? 'Git' : '未配置');
-      const shortRepo = remoteUrl.replace(/^(?:https?:\/\/[^/]+\/|git@[^:]+:)/, '').replace(/\.git$/, '');
+      const gitProvider = /github\.com/i.test(safeRemoteUrl) ? 'GitHub' : /gitlab/i.test(safeRemoteUrl) ? 'GitLab' : /bitbucket/i.test(safeRemoteUrl) ? 'Bitbucket' : (safeRemoteUrl ? 'Git' : '未配置');
+      const shortRepo = safeRemoteUrl.replace(/^(?:https?:\/\/[^/]+\/|git@[^:]+:)/, '').replace(/\.git$/, '');
       // 上次快照的结果（bin/snapshot.mjs 写的）：成没成、什么时候
       const last = await readFile(path.join(home, 'snapshot-status.json'), 'utf8').then(JSON.parse).then(j => j.backup || null).catch(() => null);
       const target = await targetStatus({ dataDir, driveAuthorized: driveConfigured });
@@ -1967,9 +2078,9 @@ try {
         git: {
           provider: gitProvider,
           repo: shortRepo,
-          url: remoteUrl,
+          url: safeRemoteUrl,
           branch,
-          configured: !!remoteUrl,
+          configured: !!safeRemoteUrl,
         },
       });
       return true;

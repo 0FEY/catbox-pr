@@ -1,4 +1,4 @@
-// 对话欢迎卡片按模板显示：template.json 的 welcome（英文在 en.welcome），没写用模板说明；对话列表带着它，对话页按界面语言显示，「·」开头的行画成列表
+// 验证有公开版的项目在空对话显示欢迎区。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -23,6 +23,7 @@ test('对话列表带上模板欢迎词：写了 welcome 用它，没写用说�
     await chat(a, { id: 'a', name: '甲', template: 'vid' });
     await chat(path.join(a, 'b'), { id: 'b', name: '乙', template: 'plain' });
     await chat(path.join(a, 'c'), { id: 'c', name: '丙' });
+    await chat(path.join(a, 'd'), { id: 'd', name: '丁', welcomeKey: 'play-money' });
     await mkdir(home, { recursive: true });
     await writeFile(path.join(home, 'roots.json'), JSON.stringify([{ id: 'a', dir: a }]));
     const box = createCatbox({ home, selfDir: plat, catboxDir: path.join(top, 'nest'), templatesDir: tpls, agentOptions: { models: async () => ({}) } });
@@ -33,126 +34,179 @@ test('对话列表带上模板欢迎词：写了 welcome 用它，没写用说�
       assert.deepEqual(w('a'), { zh: '这是一条视频。可以：\n· 剪', en: 'One video:\n· Cut' });
       assert.deepEqual(w('a.b'), { zh: '普通说明', en: 'Plain one' }, '没写 welcome 用说明');
       assert.equal(w('a.c'), undefined, '空对话不带');
+      const tree = await (await fetch(`http://127.0.0.1:${box.server.address().port}/api/tree`)).json();
+      assert.equal(tree.nodes.find(x => x.id === 'a.d').welcomeKey, 'play-money');
+      assert.equal(tree.nodes.find(x => x.id === 'a.c').welcomeKey, undefined);
     } finally { box.server.closeAllConnections?.(); box.server.close(); }
   } finally { await rm(top, { recursive: true, force: true }); }
 });
 
-test('对话页欢迎卡片：标题是对话名，正文是模板欢迎词（按界面语言），没有就是原来那句', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
-  const chats = [{ id: 'm.v', name: '第一条', welcome: { zh: '这是一条视频。可以：\n· 写稿\n· 剪辑', en: 'One video:\n· Script\n· Edit' } }, { id: 'm.x', name: '空的' }];
-  const srv = await chatPageServer(async (req, res, p) => {
-    const u = new URL(req.url, 'http://x');
-    if (p === '/api/chat/list') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ chats })); }
-    if (p === '/term/api/open') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end('{"kind":"chat"}'); }
-    if (p === '/term/api/agent/stream') { res.writeHead(200, { 'Content-Type': 'text/event-stream' }); res.write(`data: ${JSON.stringify({ op: 'reset', items: [], phase: 'idle', now: Date.now() })}\n\n`); return; }
-  });
-  const server = srv.server;
-  const page = await browser.newPage({ viewport: { width: 1000, height: 800 } });
-  const card = () => page.evaluate(() => { const c = document.querySelector('.welcome'); return c && { h: c.querySelector('h2')?.textContent, lead: [...c.querySelectorAll('.wlead')].map(e => e.textContent), li: [...c.querySelectorAll('.wlist li')].map(e => e.textContent) }; });
-  const base = `http://127.0.0.1:${server.address().port}/term/chat`;
-  try {
-    await page.goto(`${base}?id=m.v`);
-    await page.waitForFunction(() => document.querySelector('.welcome .wlist'));
-    assert.deepEqual(await card(), { h: '第一条', lead: ['这是一条视频。可以：'], li: ['写稿', '剪辑'] });
-    await page.goto(`${base}?id=m.v&lang=en`);
-    await page.waitForFunction(() => document.querySelector('.welcome .wlist'));
-    assert.deepEqual(await card(), { h: '第一条', lead: ['One video:'], li: ['Script', 'Edit'] });
-    await page.goto(`${base}?id=m.x`);
-    await page.waitForFunction(() => document.querySelector('.welcome h2')?.textContent === '空的');
-    assert.deepEqual((await card()).lead, ['这是一段下级对话，想做什么直接说就行。']);
-  } finally {
-    await page.close();
-    server.closeAllConnections?.(); server.close();
-  }
-});
+const skip = browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）';
+const json = (res, data, status = 200) => {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(data));
+};
+const reset = (res, items = []) => res.write(`data: ${JSON.stringify({ op: 'reset', items, phase: 'idle', now: Date.now() })}\n\n`);
 
-test('猫窝欢迎卡：还没装模板时不让用户敲 git clone，给「帮我装上…模板」的芯片，点了填进输入框（跟着界面语言）', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
-  let templates = [];
-  const srv = await chatPageServer(async (req, res, p) => {
-    const json = o => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); };
-    if (p === '/api/templates') return json({ templates });
-    if (p === '/api/chat/list') return json({ chats: [] });
-    if (p === '/term/api/open') return json({ kind: 'chat' });
-    if (p === '/term/api/agent/stream') { res.writeHead(200, { 'Content-Type': 'text/event-stream' }); res.write(`data: ${JSON.stringify({ op: 'reset', items: [], phase: 'idle', now: Date.now() })}\n\n`); return; }
+test('有欢迎文案的空对话：发消息后收起，清空后重新显示', { skip }, async () => {
+  const nodes = [
+    { id: 'm', template: 'media', icon: '/raw/catbox/web/logo.svg' }, { id: 'm.v', template: 'vibecut' },
+    { id: 'm.l', template: 'live' }, { id: 't', template: 'trip-planner' },
+    { id: 'coins', welcomeKey: 'play-money' },
+    { id: 'plain', template: '' }, { id: 'personal', template: 'life' },
+  ];
+  let push;
+  const srv = await chatPageServer((req, res, p) => {
+    if (p === '/api/tree') return json(res, { nodes });
+    if (p === '/api/templates') return json(res, { templates: [{ id: 'vibecut' }] });
+    if (p === '/term/api/open') return json(res, { kind: 'chat' });
+    if (p === '/term/api/agent/stream') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      push = items => reset(res, items);
+      push([]);
+    }
   });
-  const server = srv.server;
-  const page = await browser.newPage({ viewport: { width: 1000, height: 800 } });
-  const base = `http://127.0.0.1:${server.address().port}/term/chat?id=catbox`;
-  const step2 = () => page.evaluate(() => { const s = document.querySelectorAll('.welcome .wstep')[1]; return { code: [...s.querySelectorAll('code')].map(e => e.textContent), chips: [...s.querySelectorAll('.qchip')].map(e => e.textContent), btns: [...s.querySelectorAll('.wbtn')].map(e => e.textContent) }; });
+  const page = await browser.newPage({ viewport: { width: 360, height: 720 } });
   try {
-    await page.goto(base);
-    await page.waitForFunction(() => document.querySelectorAll('.welcome .wstep')[1]?.querySelector('.qchip'));
-    const s = await step2();
-    assert.deepEqual(s.code, [], '不出 git clone');
-    assert.equal(s.chips.length, 2);
-    assert.match(s.chips[0], /旅游模板.*travelcat/);
-    await page.locator('.welcome .wstep').nth(1).locator('.qchip').first().click();
-    assert.equal(await page.inputValue('textarea'), s.chips[0], '点了只填进输入框');
-    await page.goto(base + '&lang=en');
-    await page.waitForFunction(() => document.querySelectorAll('.welcome .wstep')[1]?.querySelector('.qchip'));
-    assert.match((await step2()).chips[0], /^Install the Travel template/);
-    templates = [{ id: 'trip-planner', name: '旅游' }];
-    await page.goto(base);
-    await page.waitForFunction(() => document.querySelector('.welcome .wbtn'));
-    assert.deepEqual(await step2(), { code: [], chips: [], btns: ['新对话：旅游'] }, '装了就是新建按钮');
-  } finally {
-    await page.close();
-    server.closeAllConnections?.(); server.close();
-  }
-});
-
-test('猫窝欢迎卡：醒目说明 Agent 默认直接动手，一键切「每步先问」再能切回', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
-  let ask = false;
-  const posts = [];
-  const srv = await chatPageServer(async (req, res, p) => {
-    const json = o => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); };
-    if (p === '/api/agents' && req.method === 'POST') { let b = ''; for await (const c of req) b += c; posts.push({ body: JSON.parse(b), header: req.headers['x-catbox'] }); ask = !!JSON.parse(b).askBeforeAct; return json({ askBeforeAct: ask }); }
-    if (p === '/api/agents') return json({ askBeforeAct: ask });
-    if (p === '/api/templates') return json({ templates: [] });
-    if (p === '/api/chat/list') return json({ chats: [] });
-    if (p === '/term/api/open') return json({ kind: 'chat' });
-    if (p === '/term/api/agent/stream') { res.writeHead(200, { 'Content-Type': 'text/event-stream' }); res.write(`data: ${JSON.stringify({ op: 'reset', items: [], phase: 'idle', now: Date.now() })}\n\n`); return; }
-  });
-  const server = srv.server;
-  const page = await browser.newPage({ viewport: { width: 1000, height: 800 } });
-  const note = () => page.evaluate(() => { const b = document.querySelector('.welcome .wact'); return b && { h: b.querySelector('h3')?.textContent, btn: b.querySelector('button')?.textContent }; });
-  try {
-    await page.goto(`http://127.0.0.1:${server.address().port}/term/chat?id=catbox`);
-    await page.waitForFunction(() => document.querySelector('.welcome .wact'));
-    assert.deepEqual(await note(), { h: 'Agent 会直接动手', btn: '改成每步先问' });
-    await page.click('.welcome .wact button');
-    await page.waitForFunction(() => document.querySelector('.welcome .wact h3')?.textContent === '现在：每一步先问你');
-    assert.deepEqual(posts, [{ body: { askBeforeAct: true }, header: '1' }]);
-    await page.click('.welcome .wact button');
-    await page.waitForFunction(() => document.querySelector('.welcome .wact h3')?.textContent === 'Agent 会直接动手');
-    assert.equal(ask, false);
-  } finally {
-    await page.close();
-    server.closeAllConnections?.(); server.close();
-  }
-});
-
-test('猫窝欢迎卡：/api/agents 尚未返回或失败（askAct=null）时不重复渲染普通对话标题和导语', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
-  const srv = await chatPageServer(async (req, res, p) => {
-    const json = o => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); };
-    if (p === '/api/agents') { res.writeHead(500); res.end('err'); return; }
-    if (p === '/api/templates') return json({ templates: [] });
-    if (p === '/api/chat/list') return json({ chats: [] });
-    if (p === '/term/api/open') return json({ kind: 'chat' });
-    if (p === '/term/api/agent/stream') { res.writeHead(200, { 'Content-Type': 'text/event-stream' }); res.write(`data: ${JSON.stringify({ op: 'reset', items: [], phase: 'idle', now: Date.now() })}\n\n`); return; }
-  });
-  const server = srv.server;
-  const page = await browser.newPage({ viewport: { width: 1000, height: 800 } });
-  try {
-    await page.goto(`http://127.0.0.1:${server.address().port}/term/chat?id=catbox`);
-    await page.waitForFunction(() => document.querySelector('.welcome h2'));
-    const info = await page.evaluate(() => ({
-      h2s: [...document.querySelectorAll('.welcome h2')].map(e => e.textContent),
-      leads: [...document.querySelectorAll('.welcome .wlead')].map(e => e.textContent),
+    const show = async (id, lang = 'zh') => {
+      await page.goto(`${srv.base}/term/chat?id=${id}&lang=${lang}`);
+      await page.locator('.welcome .welcome-label').waitFor();
+      return page.locator('.welcome button').allTextContents();
+    };
+    assert.deepEqual(await show('m'), ['新建剪辑']);
+    assert.equal(await page.locator('.welcome-logo').getAttribute('src'), nodes[0].icon);
+    await page.evaluate(() => addEventListener('message', event => {
+      if (event.data?.catbox === 'new-chat') document.body.dataset.child = JSON.stringify(event.data);
     }));
-    assert.deepEqual(info.h2s, ['欢迎来到猫窝']);
-    assert.equal(info.leads.length, 1);
-  } finally {
-    await page.close();
-    server.closeAllConnections?.(); server.close();
-  }
+    await page.getByRole('button', { name: '新建剪辑' }).click();
+    await page.waitForFunction(() => document.body.dataset.child === '{"catbox":"new-chat","template":"vibecut","child":true}');
+    assert.deepEqual(await show('m.l'), ['准备开播', '查看观众留言', '从回放挑片段']);
+    assert.deepEqual(await show('t'), ['规划行程', '整理预订', '列行前清单']);
+    assert.match(await page.locator('.welcome-detail').innerText(), /路线地图/);
+    assert.deepEqual(await show('coins', 'en'), ['Design a set of play money', 'Change denominations and counts', 'Preview both sides for printing']);
+    assert.match(await page.locator('.welcome-detail').innerText(), /aligned fronts and backs/);
+    assert.deepEqual(await show('m.v', 'en'), ['Write a script', 'Start editing', 'Prepare to publish']);
+    assert.equal(await page.locator('.welcome-label').innerText(), 'Try these');
+    const layout = await page.locator('.welcome').evaluate(section => {
+      const buttons = [...section.querySelectorAll('button')];
+      return {
+        backgrounds: [section, ...buttons].map(e => getComputedStyle(e).backgroundColor),
+        borders: buttons.map(e => getComputedStyle(e).borderTopWidth),
+        lefts: new Set(buttons.map(e => e.getBoundingClientRect().left)).size,
+        tops: new Set(buttons.map(e => e.getBoundingClientRect().top)).size,
+      };
+    });
+    assert.deepEqual(layout, { backgrounds: Array(4).fill('rgba(0, 0, 0, 0)'), borders: Array(3).fill('0px'), lefts: 1, tops: 3 });
+    await page.getByRole('button', { name: 'Write a script' }).click();
+    assert.equal(await page.inputValue('textarea'), 'Write a script');
+    assert.equal(await page.locator('.row.me').count(), 0);
+    push([{ k: 'me', text: 'Write a script', at: Date.now() }]);
+    await page.locator('.welcome').waitFor({ state: 'detached' });
+    push([]);
+    await page.locator('.welcome').waitFor();
+    for (const id of ['plain', 'personal']) {
+      const loaded = page.waitForResponse(r => new URL(r.url()).pathname === '/api/tree');
+      await page.goto(`${srv.base}/term/chat?id=${id}`);
+      await (await loaded).finished();
+      await page.locator('#cover').waitFor({ state: 'hidden' });
+      assert.equal(await page.locator('.welcome').count(), 0);
+    }
+  } finally { await page.close(); srv.close(); }
+});
+
+test('猫窝欢迎区：标志、完整仓库网址与中英文文案，按模板安装状态执行操作', { skip }, async () => {
+  let templates = [];
+  let fail = true;
+  let allowRead;
+  const hold = new Promise(resolve => { allowRead = resolve; });
+  const srv = await chatPageServer(async (req, res, p) => {
+    if (p === '/api/templates') { await hold; return json(res, { templates }, fail ? 500 : 200); }
+    if (p === '/term/api/open') return json(res, { kind: 'chat' });
+    if (p === '/term/api/agent/stream') { res.writeHead(200, { 'Content-Type': 'text/event-stream' }); reset(res); }
+  });
+  const page = await browser.newPage({ viewport: { width: 320, height: 640 } });
+  try {
+    const section = page.locator('.welcome');
+    const repos = ['catbox', 'travelcat', 'cupcat', 'catmoney'].map(repo => `https://github.com/guigulaoshi/${repo}`);
+    for (const lang of ['en', 'zh']) {
+      await page.goto(`${srv.base}/term/chat?id=catbox&lang=${lang}`);
+      await section.waitFor();
+      await page.waitForFunction(() => {
+        const logos = [...document.querySelectorAll('.welcome img')];
+        return logos.length === 4 && logos.every(img => img.complete && img.naturalWidth > 0);
+      });
+      const links = await section.getByRole('link').evaluateAll(nodes => nodes.map(a => [a.textContent, a.href]));
+      assert.deepEqual(links, repos.map(url => [url, url]));
+      const layout = await section.evaluate(root => ({
+        logoOnTop: root.querySelector('.welcome-logo').getBoundingClientRect().bottom <= root.querySelector('.welcome-intro').getBoundingClientRect().top,
+        scrollLeft: root.parentElement.scrollWidth - root.parentElement.clientWidth,
+        scrollTop: root.parentElement.scrollTop,
+      }));
+      assert.deepEqual(layout, { logoOnTop: true, scrollLeft: 0, scrollTop: 0 });
+      const logoOffsets = await section.locator('.welcome-action:has(img)').evaluateAll(rows => rows.map(row => {
+        const text = document.createRange();
+        text.selectNodeContents(row.querySelector('button'));
+        return row.querySelector('img').getBoundingClientRect().top - text.getBoundingClientRect().top;
+      }));
+      assert.ok(logoOffsets.every(offset => Math.abs(offset) <= 5), `推荐标志上沿应贴近标题文字：${logoOffsets}`);
+      if (lang === 'en') {
+        assert.equal(await section.locator('.welcome-intro').innerText(), 'CatBox is your customizable workspace.');
+        assert.deepEqual(await section.getByRole('button').allTextContents(), ['TravelCat', 'CupCat Creator', 'CatMoney Play Money', 'Build something of your own']);
+        await section.getByRole('button', { name: 'CatMoney Play Money' }).click();
+        assert.equal(await page.inputValue('textarea'), `Make a set of play money with CatMoney and show me a preview first. If needed, install the play-money skill from ${repos[3]}.`);
+        await page.locator('textarea').fill('');
+      }
+    }
+    assert.equal(await section.locator('.welcome-intro').innerText(), '猫窝是你的自定义工作台。');
+    assert.deepEqual(await section.getByRole('button').allTextContents(), ['旅游猫 TravelCat', 'CupCat 自媒体', 'CatMoney 游戏钞', '做你自己想做的东西']);
+    assert.match(await section.locator('.welcome-detail').innerText(), /每段对话都可以是一款软件/);
+    const media = section.getByRole('button', { name: 'CupCat 自媒体' });
+    await media.click();
+    await section.locator('.cb-loading.inline').waitFor();
+    allowRead();
+    await section.getByText('没连上，稍后再试').waitFor();
+    assert.equal(await page.inputValue('textarea'), '');
+    fail = false;
+    await media.click();
+    await page.waitForFunction(url => document.querySelector('textarea').value.includes(url), repos[2]);
+    assert.equal(await page.locator('.row.me').count(), 0);
+    await section.getByRole('button', { name: 'CatMoney 游戏钞' }).click();
+    assert.match(await page.inputValue('textarea'), /预览.*github\.com\/guigulaoshi\/catmoney/);
+    await page.evaluate(() => addEventListener('message', event => {
+      if (event.data?.catbox === 'new-chat') document.body.dataset.template = event.data.template;
+    }));
+    templates = [{ id: 'media', name: '自媒体' }];
+    await media.click();
+    await page.waitForFunction(() => document.body.dataset.template === 'media');
+    await section.getByRole('button', { name: '做你自己想做的东西' }).click();
+    await page.waitForFunction(() => document.body.dataset.template === '');
+  } finally { allowRead(); await page.close(); srv.close(); }
+});
+
+test('欢迎区：读的时候转圈，读失败下次连上再读；第一句没发出去欢迎区还在；图标取不到不留破图', { skip }, async () => {
+  let gate = Promise.withResolvers(), broken = false, streams = [];
+  const srv = await chatPageServer(async (req, res, p) => {
+    if (p === '/api/tree') { await gate.promise; return broken ? json(res, {}, 503) : json(res, { nodes: [{ id: 'm', template: 'media', icon: '/none.svg' }] }); }
+    if (p === '/term/api/open') return json(res, { kind: 'chat' });
+    if (p === '/term/api/agent/send') return json(res, {}, 409);
+    if (p === '/term/api/agent/stream') { res.writeHead(200, { 'Content-Type': 'text/event-stream' }); streams.push(res); reset(res); }
+  });
+  const page = await browser.newPage({ viewport: { width: 360, height: 720 } });
+  try {
+    await page.goto(`${srv.base}/term/chat?id=m&lang=zh`);
+    await page.waitForSelector('.welcome-wait');
+    broken = true; gate.resolve();
+    await page.waitForSelector('.welcome-wait', { state: 'detached' });
+    assert.equal(await page.locator('.welcome').count(), 0);
+    broken = false;
+    for (const s of streams) s.end();   // 断了重连
+    await page.locator('.welcome .welcome-label').waitFor();
+    await page.waitForFunction(() => { const i = document.querySelector('.welcome-logo'); return !i || (i.complete && i.naturalWidth > 0); });
+    const sent = page.waitForResponse(r => r.url().includes('/api/agent/send'));
+    await page.fill('#text', '你好');
+    await page.click('#go');
+    await sent;
+    await page.locator('.welcome .welcome-label').waitFor();
+    assert.equal(await page.inputValue('#text'), '你好');
+  } finally { await page.close(); srv.close(); }
 });

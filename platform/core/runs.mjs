@@ -6,7 +6,8 @@
 //   其余列在猫窝「开发 › 后台」，用户点了才停。平台自己管的服务（procs.json 里的、项目声明的端口上在听的）、主服务、对话服务，
 //   以及大家共用的常驻工具（adb 服务、ollama）不算。
 import { closeSync, existsSync, realpathSync } from 'node:fs';
-import { mkdir, open, stat } from 'node:fs/promises';
+import { mkdir, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -16,6 +17,7 @@ import { sameProc } from './proc-id.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 export const EMULATOR = /(?:^|\/)(?:qemu-system-\S+|emulator)\s.*-no-window\b/;
+const RUN_EXIT = fileURLToPath(new URL('../bin/run-exit.mjs', import.meta.url));
 const SCRIPT = /\.(?:mjs|cjs|js|ts|py|sh)$/;
 // 共用的常驻工具：谁起的都不算没人认领（收了会断掉手机连接、本地模型）
 const SHARED = /(?:^|\/)adb\b.*\bfork-server\b|(?:^|\/)ollama\s+serve\b/;
@@ -60,8 +62,11 @@ export function findOrphans({ rows, claimed, cwd, roots, soft = roots, exists = 
   const goneArg = r => r.cmd.split(/\s+/).map(x => x.replace(/^["']|["']$/g, '')).filter(absolute).some(t => {
     const v = norm(t), root = soft.map(norm).filter(x => v.startsWith(x.endsWith('/') ? x : `${x}/`)).sort((a, b) => b.length - a.length)[0];   // 最贴近的那个根：临时目录在 /private/var/folders/…/T 下
     if (!root) return false;
-    const first = v.slice(root.replace(/\/$/, '').length + 1).split('/')[0];
-    return !!first && !exists(`${root.replace(/\/$/, '')}/${first}`);
+    const rest = v.slice(root.replace(/\/$/, '').length + 1);
+    const slash = rest.indexOf('/');
+    if (slash <= 0) return false;
+    const first = rest.slice(0, slash);
+    return !exists(`${root.replace(/\/$/, '')}/${first}`);
   });
   const out = [], inFamily = new Set();
   for (const r of rows) {
@@ -99,7 +104,7 @@ export function createRuns({
   const soft = [...new Set([rootDir && path.join(path.resolve(rootDir), '.worktrees'), ...temps].filter(Boolean))];
   const idleSince = new Map(), emuSeen = new Map(), stopping = new Set();
   const changed = () => onChange?.();
-  const logOf = id => path.join(logs, `run-${id}.log`);
+  const logOf = id => path.join(logs, `run-${id}.log`), exitOf = id => path.join(logs, `run-${id}.exit`);
   // 登记的进程号还是不是当初那个（进程号会被系统复用）：不是的不收、只划掉；登记时间用真钟（reg），以前的登记看 at
   const same = r => sameProc({ pid: r.pid, at: r.reg || r.at }, { alive, startedAt: born });
   // 读改写 runs.json 排队：起、认领、停、清扫一次只走一个，免得互相覆盖
@@ -113,7 +118,7 @@ export function createRuns({
     return runs.filter(inScope).map(r => ({ ...r, fromName: nodes.get(r.from)?.name || r.from || '', up: same(r), logFile: logOf(r.id) }));
   }
 
-  async function start({ from = '', name = '', command, cwd = '', port = 0, idle = IDLE_MIN, env = {} }) {
+  async function start({ from = '', name = '', command, argv, cwd = '', port = 0, idle = IDLE_MIN, env = {}, onExit, keepExit = false }) {
     command = String(command || '').trim();
     if (!command) throw new Error('缺命令');
     if (from && tree?.find && !(await tree.find(String(from)))) throw new Error(`没有这段对话：${from}`);
@@ -124,26 +129,36 @@ export function createRuns({
     const id = `r${now().toString(36)}${randomBytes(2).toString('hex')}`;
     await mkdir(logs, { recursive: true });
     const fd = openLog(logOf(id));
+    const observed = typeof onExit === 'function';
+    // keepExit：退出码另写进文件，主服务重启后照样问得到（result）
+    const line = observed && Array.isArray(argv) ? argv : [...shell, command];
+    const [bin, ...args] = keepExit ? [process.execPath, RUN_EXIT, exitOf(id), ...line] : line;
     let child;
     try {
-      child = spawnCommand(shell[0], [...shell.slice(1), command], { cwd: cwd || undefined, detached: true, stdio: ['ignore', fd, fd], env: { ...withPath(process.env), ...(port ? { PORT: String(port) } : {}), ...env } });
+      child = spawnCommand(bin, args, { cwd: cwd || undefined, detached: true, stdio: ['ignore', fd, fd], env: { ...withPath(process.env), ...(port ? { PORT: String(port) } : {}), ...env } });
     } finally {
       try { closeSync(fd); } catch { /* ignore */ }
     }
-    child.on('error', () => changed());
-    child.unref();
+    let startError;
+    child.on('error', error => { startError = error.message; changed(); });
+    // 等待退出结果的调用依赖子进程维持事件循环。
+    if (observed) {
+      child.once('close', code => onExit({ code, error: startError, cancelled: stopping.delete(child.pid) }));
+    } else {
+      child.unref();
+    }
     // 自己出错退出的（不是我们收的、不是被信号杀的）：报给起它的对话；一秒内就退的 catbox-run 当场已经说了，不再报
     const bornAt = Date.now();
     child.once('exit', code => {
       changed();
-      if (stopping.delete(child.pid) || !(code > 0) || !alerts || Date.now() - bornAt < 1000) return;
+      if (observed || stopping.delete(child.pid) || !(code > 0) || !alerts || Date.now() - bornAt < 1000) return;
       const r = { name: String(name || command.slice(0, 40)), from: String(from) };
       alerts.report({ to: r.from || 'catbox', title: `后台进程「${r.name}」出错退出`, text: [
         `⚠️【后台进程「${r.name}」自己出错退出了（退出码 ${code}）】`, `日志：${logOf(id)}`, `命令（在 ${cwd || process.cwd()} 里跑）：${command}`, '',
         '平台发来的：这是这段对话用 catbox-run 起的后台进程。看日志查清为什么退出；还需要它就修好再起，不需要了就回一句说明，第一行以 ⚠️ 开头。'].join('\n') }).catch(() => {});
     });
     const runs = await readJson(book, {});
-    runs[id] = { id, from: String(from), name: String(name || command.slice(0, 40)), command, cwd: cwd || process.cwd(), port, pid: child.pid, idle: Math.max(0, Number(idle ?? IDLE_MIN)), at: now(), reg: Date.now() };
+    runs[id] = { id, from: String(from), name: String(name || command.slice(0, 40)), command, cwd: cwd || process.cwd(), port, pid: child.pid, idle: Math.max(0, Number(idle ?? IDLE_MIN)), at: now(), reg: Date.now(), ...(keepExit ? { keepExit: true } : {}) };
     await writeJson(book, runs);
     changed();
     return { ...runs[id], log: logOf(id) };
@@ -181,6 +196,7 @@ export function createRuns({
       }
       if (r.port) for (const p of (await listeners()).get(r.port) || []) if (!fam.includes(p)) fam.push(p);
       if (same(r) && !r.adopted) stopping.add(r.pid);
+      if (r.keepExit) await writeFile(exitOf(r.id), 'cancelled').catch(() => {});
       await kill(fam.filter(p => p > 1 && p !== process.pid));
       delete runs[r.id];
       idleSince.delete(r.id);
@@ -250,6 +266,19 @@ export function createRuns({
     if (dirty) changed();
   }
 
+  // keepExit 的那种跑得怎样了：{ running } 还在跑；{ code } 跑完了；{ cancelled } 被停了；{ lost } 没了、不知道结果（电脑重启过）
+  async function result(id) {
+    const read = () => readFile(exitOf(id), 'utf8').then(s => s.trim(), () => '');
+    const say = s => (s === 'cancelled' ? { cancelled: true } : { code: Number(s) });
+    const had = await read();
+    if (had) return say(had);
+    const r = (await readJson(book, {}))[id];
+    if (r && same(r)) return { running: true, log: logOf(id) };
+    const late = await read();   // 刚好这会儿跑完的
+    return late ? say(late) : { lost: true };
+  }
+  const forgetResult = id => rm(exitOf(id), { force: true }).catch(() => {});
+
   // 日志最后一段
   async function tail(id, max = 20000) {
     if (!/^r[0-9a-z]+$/.test(id)) return '';
@@ -279,5 +308,5 @@ export function createRuns({
   }
 
   const startQ = serial(start), adoptQ = serial(adopt), stop = serial(stopNow), sweepQ = serial(sweep);
-  return { list, start: startQ, adopt: adoptQ, stop, orphans, killOrphan, sweep: sweepQ, tail, handle };
+  return { list, start: startQ, adopt: adoptQ, stop, orphans, killOrphan, sweep: sweepQ, tail, result, forgetResult, handle };
 }

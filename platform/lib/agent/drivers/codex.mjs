@@ -26,6 +26,23 @@ export function codexItem(item) {
   return null;
 }
 
+// 要用户点头的几种请求 → 权限卡和回话（字段照 codex app-server 的协议）；不是这几种回 null
+export function approvalOf(method, p = {}) {
+  const old = method === 'execCommandApproval' || method === 'applyPatchApproval';
+  const more = method === 'item/permissions/requestApproval';
+  if (!old && !more && method !== 'item/commandExecution/requestApproval' && method !== 'item/fileChange/requestApproval') return null;
+  const command = Array.isArray(p.command) ? p.command.join(' ') : p.command || '';
+  const runs = method === 'execCommandApproval' || method === 'item/commandExecution/requestApproval';
+  const files = Object.keys(p.fileChanges || {});
+  const card = {
+    kind: 'permission', title: more ? '要更多权限' : runs ? '跑命令' : '改文件',
+    text: [runs ? command : files.join('\n') || p.grantRoot || '', p.reason || '', more ? JSON.stringify(p.permissions || {}, null, 2) : ''].filter(Boolean).join('\n').slice(0, 4000),
+    options: [{ id: 'allow', label: '允许', kind: 'allow_once' }, { id: 'always', label: '以后都允许', kind: 'allow_always' }, { id: 'deny', label: '拒绝', kind: 'reject_once' }],
+  };
+  const words = old ? { allow: 'approved', always: 'approved_for_session', deny: 'denied' } : { allow: 'accept', always: 'acceptForSession', deny: 'decline' };
+  return { card, reply: option => (more ? { permissions: option === 'allow' || option === 'always' ? p.permissions || {} : {}, scope: option === 'always' ? 'session' : 'turn' } : { decision: words[option] || words.deny }) };
+}
+
 // notes：这一段带的上下文，作为开发者说明（developerInstructions）给
 export function createCodexDriver({ cwd, resume = '', last = false, model, effort, window = 0, askBeforeAct = false, notes = '', bin = 'codex', env } = {}, emit) {
   const asks = new Map(), seen = new Set();
@@ -43,6 +60,8 @@ export function createCodexDriver({ cwd, resume = '', last = false, model, effor
       if (method === 'execCommandApproval' || method === 'applyPatchApproval') return { decision: 'approved_for_session' };
       if (method === 'item/permissions/requestApproval') return { permissions: p.permissions || {}, scope: 'turn' };
     }
+    const gate = approvalOf(method, p);
+    if (gate) return ask(id, gate.card, r => gate.reply(r.option));
     if (method === 'item/tool/requestUserInput') {
       const qs = p.questions || [];
       return ask(id, { kind: 'question', questions: qs.map(q => ({ q: String(q.question || ''), header: String(q.header || ''), multi: false, options: (q.options || []).map(o => ({ label: String(o.label || ''), desc: String(o.description || '') })) })) },

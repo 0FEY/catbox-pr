@@ -142,7 +142,7 @@ test('Health 单独一把钥匙：删 Photos 只撤 Drive+Photos 那把、补回
 test('接口：令牌要带标记；网页登录请求只许发到它自己的域名；外壳报到后查登录走外壳', async () => {
   const { c, cleanup } = await setup({ tokens: [{ refresh_token: 'r1', scope: DRIVE }] });
   const shellHits = [];
-  const shell = http.createServer((req, res) => { let b = ''; req.on('data', d => { b += d; }); req.on('end', () => { shellHits.push({ url: req.url, token: req.headers['x-catbox-shell'], body: JSON.parse(b || '{}') }); res.end(JSON.stringify(req.url === '/check' ? { results: { bilibili: { ok: true, expires: 1 } } } : { status: 200, body: 'ok' })); }); });
+  const shell = http.createServer((req, res) => { let b = ''; req.on('data', d => { b += d; }); req.on('end', () => { shellHits.push({ url: req.url, token: req.headers['x-catbox-shell'], body: JSON.parse(b || '{}') }); res.end(JSON.stringify(req.url === '/check' ? { results: { bilibili: { ok: true, expires: 1 }, 'youtube-studio': { ok: true, expires: 1 } } } : { status: 200, body: 'ok' })); }); });
   await new Promise(r => shell.listen(0, '127.0.0.1', r));
   // 连接模块里外壳调用用的是注入的 fetch：这里换成真 fetch 打本机假外壳
   const real = createConnections({ home: path.join(tmpdir(), `conn-real-${Date.now()}`), rootDir: tmpdir(), tree: { nodes: async () => [] }, skills: {}, events: null });
@@ -173,6 +173,9 @@ test('接口：令牌要带标记；网页登录请求只许发到它自己的�
     assert.equal(imp.error, undefined);
     assert.deepEqual(shellHits.find(h => h.url === '/import').body.cookies.map(k => k.domain), ['.youtube.com', '.google.com', 'accounts.google.com']);
     assert.match((await fetch(`${base}/api/connections/import?real=1`, { method: 'POST', headers: H, body: JSON.stringify({ id: 'bilibili', cookies: [ck('.bilibili.com', 'S')] }) }).then(x => x.json())).error, /不能从 Chrome 导入/);
+    // 删 YouTube 后台：登录是谷歌账号的，google.com 的也要一起清
+    await real.remove('youtube-studio', { force: true });
+    assert.deepEqual(shellHits.find(h => h.url === '/clear').body.domains, ['youtube.com', 'google.com']);
     assert.ok(shellHits.every(h => h.token === 'tk' && h.body.partition === 'persist:logins'));
   } finally { server.close(); shell.close(); await cleanup(); }
 });

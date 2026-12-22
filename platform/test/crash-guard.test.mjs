@@ -145,6 +145,32 @@ test('procs onCrash：托管服务异常退出触发回调，平台主动 stop �
   }
 });
 
+test('procs onCrash：停得慢、最后被强行结束的服务，主动重启时不算异常退出', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'procs-slow-')), script = path.join(home, 'slow.mjs'), ready = path.join(home, 'ready');
+  await writeFile(script, `import { writeFileSync } from 'node:fs';\nprocess.on('SIGTERM', () => {});\nwriteFileSync(${JSON.stringify(ready)}, String(process.pid));\nsetInterval(() => {}, 60000);\n`);
+  const q = f => `"${f.replace(/\\/g, '/')}"`, crashes = [];
+  const node = { id: 'demo', name: '演示', services: [{ name: '停得慢', port: 0, command: `${q(process.execPath)} ${q(script)}`, cwd: home }] };
+  let changes = 0;
+  const procs = createProcs({
+    home, tree: { nodes: async () => [node], find: async () => node, trail: async () => [node] },
+    onChange: () => { changes++; }, onCrash: info => { crashes.push(info); },
+  });
+  const until = async (cond, what) => { for (let i = 0; i < 300; i++) { if (cond()) return; await new Promise(r => setTimeout(r, 50)); } assert.fail(`等不到：${what}`); };
+  try {
+    await procs.start('demo', '停得慢');
+    await until(() => existsSync(ready), '服务起来');
+    const before = changes;
+    await procs.stop('demo', '停得慢', { hold: false });
+    // 停完报一次、进程退出的消息到了再报一次
+    await until(() => changes >= before + 2, '进程退出的消息');
+    await new Promise(r => setImmediate(r));
+    assert.deepEqual(crashes, []);
+  } finally {
+    await procs.stop('demo', '停得慢').catch(() => {});
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
 test('app-watchdog：正常退出不拉起，非正常崩溃 10 分钟内前 3 次拉起、第 4 次熔断，窗口过期恢复', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'app-watchdog-'));
   let t = 1_700_000_000_000;

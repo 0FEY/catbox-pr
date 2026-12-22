@@ -1,4 +1,4 @@
-// 设置里的重启：「重启猫窝」让电脑上的 App 退出再打开（桌面外壳里自己做，手机、浏览器里通知电脑上开着的那个，没开着就只重启服务）；手机、浏览器里另有「重启服务」。点了都先问，确认了才动手
+// 设置里的两个重启入口只在悬停时显示说明。点了都先问，确认了才动手。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
@@ -12,7 +12,7 @@ const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const browser = await openBrowser();
 test.after(() => browser?.close());
 
-test('设置里的重启：手机和浏览器也能让电脑上的猫窝退出再打开，也能只重启服务，都先问再重启', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+test('设置里只显示两个重启按钮，说明放在悬停提示里，确认后按所选方式重启', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
   const top = await mkdtemp(path.join(tmpdir(), 'catbox-relaunch-'));
   const home = path.join(top, 'home');
   await mkdir(home, { recursive: true });
@@ -28,6 +28,19 @@ test('设置里的重启：手机和浏览器也能让电脑上的猫窝退出�
     await page.waitForFunction(() => [...document.querySelectorAll('iframe')].some(f => { try { return f.src.includes('/tabs/settings/') && f.contentDocument?.readyState === 'complete' && !!f.contentDocument.getElementById('sec-relaunch'); } catch { return false; } }), null, { timeout: 5000 }).catch(() => { throw new Error('设置页没出来'); });
     return page.frames().find(x => x.url().includes('/tabs/settings/') && x.url() !== 'about:blank');
   };
+  const checkButtons = async (frame, labels, titles) => {
+    const section = frame.locator('#sec-relaunch');
+    await section.waitFor({ state: 'visible' });
+    assert.equal((await section.innerText()).replace(/\s+/g, ' '), labels.join(' '));
+    const buttons = await section.getByRole('button').all();
+    assert.equal(buttons.length, 2);
+    for (const [i, button] of buttons.entries()) {
+      assert.equal(await button.innerText(), labels[i]);
+      assert.equal(await button.getAttribute('title'), titles[i]);
+    }
+  };
+  const labels = ['重启猫', '重启服务'];
+  const titles = ['让电脑上的猫窝 App 退出再自动打开，服务全部重起', '电脑上的猫窝服务全部停掉再起来，App 不动'];
   try {
     const ask = async (page, frame, sel, yes) => {
       await frame.click(sel);
@@ -43,13 +56,10 @@ test('设置里的重启：手机和浏览器也能让电脑上的猫窝退出�
       await page.evaluate(() => fetch('/api/ping').then(r => r.text()));
     };
     const until = async (page, fn) => { for (let i = 0; i < 60 && !fn(); i++) await page.waitForTimeout(50); };
-    // 手机、浏览器里：「重启猫窝」和「重启服务」两个；都先问，取消不动
     const plain = await browser.newPage();
     plain.on('request', r => { if (r.url().includes('/api/system/restart')) restartAsked.push(r.url()); });
     const f = await settings(plain);
-    await f.waitForFunction(() => !document.getElementById('sec-relaunch').hidden);
-    assert.equal(await f.textContent('#relaunch'), '重启猫窝');
-    assert.equal(await f.evaluate(() => document.getElementById('relaunch-svc-row').hidden), false, '手机、浏览器里还有「重启服务」');
+    await checkButtons(f, labels, titles);
     assert.match(await ask(plain, f, '#relaunch-svc', false), /重启服务/);
     await settled(plain);
     assert.deepEqual(restartAsked, [], '取消了不重启');
@@ -62,26 +72,34 @@ test('设置里的重启：手机和浏览器也能让电脑上的猫窝退出�
     await until(plain, () => restarts === 2);
     assert.equal(restarts, 2, '电脑上没开 App 就只重启服务');
 
-    // 桌面外壳里：只有「重启猫窝」；先问，取消不重启，确认了自己退出再打开
     const appCtx = await browser.newContext({ userAgent: `${await plain.evaluate(() => navigator.userAgent)} CatboxApp` });
     try {
       const app = await appCtx.newPage();
       await app.addInitScript(() => { if (window.top === window) { window.__relaunch = 0; window.catbox = { relaunch: async () => { window.__relaunch++; return { ok: true }; } }; } });
       const g = await settings(app);
-      await g.waitForFunction(() => !document.getElementById('sec-relaunch').hidden);
-      assert.equal(await g.textContent('#relaunch'), '重启猫窝');
-      assert.equal(await g.evaluate(() => document.getElementById('relaunch-svc-row').hidden), true, '桌面外壳里没有单独的「重启服务」');
+      await checkButtons(g, labels, titles);
+      assert.match(await ask(app, g, '#relaunch-svc', true), /重启服务/);
+      await until(app, () => restarts === 3);
+      assert.equal(restarts, 3, '桌面外壳里也可以只重启服务');
+      assert.equal(await app.evaluate(() => window.__relaunch), 0, '只重启服务时外壳留着');
       assert.match(await ask(app, g, '#relaunch', false), /重启猫窝/);
       await settled(app);
       assert.equal(await app.evaluate(() => window.__relaunch), 0, '取消了不重启');
       await ask(app, g, '#relaunch', true);
       await app.waitForFunction(() => window.__relaunch === 1);
-      assert.equal(restarts, 2, '桌面外壳里是退出再打开，不走重启服务');
+      assert.equal(restarts, 3, '桌面外壳里是退出再打开，不走重启服务');
       // 电脑上的 App 开着：手机、浏览器里点「重启猫窝」，那边不再问、直接退出再打开，服务不另外重启
       await ask(plain, f, '#relaunch', true);
       await app.waitForFunction(() => window.__relaunch === 2, null, { timeout: 5000 });
       assert.equal(await app.evaluate(() => document.getElementById('notice')?.open || false), false, '电脑那边不再弹窗问');
-      assert.equal(restarts, 2, '交给电脑上的 App 重启，不另外重启服务');
+      assert.equal(restarts, 3, '交给电脑上的 App 重启，不另外重启服务');
+      const english = new URL(f.url());
+      english.searchParams.set('lang', 'en');
+      await f.goto(english.href);
+      await checkButtons(f, ['Restart CatBox', 'Restart services'], [
+        'Quit CatBox on the computer and reopen it, restarting all services',
+        'Stop all CatBox services on the computer and start them again; the app stays open',
+      ]);
     } finally { await appCtx.close(); await plain.close(); }
   } finally {
     box.server.closeAllConnections?.(); box.server.close();

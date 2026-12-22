@@ -15,16 +15,27 @@ const SHELL_ONLY = [
   [/(^|[;&|]\s*)[A-Z_][A-Z0-9_]*=\S*\s/, '行首设环境变量'],
 ];
 
+// node --test 要带超时，也不只给一个目录（Node 22 不认）
+const testCommand = (where, v) => (!/\bnode\b[^&|;]*\s--test(\s|$)/.test(v) ? [] : [
+  ...(/--test-timeout=/.test(v) ? [] : [`${where}（没设 --test-timeout）：${v}`]),
+  ...(/\s[\w./-]+\/(\s|$)/.test(v) ? [`${where}（只给了目录）：${v}`] : []),
+]);
+
 test('package.json 的脚本不用只有 Unix shell 才认的写法', { skip: !existsSync(path.join(root, '.git')) && '不是 Git 仓库' }, () => {
-  const files = execFileSync('git', ['ls-files', '*package.json'], { cwd: root, encoding: 'utf8' }).split('\n').filter(f => f && !f.includes('node_modules/'));
+  const files = execFileSync('git', ['ls-files', '-z', '*package.json'], { cwd: root, encoding: 'utf8' }).split('\0').filter(f => f && !f.includes('node_modules/') && existsSync(path.join(root, f)));
   const bad = [];
   for (const f of files) {
     let pkg; try { pkg = JSON.parse(readFileSync(path.join(root, f), 'utf8')); } catch { continue; }
     for (const [k, v] of Object.entries(pkg.scripts || {})) {
       for (const [re, why] of SHELL_ONLY) if (re.test(v)) bad.push(`${f} scripts.${k}（${why}）：${v}`);
       // 卡住的测试要报出名字来，不能让整套一直挂着（Windows 上没有浏览器、子进程等不到时最容易）
-      if (/\bnode\b[^&|;]*\s--test(\s|$)/.test(v) && !/--test-timeout=/.test(v)) bad.push(`${f} scripts.${k}（没设 --test-timeout）：${v}`);
+      bad.push(...testCommand(`${f} scripts.${k}`, v));
     }
+  }
+  // 模板清单里配的测试命令一样管
+  for (const f of execFileSync('git', ['ls-files', '-z', '*template.json'], { cwd: root, encoding: 'utf8' }).split('\0').filter(f => f && !f.includes('node_modules/') && existsSync(path.join(root, f)))) {
+    let cfg; try { cfg = JSON.parse(readFileSync(path.join(root, f), 'utf8')); } catch { continue; }
+    for (const k of ['command', 'push']) if (typeof cfg.test?.[k] === 'string') bad.push(...testCommand(`${f} test.${k}`, cfg.test[k]));
   }
   assert.deepEqual(bad, [], '改成 node 脚本（参考 templates/media/media/test/_run.mjs 的挑文件写法）');
 });
@@ -35,7 +46,7 @@ test('兼容层的拷贝都跟源头 lib/portable.mjs 一样', () => {
 });
 
 test('兼容层的每份拷贝都有人用：同一个包里有文件 import 它（没人用的拷贝从 portable.json 里去掉）', { skip: !existsSync(path.join(root, '.git')) && '不是 Git 仓库' }, () => {
-  const files = execFileSync('git', ['ls-files', '*.mjs', '*.js'], { cwd: root, encoding: 'utf8' }).split('\n').filter(f => f && !f.includes('node_modules/'));
+  const files = execFileSync('git', ['ls-files', '-z', '*.mjs', '*.js'], { cwd: root, encoding: 'utf8' }).split('\0').filter(f => f && !f.includes('node_modules/') && existsSync(path.join(root, f)));
   const imported = new Set();
   for (const f of files) {
     for (const m of readFileSync(path.join(root, f), 'utf8').matchAll(/(?:\bfrom\s*|\bimport\(\s*)['"](\.{1,2}\/[^'"]*portable\.mjs)['"]/g)) imported.add(path.posix.normalize(path.posix.join(path.posix.dirname(f), m[1])));
@@ -45,7 +56,7 @@ test('兼容层的每份拷贝都有人用：同一个包里有文件 import 它
 
 // 只支持某些系统、不支持 Windows 的包（package.json 的 os 写明），里面的代码不查
 function macOnlyDirs() {
-  return execFileSync('git', ['ls-files', '*package.json'], { cwd: root, encoding: 'utf8' }).split('\n').filter(f => f && !f.includes('node_modules/'))
+  return execFileSync('git', ['ls-files', '-z', '*package.json'], { cwd: root, encoding: 'utf8' }).split('\0').filter(f => f && !f.includes('node_modules/') && existsSync(path.join(root, f)))
     .filter(f => { try { const os = JSON.parse(readFileSync(path.join(root, f), 'utf8')).os; return Array.isArray(os) && (os.includes('!win32') || (os.some(o => !o.startsWith('!')) && !os.includes('win32'))); } catch { return false; } })
     .map(f => path.dirname(f) + '/');
 }
@@ -59,8 +70,8 @@ const RULES = [
 ];
 test('系统差别只写在兼容层：别处不直接判断 win32、不直接起 npm 和 Python', { skip: !existsSync(path.join(root, '.git')) && '不是 Git 仓库' }, () => {
   const macOnly = macOnlyDirs();
-  const files = execFileSync('git', ['ls-files', '*.mjs', '*.js', '*.cjs'], { cwd: root, encoding: 'utf8' }).split('\n')
-    .filter(f => f && !f.includes('node_modules/') && !/(^|\/)test\//.test(f) && !/\.min\.js$|(^|\/)(dist|vendor)\//.test(f) && !LAYER.has(f) && !macOnly.some(d => f.startsWith(d)));
+  const files = execFileSync('git', ['ls-files', '-z', '*.mjs', '*.js', '*.cjs'], { cwd: root, encoding: 'utf8' }).split('\0')
+    .filter(f => f && !f.includes('node_modules/') && !/(^|\/)test\//.test(f) && !/\.min\.js$|(^|\/)(dist|vendor)\//.test(f) && !LAYER.has(f) && !macOnly.some(d => f.startsWith(d)) && existsSync(path.join(root, f)));
   const bad = [];
   for (const f of files) {
     readFileSync(path.join(root, f), 'utf8').split('\n').forEach((line, i) => {

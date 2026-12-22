@@ -229,7 +229,7 @@ test('2/9/11 服务端接口守卫：Origin: null 403、/api/talk/* 旧名兼容
     const extraReads = [
       '/api/chat/icon?id=x', '/api/chat/resolve?id=x',
       '/api/chat/read?id=x&limit=5', '/api/chat/older?id=x',
-      '/api/compat', '/api/context?id=x', '/api/dev/test-tier', '/api/dev/todos?id=x',
+      '/api/compat', '/api/context?id=x', '/api/dev/test-tier', '/api/dev/push-history', '/api/dev/todos?id=x',
       '/api/dev/dbs?id=x', '/api/dev/logs?id=x',
       '/api/files?id=x',
       '/api/trash', '/api/skills', '/api/skills/slash?id=x',
@@ -289,7 +289,8 @@ test('4. worktree-done：冲突不合不删、正常合回并收工作树进程�
     assert.equal(git(top, 'rev-parse', 'HEAD'), mainBefore, '冲突时不该推进 main');
     assert.ok(existsSync(wtConflict), '冲突时不该删工作树');
     assert.ok(git(top, 'branch', '--list', 'wt-conflict').includes('wt-conflict'), '冲突时不该删分支');
-    assert.equal(existsSync(path.join(wtConflict, '.git', 'rebase-merge')), false, '冲突后应已中止 rebase');
+    const rebaseMerge = path.resolve(wtConflict, git(wtConflict, 'rev-parse', '--git-path', 'rebase-merge'));
+    assert.equal(existsSync(rebaseMerge), false, '冲突后应已中止 rebase');
     // 清理冲突工作树
     git(top, 'worktree', 'remove', '--force', wtConflict);
     git(top, 'branch', '-D', 'wt-conflict');
@@ -572,7 +573,7 @@ test('13. 模板页守卫：自包含模板页全量具备 .cb-loading + loading
 
 test('14. 样式：font 简写里不拿 inherit 当字体（「font: 14px/1.5 inherit」整条作废，字号行高都不生效）', () => {
   const bad = [];
-  const out = execFileSync('git', ['ls-files', '--', 'platform', 'templates', 'skills'], { cwd: repoRoot, encoding: 'utf8' }).split('\n').filter(f => /\.(css|html|js|mjs)$/.test(f) && !f.includes('node_modules') && !f.includes('/vendor/') && f !== 'platform/test/review-rules-guards.test.mjs');
+  const out = execFileSync('git', ['ls-files', '-z', '--', 'platform', 'templates', 'skills'], { cwd: repoRoot, encoding: 'utf8' }).split('\0').filter(f => /\.(css|html|js|mjs)$/.test(f) && !f.includes('node_modules') && !f.includes('/vendor/') && f !== 'platform/test/review-rules-guards.test.mjs');
   for (const f of out) {
     const file = path.join(repoRoot, f);
     if (!existsSync(file)) continue;

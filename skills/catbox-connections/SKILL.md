@@ -49,7 +49,7 @@ curl -s -X POST -H 'X-Catbox: 1' -H 'Content-Type: application/json' http://127.
 - `id`：`bilibili`、`douyin`、`weixin`（视频号）、`xiaohongshu`、`youtube-studio`、`tiktok`。
 - 只许发到该平台自己的域名（其他域名直接拒绝）；可带 `method`、`headers`、`body`。
 - 请求由桌面外壳在共享登录空间里发出，Cookie 不会交给你；需要操作网页本身（点按钮、上传）仍用各自的浏览器工具。
-- `youtube-studio` 不开登录窗（Google 不让内嵌浏览器登录），从主 Chrome 导入：用 browser-chrome 读出 `youtube.com`、`google.com` 的 Cookie，在同一段代码里直接 `POST /api/connections/import`（`{ id: "youtube-studio", cookies }`，带 `X-Catbox: 1`），不打印、不读出 Cookie。设置里点「登录」会把这段代码发给猫窝对话。
+- `youtube-studio` 不开登录窗（Google 不让内嵌浏览器登录），从主 Chrome 导入：用 browser-chrome 读出 `youtube.com`、`google.com` 的 Cookie（这一步固定用它，Agent 自带的浏览器工具读不到 Cookie），在同一段代码里直接 `POST /api/connections/import`（`{ id: "youtube-studio", cookies }`，带 `X-Catbox: 1`），不打印、不读出 Cookie。设置里点「登录」会把这段代码发给猫窝对话。
 
 ## 模板声明要用的连接
 

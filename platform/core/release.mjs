@@ -163,3 +163,10 @@ export function prepareClone(dir, version) {
   if (!head) throw new Error('读不到导出克隆的提交');
   return { push: head !== remote, online, conflicts: [] };
 }
+
+// 复查没过时打出来的部分：从第一套挂了的（✖ 开头）往后全打，跳过的条目不打；没有这样的行才只打最后 15 行。只打尾巴会把挂了的那套切掉
+export function failedPart(text) {
+  const lines = String(text || '').split('\n');
+  const at = lines.findIndex(l => /^✖ /.test(l));
+  return (at < 0 ? lines.slice(-15) : lines.slice(at).filter(l => !/^\s+跳过：/.test(l))).join('\n');
+}

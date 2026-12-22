@@ -12,11 +12,34 @@ import { HISTORY_CHARS, LEVELS, claudeWork, codexWork, handoffCommand, handoffPr
 import { spawnCommand } from '../os.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// 保留厂商已经给出的版本名；只有编号里的版本明确时才补到名称里。
+export function modelVersionName(id, name) {
+  const family = /^(?:(?:claude-(?:fable|opus|sonnet|haiku)|gemini|gpt|step|glm)-|(?:deepseek|kimi|mimo|minimax)-[vkm])(\d+(?:[.-]\d{1,2})?)(?=$|[-_:])/i.exec(id);
+  const version = family?.[1].replace('-', '.');
+  if (!version) return name;
+  const shown = name.match(/\d+(?:\.\d+)?/g) || [];
+  if (shown.includes(version)) return name;
+  if (/^gemini /i.test(name) && !shown.length) return name.replace(/^gemini /i, prefix => `${prefix}${version} `);
+  return `${name} · ${version}`;
+}
+
+// 清单读不到时，只列当前对话和全局设置里已经确认的模型与强度。
+function savedModels(efforts, ...tunes) {
+  const list = new Map();
+  for (const t of tunes) {
+    if (typeof t?.model !== 'string' || !t.model) continue;
+    const saved = list.get(t.model) || { id: t.model, efforts: [] };
+    if (efforts.includes(t.effort) && !saved.efforts.includes(t.effort)) saved.efforts.push(t.effort);
+    list.set(t.model, saved);
+  }
+  return [...list.values()];
+}
+
 const LOGIN_CMD = { claude: ['claude', ['auth', 'login']], codex: ['codex', ['login']] };
 
 // agents：createAgents 造的；chat：{ term(接口, { method, id, body }) 调对话服务, ensure(id) 把这一段开起来, logFor(id) 终端方式的 Claude 记录文件 }；
 // store：每段对话的记录（resolve、find、setHandoff、doneHandoff、parkedOf、ownAgent、ownTunes、setAgent、setTune）；dir：交接稿存哪
-export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait = 1500, holdMs = 30000, usage = null, onUsageChange = null, localImage = localImageReady, limits = null }) {
+export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait = 1500, holdMs = 30000, usage = null, claudeNames = async () => ({}), onUsageChange = null, localImage = localImageReady, limits = null }) {
   usage ||= createUsage({ onFresh: agent => onUsageChange?.(agent) });
   let limitsRef = limits;
   const bindLimits = l => { limitsRef = l; };
@@ -131,6 +154,7 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
     const probe = await chat.term('close', { method: 'POST', id, body: { whenFree: true, whenIdle: true, dry: true, label: targetLabel } }).catch(() => null);
     const probed = await probe?.json?.().catch(() => null);
     if (probed?.held) {
+      if (holding.has(id)) { clearTimeout(holding.get(id)); holding.delete(id); }
       const prev = pendingMoves.get(id);
       if (prev) clearTimeout(prev.timer);
       const delay = probed.reason === 'run' ? Math.min(holdMs, 2000) : holdMs;
@@ -144,7 +168,7 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
       pendingMoves.set(id, entry);
       return { agent: before.id, moved: false, held: true, reason: probed.reason || 'bg', pending: { agent: to, model, effort, label: targetLabel, reason: probed.reason || 'bg' } };
     }
-    if (pendingMoves.has(id)) { clearTimeout(pendingMoves.get(id).timer); pendingMoves.delete(id); }
+    cancelHold(id, false);
     void chat.term('agent/switching', { method: 'POST', id, body: { label: targetLabel, state: 'switching' } }).catch(() => {});
     const s = (await open()).find(x => x.id === id) || { id, kind: 'chat' };
     // 换之前先把对话读出来（读法跟着原来的 Agent）
@@ -168,11 +192,14 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
     return { agent, tune: { model, effort } };
   }
   // 先选 Agent、再选它下面的模型：各个 Agent 能用的模型列成一张清单（按 Agent 分组）。回 [{ agent, group: Agent 名字, model, name, efforts }]
-  async function catalog({ includeHidden = false, keep = null } = {}) {
+  async function catalog({ includeHidden = false, keep = null, tunes = null } = {}) {
     const hidden = includeHidden ? new Set() : new Set((await agents.hiddenModels?.().catch(() => [])) || []);
+    const claudeModels = await claudeNames().catch(() => ({}));
+    const savedTunes = tunes ?? (await agents.lastTunes?.().catch(() => ({})) || {});
     const out = [];
     for (const a of await agents.names()) {
-      const { models, efforts } = await agents.choices(a.id);
+      const { models: found, efforts } = await agents.choices(a.id);
+      const models = found.length ? found : savedModels(efforts, keep?.agent === a.id ? keep : null, savedTunes[a.id]);
       // 拿不到模型清单的（自定义的，或装了但还没跑过一次、清单还没生成的，比如新装的 Codex）也列一项「默认」：
       // 不然选单里没有这一家，这段明明在用它，输入框底下却落到排第一的那家、写「默认模型」
       if (!models.length) {
@@ -187,7 +214,9 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
         const key = `${a.id}:${m.id}`;
         const isKeep = keep && keep.agent === a.id && keep.model === m.id;
         if (!includeHidden && hidden.has(key) && !isKeep) continue;
-        const name = a.id === 'claude' && /^[a-z]+$/.test(m.id) ? `${m.id[0].toUpperCase()}${m.id.slice(1)}` : m.name || m.id;
+        const name = a.id === 'claude' && /^[a-z]+$/.test(m.id)
+          ? claudeModels[m.id] || `${m.id[0].toUpperCase()}${m.id.slice(1)}`
+          : modelVersionName(m.id, m.name || m.id);
         out.push({ agent: a.id, group: a.name || a.id, model: m.id, name, efforts: Array.isArray(m.efforts) ? m.efforts : efforts || [] });
       }
     }
@@ -216,10 +245,10 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
   // 正在运行绝不终止当前回复；如果上一次是因为额度/流量用完而停止的，换完模型立刻自动接着做。
   async function choose(id, want) {
     if (!(await edit.find(id))) throw new Error('清单里没有这一条');
-    const entry = (await catalog()).find(m => m.agent === want.agent && m.model === want.model);
+    const beforeCur = await current(id);
+    const entry = (await catalog({ keep: beforeCur })).find(m => m.agent === want.agent && m.model === want.model);
     if (!entry) throw new Error('没有这个模型');
     const effort = entry.efforts.includes(want.effort) ? want.effort : '';
-    const beforeCur = await current(id);
     const before = beforeCur.agent;
     const curSession = (await open()).find(x => x.id === id);
     const wasLimit = Boolean((curSession?.limit && curSession.phase !== 'run') || (!curSession && await limitsRef?.isLimited?.(id).catch(() => false)));
@@ -227,6 +256,10 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
     const shouldResume = wasLimit && modelChanged;
     const shortLabel = `${entry.name}${effort ? `，强度${LEVELS[effort] || effort}` : ''}`;
     const fullLabel = `${entry.group} ${shortLabel}`;
+    if (before !== entry.agent && !(await edit.ownAgent?.(id))) {
+      await edit.setAgent(id, before);
+      await edit.setTune(id, before, { model: beforeCur.model, effort: beforeCur.effort });
+    }
     const defaultChanged = await makeDefault(entry.agent, entry.model, effort);
     if (before !== entry.agent) {
       const moved = await move(id, entry.agent, { model: entry.model, effort, label: fullLabel, onDone: shouldResume ? () => sayAfterLimit(id, fullLabel) : null });
@@ -292,7 +325,7 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
       const cur = await current(id);
       // 当前对话的配置在 cur。切换厂商时，各对话共用各家最近确认的模型和强度。
       const tunes = await agents.lastTunes?.().catch(() => ({})) || {};
-      send(200, { models: await catalog({ keep: cur }), tunes, ...cur });
+      send(200, { models: await catalog({ keep: cur, tunes }), tunes, ...cur });
       return true;
     }
     if (p === '/api/agents/models' && req.method === 'GET') {
