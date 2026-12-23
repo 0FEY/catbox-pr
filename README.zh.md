@@ -42,7 +42,7 @@ Antigravity 额度用完了，或者想让 Claude 帮着换个思路看看？不
 这里有三个现成的模板可以直接装来试试：
 
 - **[旅游猫 TravelCat](https://github.com/guigulaoshi/travelcat)**：告诉它去哪玩、玩几天，它给你做出一个手机上特别好翻的行程页，按天的路线地图、预订二维码、行前清单和预算全齐。
-- **[CupCat 自媒体](https://github.com/guigulaoshi/cupcat)**：给个人创作者用的一整套视频工作台。聊着天剪视频、对着提词器录口播、六个平台同时开播看合并弹幕，所有平台数据一页看完。
+- **[哈基杯 CupCat](https://github.com/guigulaoshi/cupcat)**：给个人创作者用的一整套视频工作台。聊着天剪视频、对着提词器录口播、六个平台同时开播看合并弹幕，所有平台数据一页看完。
 - **[CatMoney 游戏钞](https://github.com/guigulaoshi/catmoney)**：在家给孩子打印玩的玩具钞票。选好面额和银行名字，直接排好正反面对齐的 PDF，双面打印裁开就是一叠。
 
 想一次性全装上，直接跟猫窝说：

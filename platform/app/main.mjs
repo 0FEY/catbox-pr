@@ -5,13 +5,14 @@
 // 项目可以在这个进程里挂自己的外壳程序（catbox.json 的 app，见下面 makeCtx），开页面做不了的网页（直播间、平台后台）、听麦克风。
 // 试用版：CATBOX_PORT 指到试用版的服务，CATBOX_APP_DATA 换一个应用数据目录（和正式版的应用同时开着互不干扰）。
 // 程序在哪：打包好的应用读 Resources/repo.json（打包时记下的），直接 electron . 跑的就是上一级目录。
-import { app, BaseWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, session, shell, systemPreferences, Tray, WebContentsView, webFrameMain } from 'electron';
+import { app, BaseWindow, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, screen, session, shell, systemPreferences, Tray, WebContentsView, webFrameMain } from 'electron';
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { hostname } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import net from 'node:net';
 import { migrateWebPartition, startWebLogins, WEB_PARTITION } from './web-logins.mjs';
+import { startScreenOverlay } from './screen-overlay.mjs';
 import { certFingerprint, createHostStore, LOCAL_ID, parsePairInput } from './hosts.mjs';
 import { quitLines } from './quit.mjs';
 import { attachContextMenu } from './context-menu.mjs';
@@ -45,10 +46,15 @@ const windowTitle = () => {
   return cur.local ? 'CatBox' : `CatBox · ${cur.name}`;
 };
 let webLoginsStarted = false;
+let screenOverlay = null;
 function ensureWebLogins() {
   if (webLoginsStarted) return;
   webLoginsStarted = true;
   startWebLogins({ home: HOME, headless: HEADLESS, log: (what, err) => logTo(app.getPath('userData'), what, err) });
+}
+function ensureScreenOverlay() {
+  if (screenOverlay || HEADLESS) return;
+  screenOverlay = startScreenOverlay({ home: HOME, BrowserWindow, screen, headless: HEADLESS, isRemote: isRemoteMode, isMac: IS_MAC, log: (what, err) => logTo(app.getPath('userData'), what, err) });
 }
 let pendingTrustOrigin = '', pendingPin = null;
 const certPrompts = new Map();
@@ -559,6 +565,7 @@ else {
     const bootCheck = (!STAGING && !HEADLESS) ? checkAndMarkRunning(app.getPath('userData')) : { unclean: false };
     startAppWatchdog();
     if (!isRemoteMode()) startServices();
+    ensureScreenOverlay();
     void startWatchdog().catch(error => logTo(app.getPath('userData'), '服务看门狗没起来', error));
     if (bootCheck.unclean && !isRemoteMode()) {
       void reportCrash({
@@ -585,6 +592,8 @@ else {
       })();
       return;
     }
+    screenOverlay?.stop();
+    screenOverlay = null;
     stopWatchdog();
     if (stopLocalOnQuit) stopServices();
     quitting = true;

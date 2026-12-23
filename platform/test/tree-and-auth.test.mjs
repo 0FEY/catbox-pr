@@ -304,7 +304,8 @@ test('移动端与安卓外壳契约：矢量顶栏图标、底栏弹层、大�
   assert.match(androidJava, /private void migrate\(\) \{\s*if \(prefs\.contains\("hosts"\)\) return;/);
   assert.match(androidJava, /savePair\(links, normPin, keepPaired, name\);/);
   assert.doesNotMatch(androidJava, /换成连这台电脑/, '配新电脑不再问要不要换掉旧的');
-  for (const m of ['hostList', 'useHost', 'addHost', 'removeHost', 'hostName', 'webDebug', 'setWebDebug']) assert.match(androidJava, new RegExp(`@JavascriptInterface public \\w+ ${m}\\(`));
+  for (const m of ['capabilities', 'callSync', 'call']) assert.match(androidJava, new RegExp(`@JavascriptInterface public (?:String|void) ${m}\\(`));
+  for (const name of ['host.list', 'host.use', 'host.add', 'host.remove', 'host.rename', 'web.debugGet', 'web.debugSet']) assert.match(androidJava, new RegExp(`"${name.replace('.', '\\.')}"`));
   assert.doesNotMatch(androidJava, /setWebContentsDebuggingEnabled\(true\)/, '安卓正式包不能无条件打开 WebView 调试');
   assert.match(androidJava, /setWebContentsDebuggingEnabled\(webDebugOn\(\)\)/, '安卓 WebView 调试按设置开关控制');
   assert.match(androidJava, /getBoolean\("webview_debug", getPackageName\(\)\.endsWith\("\.test"\)\)/, '正式 App 默认关闭，只有「猫窝测试」默认开');
@@ -321,7 +322,7 @@ test('移动端与安卓外壳契约：矢量顶栏图标、底栏弹层、大�
   assert.match(shellHtml, /id="toright"[^>]*><svg/);
   assert.match(shellJs, /· CatBox/);
   assert.match(shellJs, /window\.catboxBack\s*=/);
-  assert.match(shellJs, /CatboxAndroid\?\.setTheme/);
+  assert.match(shellJs, /nativeSync\('ui\.setTheme'/);
   assert.match(chatHtml, /id="viewer"/);
   assert.match(chatHtml, /id="sure-no"[^>]*type="button"/);
   assert.match(chatCss, /:root\[data-phone\] \.menu/);
@@ -504,16 +505,17 @@ test('树：名字里的换行、Tab 压成空格；目录名 Mac、Windows 都�
   assert.equal(t2.dir, path.join(chats, '出差- 2'));
 });
 
-test('安全：安卓 JS 桥注入到每一层框，能动配对、换电脑、开调试的方法都先验钥匙；麦克风只给配对电脑的页面', async () => {
+test('安全：安卓 JS 桥注入到每一层框，能动配对、换电脑、开调试的方法都先验钥匙；麦克风/相机只给配对电脑的页面', async () => {
   const { readFile } = await import('node:fs/promises');
   const java = await readFile(new URL('../android/src/local/catbox/workbench/MainActivity.java', import.meta.url), 'utf8');
-  const bridge = java.slice(java.indexOf('private final class Bridge'), java.indexOf('private void quietRetry'));
-  for (const name of ['hostList', 'chooseHost', 'useHost', 'addHost', 'removeHost', 'pair', 'setWebDebug']) {
-    const m = new RegExp(`@JavascriptInterface public \\w+ ${name}\\(([^)]*)\\) \\{\\s*if \\(!keyOk\\(k\\)\\) return`).exec(bridge);
-    assert.ok(m && /String k$/.test(m[1]), `${name} 要先验钥匙`);
+  const gateIdx = java.indexOf('if (!keyOk(k)) return errRes("unauthorized");');
+  assert.ok(gateIdx > 0, '通用桥必须有统一钥匙闸门');
+  const gated = java.slice(gateIdx, java.indexOf('private final class Bridge'));
+  for (const name of ['host.list', 'host.choose', 'host.use', 'host.add', 'host.remove', 'host.pair', 'web.debugSet', 'overlay.show', 'notify.setMode', 'notify.setConfig', 'clipboard.read', 'location.get', 'permission.request']) {
+    assert.ok(gated.includes(`case "${name}":`), `${name} 必须在钥匙闸门之后`);
   }
   assert.match(java, /if \(!failed\) giveKey\(view, loaded\)/, '钥匙只在主页面载入成功时放');
-  assert.match(java, /if \(!wantsAudio \|\| !ours\) \{ req\.deny\(\); return; \}/, '麦克风按源授权');
+  assert.match(java, /if \(!sameSite\(from, at\)\) \{ req\.deny\(\); return; \}/, '麦克风与相机按源授权');
 });
 
 test('安全：安卓 App 不走明文（只放行本机自己）、挡混合内容、证书只认配对时钉住的指纹', async () => {

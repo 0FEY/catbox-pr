@@ -29,14 +29,14 @@ export async function withLock(nameOrNames, what, job, { api = where(), chat = w
     return r.ok ? r.json().catch(() => null) : null;
   };
   let st = await call('/api/locks/take', { names, chat, what, pid, wait: 25000 });
-  if (!st) return job();   // 没有平台：没人跟它抢
+  if (!st || (!st.ok && !st.ticket)) return job();   // 没有平台或对端不是锁服务：没人跟它抢
   let told = '';
   while (!st.ok) {
     const who = st.holder ? `${st.holder.chat || '别的进程'}${st.holder.what ? ` 在${st.holder.what}` : ''}` : '';
     const line = `等「${label}」：${who || '前面还有人'}${st.ahead > 1 ? `，前面还有 ${st.ahead - 1} 个在等` : ''}`;
     if (line !== told) { say(line); told = line; }
     const next = await call('/api/locks/take', { names, chat, what, pid, ticket: st.ticket, wait: 25000 });
-    if (!next) return job();   // 平台中途没了：锁也跟着没了
+    if (!next || (!next.ok && !next.ticket)) return job();   // 平台中途没了：锁也跟着没了
     st = next;
   }
   try { return await job(); } finally { await call('/api/locks/give', { names, ticket: st.ticket }).catch(() => {}); }

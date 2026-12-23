@@ -7,9 +7,13 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
@@ -18,11 +22,18 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.location.Location;
+import android.location.LocationManager;
+import android.net.ConnectivityManager;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.net.http.SslError;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.view.MotionEvent;
 import android.view.ViewConfiguration;
 import android.os.Looper;
@@ -32,7 +43,9 @@ import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.GeolocationPermissions;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.SslErrorHandler;
@@ -71,8 +84,12 @@ public class MainActivity extends Activity {
   private static final int REQ_MIC = 102;
   private static final int REQ_SPEECH = 103;
   private static final int REQ_NOTIFY = 104;
+  private static final int REQ_BRIDGE_PERM = 105;
   // 浮窗提词等着用户去系统设置里开「显示在其他应用上层」：回来时开了就接着浮出来
   private String pendingPrompter = null;
+  private String pendingPermReqId = null;
+  private String pendingPermName = null;
+  private String[] pendingWebRes = null;
 
   private final ExecutorService pool = Executors.newCachedThreadPool();
   private final Handler main = new Handler(Looper.getMainLooper());
@@ -820,171 +837,476 @@ public class MainActivity extends Activity {
     catch (Exception e) { Toast.makeText(this, Saver.t("没找到相机，提词浮窗已经开了", "No camera app found; the prompter is on"), Toast.LENGTH_SHORT).show(); moveTaskToBack(true); }
   }
 
-  private final class Bridge {
-    // 页面靠它知道这一版要带钥匙
-    @JavascriptInterface public boolean keyed() { return true; }
-    @JavascriptInterface public void setTheme(final String mode) {
-      main.post(() -> {
-        boolean wantDark = "dark".equals(mode) || ("system".equals(mode) && (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES);
-        applySystemBars(wantDark);
-      });
+  // 通用原生能力桥：单入口 JSON-RPC（capabilities / callSync / call），所有原生能力与权限按需由 WebView 决定
+  private static final String[] BRIDGE_METHODS = new String[] {
+    "app.info",
+    "ui.setTheme", "ui.fullscreen", "ui.keepAwake", "ui.toast",
+    "haptic.impact", "haptic.vibrate",
+    "overlay.show", "overlay.hide",
+    "notify.state", "notify.setMode", "notify.setConfig", "notify.allow", "notify.createChannel", "notify.deleteChannel", "notify.post", "notify.cancel",
+    "permission.check", "permission.request",
+    "clipboard.read", "clipboard.write",
+    "share.open", "intent.open",
+    "location.get", "device.info",
+    "kv.get", "kv.set", "kv.remove",
+    "host.list", "host.use", "host.add", "host.remove", "host.rename", "host.choose", "host.pair", "host.reconnect", "host.retry", "host.offlineReady",
+    "speech.listen",
+    "web.debugGet", "web.debugSet",
+    "update.state", "update.install", "update.allowInstall"
+  };
+
+  private static String[] permsFor(String name) {
+    if ("camera".equals(name)) return new String[] { Manifest.permission.CAMERA };
+    if ("mic".equals(name) || "audio".equals(name)) return new String[] { Manifest.permission.RECORD_AUDIO };
+    if ("location".equals(name)) return new String[] { Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION };
+    if ("notify".equals(name) || "notifications".equals(name)) return Build.VERSION.SDK_INT >= 33 ? new String[] { Manifest.permission.POST_NOTIFICATIONS } : new String[0];
+    if ("media".equals(name)) return Build.VERSION.SDK_INT >= 33 ? new String[] { Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO } : new String[0];
+    return null;
+  }
+
+  private boolean hasPerm(String name) {
+    if ("overlay".equals(name)) return Settings.canDrawOverlays(this);
+    if ("install".equals(name)) return updater != null && updater.canInstall();
+    if ("notify".equals(name) || "notifications".equals(name)) return Notify.allowed(this);
+    String[] ps = permsFor(name);
+    if (ps == null) return false;
+    if (ps.length == 0) return true;
+    for (String p : ps) if (checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED) return true;
+    return false;
+  }
+
+  private void replyBridge(final String reqId, final JSONObject res) {
+    if (reqId == null || reqId.isEmpty() || web == null) return;
+    final String js = "window.__catboxBridgeReply&&window.__catboxBridgeReply(" + JSONObject.quote(reqId) + "," + JSONObject.quote(res.toString()) + ")";
+    main.post(() -> { if (web != null) web.evaluateJavascript(js, null); });
+  }
+
+  private JSONObject okRes(Object data) {
+    JSONObject o = new JSONObject();
+    try { o.put("ok", true); if (data != null) o.put("data", data); } catch (Exception ignored) { }
+    return o;
+  }
+  private JSONObject errRes(String msg) {
+    JSONObject o = new JSONObject();
+    try { o.put("ok", false); o.put("error", msg == null ? "error" : msg); } catch (Exception ignored) { }
+    return o;
+  }
+
+  private JSONObject buildHostList() {
+    JSONObject o = new JSONObject();
+    JSONArray list = new JSONArray(), a = hosts();
+    for (int i = 0; i < a.length(); i++) {
+      JSONObject h = a.optJSONObject(i);
+      if (h == null) continue;
+      JSONObject x = new JSONObject();
+      String id = h.optString("pin");
+      put(x, "id", id.substring(0, Math.min(12, id.length())));
+      put(x, "name", nameOf(h));
+      list.put(x);
     }
-    // 视频项目「录音」页的「浮窗提词」（外壳转过来）：{ text, title }
-    @JavascriptInterface public boolean prompterReady() { return true; }
-    @JavascriptInterface public void prompter(final String json, final String k) {
-      if (!keyOk(k) || json == null || json.length() > 400000) return;
-      main.post(() -> startPrompter(json));
-    }
-    @JavascriptInterface public void haptic() {
-      main.post(() -> { if (root != null) root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); });
-    }
-    @JavascriptInterface public void toast(final String msg) {
-      if (msg != null && !msg.isEmpty()) main.post(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show());
-    }
-    @JavascriptInterface public void listen() {
-      main.post(() -> {
-        Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN");
-        i.putExtra(RecognizerIntent.EXTRA_PROMPT, Saver.t("说话", "Speak"));
-        try { startActivityForResult(i, REQ_SPEECH); }
-        catch (Exception e) { Toast.makeText(MainActivity.this, Saver.t("系统语音输入不可用", "Voice input isn't available"), Toast.LENGTH_SHORT).show(); }
-      });
-    }
-    @JavascriptInterface public void offlineReady(final String url) {
-      if (url == null || !url.matches("(https://[A-Za-z0-9.\\-]+(:\\d{2,5})?|http://(127\\.0\\.0\\.1|localhost):\\d{2,5})/")) return;
-      // 记在地址所属的那台电脑下面（不在配过的哪台里就记给现在这台）
-      main.post(() -> {
-        String h = Uri.parse(url).getHost();
-        JSONArray a = hosts();
-        for (int i = 0; i < a.length(); i++) {
-          JSONObject x = a.optJSONObject(i);
-          if (x == null) continue;
-          for (String l : parseLinks(x.optString("links"))) if (Uri.parse(l).getHost().equals(h)) { put(x, "offline", url); putHost(x); return; }
-        }
-        // 哪台都不是：不记。这个方法每一层框都能调，记了下次开机就会打开它
-      });
-    }
-    // 外壳报这台电脑的名字（/api/tree 的 computer）：换电脑时显示
-    @JavascriptInterface public void hostName(final String name) {
-      if (name == null || name.trim().isEmpty() || name.length() > 80) return;
-      main.post(() -> { if (!name.trim().equals(curStr("name"))) setCur("name", name.trim()); });
-    }
-    // 配过的几台电脑：{ current, list: [{ id, name }] }（id 是证书指纹的前 12 位；外壳左栏顶上显示现在这台的名字）
-    @JavascriptInterface public String hostList(final String k) {
-      if (!keyOk(k)) return null;
-      JSONObject o = new JSONObject();
-      JSONArray list = new JSONArray(), a = hosts();
-      for (int i = 0; i < a.length(); i++) {
-        JSONObject h = a.optJSONObject(i);
-        if (h == null) continue;
-        JSONObject x = new JSONObject();
-        String id = h.optString("pin");
-        put(x, "id", id.substring(0, Math.min(12, id.length())));
-        put(x, "name", nameOf(h));
-        list.put(x);
+    String now = prefs.getString("current", "");
+    put(o, "current", now.substring(0, Math.min(12, now.length())));
+    put(o, "list", list);
+    return o;
+  }
+
+  private JSONObject buildAppInfo() {
+    JSONObject o = new JSONObject();
+    try {
+      PackageInfo p = getPackageManager().getPackageInfo(getPackageName(), 0);
+      o.put("packageName", getPackageName());
+      o.put("versionCode", p.getLongVersionCode());
+      o.put("versionName", p.versionName == null ? "" : p.versionName);
+      o.put("canInstall", updater != null && updater.canInstall());
+    } catch (Exception ignored) { }
+    return o;
+  }
+
+  private JSONObject buildDeviceInfo() {
+    JSONObject o = new JSONObject();
+    try {
+      o.put("manufacturer", Build.MANUFACTURER);
+      o.put("model", Build.MODEL);
+      o.put("sdk", Build.VERSION.SDK_INT);
+      o.put("release", Build.VERSION.RELEASE);
+      Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+      if (bat != null) {
+        int lv = bat.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), sc = bat.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+        int st = bat.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+        if (lv >= 0 && sc > 0) o.put("battery", Math.round(lv * 100f / sc));
+        o.put("charging", st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL);
       }
-      String now = prefs.getString("current", "");
-      put(o, "current", now.substring(0, Math.min(12, now.length())));
-      put(o, "list", list);
-      return o.toString();
-    }
-    @JavascriptInterface public void chooseHost(final String k) {
-      if (!keyOk(k)) return;
-      main.post(() -> MainActivity.this.chooseHost());
-    }
-    // 页面上的「换电脑」菜单调这几个（id 是 hostList 给的前 12 位）：换到这台、加一台（回配对界面）、移除一台（页面那边先问过）
-    @JavascriptInterface public void useHost(final String id, final String k) {
-      if (!keyOk(k)) return;
-      main.post(() -> {
-        String full = fullId(id);
-        if (full.isEmpty()) return;
-        if (full.equals(prefs.getString("current", "")) && !showingOffline) return;
-        setCurrent(full);
-        activeUrl = "";
-        boot();
-      });
-    }
-    @JavascriptInterface public void addHost(final String k) {
-      if (!keyOk(k)) return;
-      main.post(() -> showSetup());
-    }
-    @JavascriptInterface public void removeHost(final String id, final String k) {
-      if (!keyOk(k)) return;
-      main.post(() -> { String full = fullId(id); if (!full.isEmpty()) dropHost(full); });
-    }
-    @JavascriptInterface public void fullscreen(final boolean on) {
-      main.post(() -> setFull(on));
-    }
-    @JavascriptInterface public void reconnect() {
-      main.post(() -> boot());
-    }
-    // 离线横条的「重试」：不整屏「正在连电脑」，悄悄把配对的几个地址按先后试一遍；能连的就是现在这个回页面 true，是别的就换过去，都不通回 false
-    @JavascriptInterface public void retry() {
-      main.post(() -> quietRetry());
-    }
-    // 离线横条的「重新配对」：换了电脑地址或证书时，回到配对界面
-    @JavascriptInterface public void pair(final String k) {
-      if (!keyOk(k)) return;
-      main.post(() -> showSetup());
-    }
-    // 通知（设置 › 通用）：{ mode: events | off | always, allowed: 系统让不让弹 }
-    @JavascriptInterface public String notifyState() {
+      ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+      NetworkCapabilities nc = cm != null ? cm.getNetworkCapabilities(cm.getActiveNetwork()) : null;
+      String net = nc == null ? "offline" : nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ? "wifi" : nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ? "cellular" : "other";
+      o.put("network", net);
+    } catch (Exception ignored) { }
+    return o;
+  }
+
+  private JSONObject buildLocation() {
+    if (!hasPerm("location")) return null;
+    try {
+      LocationManager lm = getSystemService(LocationManager.class);
+      if (lm == null) return null;
+      Location best = null;
+      for (String p : lm.getProviders(true)) {
+        try {
+          Location l = lm.getLastKnownLocation(p);
+          if (l != null && (best == null || l.getTime() > best.getTime())) best = l;
+        } catch (SecurityException ignored) { }
+      }
+      if (best == null) return null;
       JSONObject o = new JSONObject();
-      put(o, "mode", Notify.mode(MainActivity.this));
-      put(o, "allowed", Notify.allowed(MainActivity.this));
-      return o.toString();
+      o.put("lat", best.getLatitude());
+      o.put("lng", best.getLongitude());
+      o.put("accuracy", best.getAccuracy());
+      o.put("time", best.getTime());
+      return o;
+    } catch (Exception e) { return null; }
+  }
+
+  private JSONObject dispatchBridge(final String method, final JSONObject p, final String k, final String asyncReqId) {
+    if (method == null || method.isEmpty()) return errRes("missing method");
+    switch (method) {
+      case "app.info":
+        return okRes(buildAppInfo());
+      case "notify.state": {
+        JSONObject o = new JSONObject();
+        put(o, "mode", Notify.mode(MainActivity.this));
+        put(o, "allowed", Notify.allowed(MainActivity.this));
+        try { o.put("config", Notify.config(MainActivity.this)); } catch (Exception ignored) { }
+        return okRes(o);
+      }
+      case "web.debugGet":
+        return okRes(webDebugOn());
+      case "update.state": {
+        try { return okRes(new JSONObject(updater == null ? "{\"state\":\"idle\",\"progress\":0,\"error\":\"\",\"canInstall\":false}" : updater.stateJson())); }
+        catch (Exception e) { return errRes(e.getMessage()); }
+      }
+      case "permission.check": {
+        String name = p.optString("name", "");
+        JSONObject o = new JSONObject();
+        try { o.put("name", name); o.put("granted", hasPerm(name)); } catch (Exception ignored) { }
+        return okRes(o);
+      }
+      case "ui.setTheme": {
+        final String mode = p.optString("mode", "system");
+        main.post(() -> {
+          boolean wantDark = "dark".equals(mode) || ("system".equals(mode) && (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES);
+          applySystemBars(wantDark);
+        });
+        return okRes(true);
+      }
+      case "ui.fullscreen": {
+        final boolean on = p.optBoolean("on", false);
+        main.post(() -> setFull(on));
+        return okRes(true);
+      }
+      case "ui.keepAwake": {
+        final boolean on = p.optBoolean("on", false);
+        main.post(() -> {
+          if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+          else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        });
+        return okRes(on);
+      }
+      case "ui.toast": {
+        final String msg = p.optString("message", "");
+        if (!msg.isEmpty()) main.post(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show());
+        return okRes(true);
+      }
+      case "haptic.impact": {
+        main.post(() -> { if (root != null) root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); });
+        return okRes(true);
+      }
+      case "haptic.vibrate": {
+        final long ms = Math.max(5, Math.min(2000, p.optLong("ms", 25)));
+        main.post(() -> {
+          try {
+            Vibrator v = getSystemService(Vibrator.class);
+            if (v != null && v.hasVibrator()) v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
+          } catch (Exception ignored) { }
+        });
+        return okRes(true);
+      }
     }
-    @JavascriptInterface public void setNotify(final String mode, final String k) {
-      if (!keyOk(k)) return;
-      main.post(() -> {
-        Notify.setMode(MainActivity.this, mode);
-        if (!Notify.OFF.equals(mode) && canAskNotify()) askNotify();
-        tellNotify();
-      });
+
+    // 以下所有写操作、敏感读取与系统调用强制校验配对钥匙
+    if (!keyOk(k)) return errRes("unauthorized");
+
+    switch (method) {
+      case "overlay.show": {
+        final String raw = p.toString();
+        if (raw.length() > 400000) return errRes("too large");
+        main.post(() -> startPrompter(raw));
+        return okRes(true);
+      }
+      case "overlay.hide": {
+        main.post(() -> { try { stopService(new Intent(MainActivity.this, Prompter.class)); } catch (Exception ignored) { } });
+        return okRes(true);
+      }
+      case "device.info":
+        return okRes(buildDeviceInfo());
+      case "host.offlineReady": {
+        final String url = p.optString("url", "");
+        if (!url.matches("(https://[A-Za-z0-9.\\-]+(:\\d{2,5})?|http://(127\\.0\\.0\\.1|localhost):\\d{2,5})/")) return errRes("bad url");
+        main.post(() -> {
+          String h = Uri.parse(url).getHost();
+          JSONArray a = hosts();
+          for (int i = 0; i < a.length(); i++) {
+            JSONObject x = a.optJSONObject(i);
+            if (x == null) continue;
+            for (String l : parseLinks(x.optString("links"))) if (Uri.parse(l).getHost().equals(h)) { put(x, "offline", url); putHost(x); return; }
+          }
+        });
+        return okRes(true);
+      }
+      case "host.rename": {
+        final String name = p.optString("name", "").trim();
+        if (name.isEmpty() || name.length() > 80) return errRes("bad name");
+        main.post(() -> { if (!name.equals(curStr("name"))) setCur("name", name); });
+        return okRes(true);
+      }
+      case "host.reconnect":
+        main.post(() -> boot());
+        return okRes(true);
+      case "host.retry":
+        main.post(() -> quietRetry());
+        return okRes(true);
+      case "speech.listen": {
+        final String lang = p.optString("lang", "zh-CN");
+        main.post(() -> {
+          Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+          i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+          i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang);
+          i.putExtra(RecognizerIntent.EXTRA_PROMPT, Saver.t("说话", "Speak"));
+          try { startActivityForResult(i, REQ_SPEECH); }
+          catch (Exception e) { Toast.makeText(MainActivity.this, Saver.t("系统语音输入不可用", "Voice input isn't available"), Toast.LENGTH_SHORT).show(); }
+        });
+        return okRes(true);
+      }
+      case "host.list":
+        return okRes(buildHostList());
+      case "host.choose":
+        main.post(() -> MainActivity.this.chooseHost());
+        return okRes(true);
+      case "host.use": {
+        final String id = p.optString("id", "");
+        main.post(() -> {
+          String full = fullId(id);
+          if (full.isEmpty()) return;
+          if (full.equals(prefs.getString("current", "")) && !showingOffline) return;
+          setCurrent(full);
+          activeUrl = "";
+          boot();
+        });
+        return okRes(true);
+      }
+      case "host.add":
+      case "host.pair":
+        main.post(() -> showSetup());
+        return okRes(true);
+      case "host.remove": {
+        final String id = p.optString("id", "");
+        main.post(() -> { String full = fullId(id); if (!full.isEmpty()) dropHost(full); });
+        return okRes(true);
+      }
+      case "notify.setMode": {
+        final String mode = p.optString("mode", Notify.EVENTS);
+        main.post(() -> {
+          Notify.setMode(MainActivity.this, mode);
+          if (!Notify.OFF.equals(mode) && canAskNotify()) askNotify();
+          tellNotify();
+        });
+        return okRes(true);
+      }
+      case "notify.setConfig": {
+        Notify.setConfig(MainActivity.this, p);
+        main.post(() -> tellNotify());
+        return okRes(true);
+      }
+      case "notify.allow": {
+        main.post(() -> {
+          if (canAskNotify()) { askNotify(); return; }
+          try { startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())); } catch (Exception ignored) { }
+        });
+        return okRes(true);
+      }
+      case "notify.createChannel": {
+        Notify.createChannel(
+          MainActivity.this,
+          p.optString("id", ""),
+          p.optString("name", ""),
+          p.optInt("importance", 2),
+          p.optBoolean("vibration", false),
+          p.optBoolean("sound", false),
+          p.optBoolean("badge", false)
+        );
+        return okRes(true);
+      }
+      case "notify.deleteChannel": {
+        Notify.deleteChannel(MainActivity.this, p.optString("id", ""));
+        return okRes(true);
+      }
+      case "notify.post": {
+        Notify.post(
+          MainActivity.this,
+          p.optString("tag", ""),
+          p.optInt("id", 900),
+          p.optString("channel", ""),
+          p.optString("title", ""),
+          p.optString("text", ""),
+          p.optBoolean("ongoing", false),
+          p.optBoolean("onlyAlertOnce", true),
+          p.optString("openChat", "")
+        );
+        return okRes(true);
+      }
+      case "notify.cancel": {
+        Notify.cancel(MainActivity.this, p.optString("tag", ""), p.optInt("id", 900));
+        return okRes(true);
+      }
+      case "web.debugSet": {
+        final boolean on = p.optBoolean("on", false);
+        prefs.edit().putBoolean("webview_debug", on).apply();
+        main.post(() -> WebView.setWebContentsDebuggingEnabled(on));
+        return okRes(on);
+      }
+      case "update.install": {
+        final String url = p.optString("url", ""), sha256 = p.optString("sha256", "");
+        if (updater == null || url.isEmpty() || !ours(url)) return errRes("invalid url");
+        updater.start(url, sha256, curStr("pin"));
+        return okRes(true);
+      }
+      case "update.allowInstall": {
+        if (updater != null) main.post(() -> updater.openPermission(MainActivity.this));
+        return okRes(true);
+      }
+      case "clipboard.read": {
+        try {
+          ClipboardManager cm = getSystemService(ClipboardManager.class);
+          ClipData cd = cm != null ? cm.getPrimaryClip() : null;
+          String text = (cd != null && cd.getItemCount() > 0 && cd.getItemAt(0).getText() != null) ? cd.getItemAt(0).getText().toString() : "";
+          return okRes(text);
+        } catch (Exception e) { return errRes(e.getMessage()); }
+      }
+      case "clipboard.write": {
+        final String text = p.optString("text", "");
+        main.post(() -> {
+          try {
+            ClipboardManager cm = getSystemService(ClipboardManager.class);
+            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("catbox", text));
+          } catch (Exception ignored) { }
+        });
+        return okRes(true);
+      }
+      case "share.open": {
+        final String title = p.optString("title", ""), text = p.optString("text", ""), url = p.optString("url", "");
+        final String body = !text.isEmpty() && !url.isEmpty() ? text + "\n" + url : !text.isEmpty() ? text : url;
+        main.post(() -> {
+          Intent s = new Intent(Intent.ACTION_SEND).setType("text/plain");
+          if (!title.isEmpty()) s.putExtra(Intent.EXTRA_SUBJECT, title);
+          s.putExtra(Intent.EXTRA_TEXT, body);
+          try { startActivity(Intent.createChooser(s, title.isEmpty() ? Saver.t("分享", "Share") : title)); } catch (Exception ignored) { }
+        });
+        return okRes(true);
+      }
+      case "intent.open": {
+        final String uri = p.optString("url", "");
+        if (uri.isEmpty()) return errRes("missing url");
+        main.post(() -> {
+          try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(uri)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+          catch (Exception ignored) { }
+        });
+        return okRes(true);
+      }
+      case "location.get": {
+        if (!hasPerm("location")) return errRes("permission_denied");
+        JSONObject loc = buildLocation();
+        return loc != null ? okRes(loc) : errRes("unavailable");
+      }
+      case "kv.get": {
+        String key = p.optString("key", "");
+        if (key.isEmpty()) return errRes("missing key");
+        return okRes(prefs.getString("kv:" + key, null));
+      }
+      case "kv.set": {
+        String key = p.optString("key", "");
+        if (key.isEmpty()) return errRes("missing key");
+        prefs.edit().putString("kv:" + key, p.optString("value", "")).apply();
+        return okRes(true);
+      }
+      case "kv.remove": {
+        String key = p.optString("key", "");
+        if (key.isEmpty()) return errRes("missing key");
+        prefs.edit().remove("kv:" + key).apply();
+        return okRes(true);
+      }
+      case "permission.request": {
+        final String name = p.optString("name", "");
+        if (hasPerm(name)) {
+          JSONObject o = new JSONObject();
+          try { o.put("name", name); o.put("granted", true); } catch (Exception ignored) { }
+          return okRes(o);
+        }
+        if ("overlay".equals(name)) {
+          main.post(() -> { try { startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))); } catch (Exception ignored) { } });
+          JSONObject o = new JSONObject();
+          try { o.put("name", name); o.put("granted", false); o.put("openedSettings", true); } catch (Exception ignored) { }
+          return okRes(o);
+        }
+        if ("install".equals(name)) {
+          if (updater != null) main.post(() -> updater.openPermission(MainActivity.this));
+          JSONObject o = new JSONObject();
+          try { o.put("name", name); o.put("granted", false); o.put("openedSettings", true); } catch (Exception ignored) { }
+          return okRes(o);
+        }
+        final String[] ps = permsFor(name);
+        if (ps == null || ps.length == 0) return errRes("unknown permission");
+        if (asyncReqId != null && !asyncReqId.isEmpty()) {
+          main.post(() -> {
+            pendingPermReqId = asyncReqId;
+            pendingPermName = name;
+            requestPermissions(ps, REQ_BRIDGE_PERM);
+          });
+          return null; // 异步等待 onRequestPermissionsResult 回传
+        }
+        main.post(() -> requestPermissions(ps, REQ_BRIDGE_PERM));
+        return okRes(false);
+      }
+      default:
+        return errRes("unknown method: " + method);
     }
-    // 系统没让弹通知：还能问就问，问过两次不让再问了就去系统设置里开
-    @JavascriptInterface public void allowNotify(final String k) {
-      if (!keyOk(k)) return;
-      main.post(() -> {
-        if (canAskNotify()) { askNotify(); return; }
-        try { startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())); } catch (Exception ignored) { }
-      });
-    }
-    // WebView 调试默认关，避免插 USB 时暴露配对凭据与页面内容；验收时在「设置 › 通用」手动打开
-    @JavascriptInterface public boolean webDebug() {
-      return webDebugOn();
-    }
-    @JavascriptInterface public void setWebDebug(final boolean on, final String k) {
-      if (!keyOk(k)) return;
-      prefs.edit().putBoolean("webview_debug", on).apply();
-      main.post(() -> WebView.setWebContentsDebuggingEnabled(on));
-    }
-    // 当前安装的安卓 App 信息（无线原地升级用）：{ packageName, versionCode, versionName, canInstall }
-    @JavascriptInterface public String appInfo() {
+  }
+
+  private final class Bridge {
+    @JavascriptInterface public String capabilities() {
       JSONObject o = new JSONObject();
       try {
-        android.content.pm.PackageInfo p = getPackageManager().getPackageInfo(getPackageName(), 0);
-        o.put("packageName", getPackageName());
-        o.put("versionCode", p.getLongVersionCode());
-        o.put("versionName", p.versionName == null ? "" : p.versionName);
-        o.put("canInstall", updater != null && updater.canInstall());
+        o.put("version", 2);
+        o.put("keyed", true);
+        JSONArray arr = new JSONArray();
+        for (String m : BRIDGE_METHODS) arr.put(m);
+        o.put("methods", arr);
       } catch (Exception ignored) { }
       return o.toString();
     }
-    @JavascriptInterface public String updateState() {
-      return updater == null ? "{\"state\":\"idle\",\"progress\":0,\"error\":\"\",\"canInstall\":false}" : updater.stateJson();
+    @JavascriptInterface public String callSync(final String method, final String paramsJson, final String k) {
+      JSONObject p = new JSONObject();
+      if (paramsJson != null && !paramsJson.isEmpty()) {
+        try { p = new JSONObject(paramsJson); } catch (Exception ignored) { }
+      }
+      JSONObject res = dispatchBridge(method, p, k, null);
+      return (res == null ? okRes(null) : res).toString();
     }
-    // 只允许从当前配对的电脑同源地址下载安装包，并校验 SHA-256
-    @JavascriptInterface public void installUpdate(final String url, final String sha256, final String k) {
-      if (!keyOk(k) || updater == null) return;
-      if (url == null || !ours(url)) return;
-      final String pin = curStr("pin");
-      updater.start(url, sha256, pin);
-    }
-    @JavascriptInterface public void allowInstall(final String k) {
-      if (!keyOk(k) || updater == null) return;
-      main.post(() -> updater.openPermission(MainActivity.this));
+    @JavascriptInterface public void call(final String reqId, final String method, final String paramsJson, final String k) {
+      JSONObject p = new JSONObject();
+      if (paramsJson != null && !paramsJson.isEmpty()) {
+        try { p = new JSONObject(paramsJson); } catch (Exception ignored) { }
+      }
+      JSONObject res = dispatchBridge(method, p, k, reqId);
+      if (res != null) replyBridge(reqId, res);
     }
   }
 
@@ -1191,18 +1513,30 @@ public class MainActivity extends Activity {
           }
         }
         @Override public void onPermissionRequest(PermissionRequest req) {
-          boolean wantsAudio = false;
-          for (String r : req.getResources()) if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) wantsAudio = true;
-          // 只给配过的那台电脑的页面开麦克风：别的网站嵌进来的框要麦克风一律拒
           Uri from = req.getOrigin(), at = activeUrl == null || activeUrl.isEmpty() ? null : Uri.parse(activeUrl);
-          boolean ours = sameSite(from, at);
-          if (!wantsAudio || !ours) { req.deny(); return; }
-          if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            req.grant(new String[] { PermissionRequest.RESOURCE_AUDIO_CAPTURE });
+          if (!sameSite(from, at)) { req.deny(); return; }
+          List<String> wantRes = new ArrayList<>(), needPerms = new ArrayList<>();
+          for (String r : req.getResources()) {
+            if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) {
+              wantRes.add(r);
+              if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) needPerms.add(Manifest.permission.RECORD_AUDIO);
+            } else if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)) {
+              wantRes.add(r);
+              if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) needPerms.add(Manifest.permission.CAMERA);
+            }
+          }
+          if (wantRes.isEmpty()) { req.deny(); return; }
+          if (needPerms.isEmpty()) {
+            req.grant(wantRes.toArray(new String[0]));
           } else {
             pendingPerm = req;
-            requestPermissions(new String[] { Manifest.permission.RECORD_AUDIO }, REQ_MIC);
+            pendingWebRes = wantRes.toArray(new String[0]);
+            requestPermissions(needPerms.toArray(new String[0]), REQ_MIC);
           }
+        }
+        @Override public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback cb) {
+          Uri from = origin == null ? null : Uri.parse(origin), at = activeUrl == null || activeUrl.isEmpty() ? null : Uri.parse(activeUrl);
+          cb.invoke(origin, sameSite(from, at) && hasPerm("location"), false);
         }
       });
     }
@@ -1246,14 +1580,24 @@ public class MainActivity extends Activity {
 
   @Override public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
     if (code == REQ_NOTIFY) { Notify.apply(this); tellNotify(); return; }   // 提词浮窗：给不给都照样浮
+    if (code == REQ_BRIDGE_PERM) {
+      String reqId = pendingPermReqId, name = pendingPermName;
+      pendingPermReqId = null; pendingPermName = null;
+      boolean ok = hasPerm(name);
+      if ("notify".equals(name) || "notifications".equals(name)) { Notify.apply(this); tellNotify(); }
+      JSONObject o = new JSONObject();
+      try { o.put("name", name == null ? "" : name); o.put("granted", ok); } catch (Exception ignored) { }
+      replyBridge(reqId, okRes(o));
+      return;
+    }
     if (code != REQ_MIC || pendingPerm == null) return;
     PermissionRequest req = pendingPerm;
-    pendingPerm = null;
-    if (res.length > 0 && res[0] == PackageManager.PERMISSION_GRANTED) {
-      req.grant(new String[] { PermissionRequest.RESOURCE_AUDIO_CAPTURE });
-    } else {
-      req.deny();
-    }
+    String[] want = pendingWebRes != null ? pendingWebRes : new String[] { PermissionRequest.RESOURCE_AUDIO_CAPTURE };
+    pendingPerm = null; pendingWebRes = null;
+    boolean allOk = res.length > 0;
+    for (int r : res) if (r != PackageManager.PERMISSION_GRANTED) allOk = false;
+    if (allOk) req.grant(want);
+    else req.deny();
   }
 
   // 页面里的视频按了全屏：播放器交来一块画面，盖在最上面，借页面全屏那套藏系统栏、跟着重力转；退出时还原成原来是不是全屏

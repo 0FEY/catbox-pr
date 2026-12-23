@@ -17,7 +17,7 @@ test('安卓 App：声明浮窗权限、前台服务（特殊用途）和通知�
   assert.match(manifest, /<service android:name="\.Prompter"[^>]*android:foregroundServiceType="specialUse"/);
   assert.match(manifest, /PROPERTY_SPECIAL_USE_FGS_SUBTYPE/, '目标 34 的特殊用途前台服务要写用途');
   const main = await read('android/src/local/catbox/workbench/MainActivity.java');
-  assert.match(main, /public void prompter\(final String json, final String k\) \{\s*if \(!keyOk\(k\)/, '桥的 prompter 先验钥匙');
+  assert.match(main, /if \(!keyOk\(k\)\) return errRes\("unauthorized"\);[\s\S]{0,160}case "overlay\.show":/, '通用桥的 overlay.show 先验钥匙');
   assert.match(main, /onResume\(\) \{[\s\S]{0,600}Prompter\.hide\(this\)/, '回到猫窝就收起浮窗');
   assert.match(main, /INTENT_ACTION_VIDEO_CAMERA/, '打开相机直接进录像');
   const svc = await read('android/src/local/catbox/workbench/Prompter.java');
@@ -35,19 +35,21 @@ test('安卓 App：声明浮窗权限、前台服务（特殊用途）和通知�
 
 test('外壳转浮窗提词：同源框发来的才转给 App（带钥匙），别的来源、不是字的不理', { skip: !browser && '没有无头浏览器' }, async () => {
   const shell = await read('web/shell.js');
-  // 只抽出转发那一行，放进页面里跟真外壳一样的 droid() 一起跑
   const line = /^\s*if \(d\?\.catbox === 'prompter'[^\n]*$/m.exec(shell)?.[0];
   assert.ok(line, 'shell.js 里要有转发 prompter 的那一行');
-  const droid = /function droid\(name, \.\.\.args\) \{[\s\S]*?\n\}/.exec(shell)[0];
   const page = await browser.newPage();
   try {
     await page.setContent('<p>x</p>');
-    await page.evaluate(`window.calls = []; window.CatboxAndroid = { keyed: () => true, prompter: (j, k) => calls.push([JSON.parse(j), k]) }; window.__catboxKey = 'K';
-      ${droid}
+    await page.evaluate(`window.calls = []; window.__catboxKey = 'K';
+      window.CatboxAndroid = {
+        capabilities: () => JSON.stringify({ version: 2, keyed: true, methods: ['overlay.show'] }),
+        callSync: (m, p, k) => { calls.push([m, JSON.parse(p), k]); return JSON.stringify({ ok: true, data: true }); }
+      };
+      const nativeSync = (m, p = {}) => JSON.parse(window.CatboxAndroid.callSync(m, JSON.stringify(p), window.__catboxKey)).data;
       window.handle = (e) => { const d = e.data; ${line} };`);
     const origin = await page.evaluate(() => location.origin);
     await page.evaluate(o => { handle({ data: { catbox: 'prompter', text: '稿子', title: '某个视频' }, origin: o }); }, origin);
     await page.evaluate(() => { handle({ data: { catbox: 'prompter', text: '外站的' }, origin: 'https://evil.example' }); handle({ data: { catbox: 'prompter', text: 5 }, origin: location.origin }); });
-    assert.deepEqual(await page.evaluate(() => calls), [[{ text: '稿子', title: '某个视频' }, 'K']]);
+    assert.deepEqual(await page.evaluate(() => calls), [['overlay.show', { text: '稿子', title: '某个视频' }, 'K']]);
   } finally { await page.close(); }
 });

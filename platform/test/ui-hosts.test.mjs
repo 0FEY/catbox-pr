@@ -16,14 +16,20 @@ test.after(() => browser?.close());
 // 假的安卓 App：记着两台电脑，调用记进 window.__calls
 const fakeApp = list => `(() => {
   window.__calls = [];
+  window.__catboxKey = 'k-fake';
   const state = ${JSON.stringify(list)};
   window.CatboxAndroid = {
-    hostList: () => JSON.stringify(state),
-    useHost: id => window.__calls.push('use:' + id),
-    addHost: () => window.__calls.push('add'),
-    removeHost: id => window.__calls.push('remove:' + id),
-    hostName: n => window.__calls.push('name:' + n),
-    pair: () => window.__calls.push('pair'),
+    capabilities: () => JSON.stringify({ version: 2, keyed: true, methods: ['host.list', 'host.use', 'host.add', 'host.remove', 'host.rename', 'host.pair'] }),
+    callSync: (m, p) => {
+      const j = JSON.parse(p || '{}');
+      if (m === 'host.list') return JSON.stringify({ ok: true, data: state });
+      if (m === 'host.use') window.__calls.push('use:' + j.id);
+      else if (m === 'host.add') window.__calls.push('add');
+      else if (m === 'host.remove') window.__calls.push('remove:' + j.id);
+      else if (m === 'host.rename') window.__calls.push('name:' + j.name);
+      else if (m === 'host.pair') window.__calls.push('pair');
+      return JSON.stringify({ ok: true, data: true });
+    },
   };
 })()`;
 
@@ -100,8 +106,8 @@ test('换电脑：安卓 App 里顶栏左边显示电脑名，刷新钮在顶栏
     await page.evaluate(() => { document.getElementById('offbar').hidden = false; document.getElementById('offbar-main').click(); });
     assert.equal(await page.evaluate(() => document.getElementById('offbar-more').hidden), true, '离线小条不另给按钮');
 
-    // 浏览器里（没有安卓 App）和只会「重新配对」的旧 App 里：不显示
-    for (const init of ['', '(() => { window.CatboxAndroid = { pair() {} }; })()']) {
+    // 浏览器里（没有安卓 App）和没有 host.list 能力的壳里：不显示
+    for (const init of ['', '(() => { window.CatboxAndroid = { capabilities: () => JSON.stringify({ version: 2, keyed: true, methods: ["host.pair"] }), callSync: () => JSON.stringify({ ok: true }) }; })()']) {
       const p = await ctx.newPage();
       if (init) await p.addInitScript(init);
       await p.goto(base);
@@ -132,12 +138,15 @@ test('换电脑：新版安卓 App 的敏感方法要带钥匙；钥匙没到前
       const ok = k => k === 'k123';
       const state = { current: 'aaaaaaaaaaaa', list: [{ id: 'aaaaaaaaaaaa', name: '书房' }, { id: 'bbbbbbbbbbbb', name: '客厅' }] };
       window.CatboxAndroid = {
-        keyed: () => true,
-        hostList: k => { window.__calls.push('list:' + k); return ok(k) ? JSON.stringify(state) : null; },
-        useHost: (id, k) => window.__calls.push(`use:${id}:${k}`),
-        removeHost: (id, k) => window.__calls.push(`remove:${id}:${k}`),
-        addHost: k => window.__calls.push('add:' + k),
-        hostName: () => {},
+        capabilities: () => JSON.stringify({ version: 2, keyed: true, methods: ['host.list', 'host.use', 'host.remove', 'host.add', 'host.rename'] }),
+        callSync: (m, p, k) => {
+          const j = JSON.parse(p || '{}');
+          if (m === 'host.list') { window.__calls.push('list:' + k); return ok(k) ? JSON.stringify({ ok: true, data: state }) : JSON.stringify({ ok: false, error: 'unauthorized' }); }
+          if (m === 'host.use') window.__calls.push(`use:${j.id}:${k}`);
+          else if (m === 'host.remove') window.__calls.push(`remove:${j.id}:${k}`);
+          else if (m === 'host.add') window.__calls.push('add:' + k);
+          return JSON.stringify({ ok: true, data: true });
+        },
       };
     });
     // 外壳起好（左栏那份取回来处理完——拿到电脑名会再画一次电脑名、问 App），再看钥匙没到时有没有乱调

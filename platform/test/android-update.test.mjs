@@ -127,15 +127,20 @@ test('设置页手机应用区块：只认本地现成正式包、有新版才�
       window.__calls = [];
       window.__state = { state: 'idle', progress: 0, error: '', canInstall: true };
       window.CatboxAndroid = {
-        keyed: () => true,
-        appInfo: () => JSON.stringify({ packageName: 'local.catbox.workbench', versionCode: 200000000, versionName: '2026.12.20', canInstall: true }),
-        updateState: () => JSON.stringify(window.__state),
-        installUpdate: (url, hash, k) => {
-          window.__calls.push({ fn: 'installUpdate', url, hash, k });
-          window.__state = { state: 'downloading', progress: 45, error: '', canInstall: true };
-          window.dispatchEvent(new Event('catbox-update'));
+        capabilities: () => JSON.stringify({ version: 2, keyed: true, methods: ['app.info', 'update.state', 'update.install', 'update.allowInstall'] }),
+        callSync: (m, p, k) => {
+          const j = JSON.parse(p || '{}');
+          if (m === 'app.info') return JSON.stringify({ ok: true, data: { packageName: 'local.catbox.workbench', versionCode: 200000000, versionName: '2026.12.20', canInstall: true } });
+          if (m === 'update.state') return JSON.stringify({ ok: true, data: window.__state });
+          if (m === 'update.install') {
+            window.__calls.push({ fn: 'installUpdate', url: j.url, hash: j.sha256, k });
+            window.__state = { state: 'downloading', progress: 45, error: '', canInstall: true };
+            window.dispatchEvent(new Event('catbox-update'));
+            return JSON.stringify({ ok: true, data: true });
+          }
+          if (m === 'update.allowInstall') { window.__calls.push({ fn: 'allowInstall', k }); return JSON.stringify({ ok: true, data: true }); }
+          return JSON.stringify({ ok: false, error: 'unknown' });
         },
-        allowInstall: k => { window.__calls.push({ fn: 'allowInstall', k }); },
       };
     });
     await page.goto(`${base}/raw/catbox/tabs/settings/index.html?id=catbox&lang=zh`);
@@ -163,9 +168,12 @@ test('设置页手机应用区块：只认本地现成正式包、有新版才�
     try {
       await pageLatest.addInitScript(() => {
         window.CatboxAndroid = {
-          keyed: () => true,
-          appInfo: () => JSON.stringify({ packageName: 'local.catbox.workbench', versionCode: 300000000, versionName: '2026.12.22', canInstall: true }),
-          updateState: () => JSON.stringify({ state: 'idle', progress: 0, error: '', canInstall: true }),
+          capabilities: () => JSON.stringify({ version: 2, keyed: true, methods: ['app.info', 'update.state'] }),
+          callSync: m => {
+            if (m === 'app.info') return JSON.stringify({ ok: true, data: { packageName: 'local.catbox.workbench', versionCode: 300000000, versionName: '2026.12.22', canInstall: true } });
+            if (m === 'update.state') return JSON.stringify({ ok: true, data: { state: 'idle', progress: 0, error: '', canInstall: true } });
+            return JSON.stringify({ ok: false, error: 'unknown' });
+          },
         };
       });
       await pageLatest.goto(`${base}/raw/catbox/tabs/settings/index.html?id=catbox&lang=zh`);
@@ -173,10 +181,15 @@ test('设置页手机应用区块：只认本地现成正式包、有新版才�
       assert.match(await pageLatest.textContent('#app-update'), /已是最新/);
     } finally { await pageLatest.close(); }
 
-    // 3. 旧版安卓壳（无 appInfo）：显示「下载安装包」
+    // 3. 旧版安卓壳（无 app.info 能力）：显示「下载安装包」
     const pageOld = await browser.newPage({ viewport: { width: 420, height: 800 } });
     try {
-      await pageOld.addInitScript(() => { window.CatboxAndroid = { keyed: () => true }; });
+      await pageOld.addInitScript(() => {
+        window.CatboxAndroid = {
+          capabilities: () => JSON.stringify({ version: 2, keyed: true, methods: ['ui.toast'] }),
+          callSync: () => JSON.stringify({ ok: false, error: 'unknown' }),
+        };
+      });
       await pageOld.goto(`${base}/raw/catbox/tabs/settings/index.html?id=catbox&lang=zh`);
       await pageOld.waitForSelector('#app-update button.ag-update:has-text("下载安装包")');
     } finally { await pageOld.close(); }
@@ -189,9 +202,11 @@ test('设置页手机应用区块：只认本地现成正式包、有新版才�
 
 test('安卓原生、SSE 转发与打包脚本守卫', async () => {
   const manifest = await readFile(path.join(plat, 'android/AndroidManifest.xml'), 'utf8');
-  assert.match(manifest, /android\.permission\.REQUEST_INSTALL_PACKAGES/);
+  for (const p of ['REQUEST_INSTALL_PACKAGES', 'CAMERA', 'ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION', 'VIBRATE', 'WAKE_LOCK', 'READ_MEDIA_IMAGES', 'READ_MEDIA_VIDEO']) {
+    assert.match(manifest, new RegExp(`android\\.permission\\.${p}`), `Manifest 预埋权限 ${p}`);
+  }
   const mainSrc = await readFile(path.join(plat, 'android/src/local/catbox/workbench/MainActivity.java'), 'utf8');
-  assert.match(mainSrc, /installUpdate[\s\S]{0,200}!keyOk\(k\)[\s\S]{0,120}!ours\(url\)/, 'installUpdate 必须验桥钥匙且只允许同源下载');
+  assert.match(mainSrc, /if \(!keyOk\(k\)\) return errRes\("unauthorized"\);[\s\S]*?case "update\.install":[\s\S]{0,200}!ours\(url\)/, 'update.install 必须验桥钥匙且只允许同源下载');
   const updSrc = await readFile(path.join(plat, 'android/src/local/catbox/workbench/Updater.java'), 'utf8');
   assert.match(updSrc, /wantHash\.equals\(gotHash\)/, '必须校验 SHA-256');
   assert.match(updSrc, /ctx\.getPackageName\(\)\.equals\(info\.packageName\)/, '必须校验包名匹配');

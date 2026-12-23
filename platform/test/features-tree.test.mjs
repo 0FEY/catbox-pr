@@ -385,7 +385,7 @@ test('图标悬停动法规矩：仓库里各模板写的 iconMotion 合法，�
     for (const l of m.layers || []) await stat(path.join(root, id, l.src)).catch(() => assert.fail(`templates/${id} 缺图层 ${l.src}`));
   }
   if (!found.length) { t.skip('独立导出的 platform 仓库不含 templates/'); return; }
-  assert.ok(found.includes('templates/media'), '自媒体模板（杯猫）应带摇头分层动法');
+  assert.ok(found.includes('templates/media'), '自媒体模板（哈基杯）应带摇头分层动法');
 });
 
 test('对话写着的模板不在了（改了名、删了）：照空对话显示，报一次；模板在的不报', async () => {

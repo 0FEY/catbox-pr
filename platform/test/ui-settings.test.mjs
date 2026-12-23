@@ -386,13 +386,19 @@ test('设置 › 通用：WebView 调试开关仅在安卓壳里显示，默认�
     await page.waitForSelector('#modes .pill');
     assert.equal(await page.$eval('#sec-webdebug', e => e.hidden), true, '非安卓壳隐藏 WebView 调试');
 
-    // 安卓壳环境（带 CatboxAndroid.webDebug / setWebDebug）：显示开关、默认关、切换写入原生桥
+    // 安卓壳环境（通用桥 web.debugGet / web.debugSet）：显示开关、默认关、切换写入原生桥
     await page.addInitScript(() => {
       let on = false;
       window.__wdCalls = [];
+      window.__catboxKey = 'K';
       window.CatboxAndroid = {
-        webDebug: () => on,
-        setWebDebug: v => { on = !!v; window.__wdCalls.push(!!v); },
+        capabilities: () => JSON.stringify({ version: 2, keyed: true, methods: ['web.debugGet', 'web.debugSet'] }),
+        callSync: (m, p) => {
+          const j = JSON.parse(p || '{}');
+          if (m === 'web.debugGet') return JSON.stringify({ ok: true, data: on });
+          if (m === 'web.debugSet') { on = !!j.on; window.__wdCalls.push(on); return JSON.stringify({ ok: true, data: on }); }
+          return JSON.stringify({ ok: false, error: 'unknown' });
+        },
       };
     });
     await page.goto(`${base}/raw/catbox/tabs/settings/index.html?lang=zh`);

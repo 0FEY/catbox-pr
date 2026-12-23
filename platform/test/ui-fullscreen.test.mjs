@@ -121,7 +121,13 @@ test('全屏：手机竖着进全屏，横过来照样铺满整个屏幕，返�
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   try {
     // 装作在安卓壳里：系统栏和转向归壳管，不调网页全屏
-    await page.addInitScript(() => { window.__fs = []; window.CatboxAndroid = { fullscreen: on => window.__fs.push(on) }; });
+    await page.addInitScript(() => {
+      window.__fs = [];
+      window.CatboxAndroid = {
+        capabilities: () => JSON.stringify({ version: 2, keyed: true, methods: ['ui.fullscreen'] }),
+        callSync: (m, p) => { if (m === 'ui.fullscreen') window.__fs.push(!!JSON.parse(p || '{}').on); return JSON.stringify({ ok: true, data: true }); },
+      };
+    });
     await page.goto(s.base);
     await page.tap('.mtop-tabs button[data-pane="left"]');
     await slid(page, 'left');

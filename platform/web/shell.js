@@ -2,6 +2,7 @@
 // 对话页是对话服务那边的（/term/chat），这里只管开框；换 Agent、换模型经 postMessage 和它说（和对话页的约定见 platform/agent/chat.js）：
 // 这边给 { catbox: 'tune', models, tunes, image, agent, model, effort } 和 { catbox: 'usage', … }，那边选了回 { catbox: 'pick', agent, model, effort }，
 // 生图选了回 { catbox: 'image', agent }。
+import { androidBridge, nativeHas, nativeSync } from '/android-bridge.js';
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const reportUiError = (source, error, detail = '') => {
@@ -172,7 +173,7 @@ async function skin() {
   const { mode } = await fetch('/api/theme').then(r => r.json()).catch(() => ({}));
   themeMode = mode || 'system';
   window.catbox?.setTheme?.(themeMode);
-  window.CatboxAndroid?.setTheme?.(themeMode);
+  nativeSync('ui.setTheme', { mode: themeMode });
   syncAllTones();
 }
 dark.addEventListener('change', syncAllTones);
@@ -321,7 +322,7 @@ function drawTree() {
       if (e.pointerType !== 'touch' && e.pointerType !== 'pen') return;
       held = false; sx = e.clientX; sy = e.clientY;
       clearTimeout(hold);
-      hold = setTimeout(() => { held = true; window.CatboxAndroid?.haptic?.(); navigator.vibrate?.(15); menu(n.id, sx, sy); }, 450);
+      hold = setTimeout(() => { held = true; nativeSync('haptic.impact'); navigator.vibrate?.(15); menu(n.id, sx, sy); }, 450);
     });
     row.addEventListener('pointermove', e => { if (hold && Math.hypot(e.clientX - sx, e.clientY - sy) > 10) { clearTimeout(hold); hold = 0; } });
     for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) row.addEventListener(ev, () => { clearTimeout(hold); hold = 0; });
@@ -372,7 +373,7 @@ let built = 0, chatBuilt = 0, staging = false, updatePending = false;
 // （测试时 localStorage 里 catbox-offline=1 强开）。连不上时顶上挂一朵划掉的云
 const offlineOn = 'serviceWorker' in navigator && (!/^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname) || localStorage.getItem('catbox-offline') === '1');
 if (offlineOn) {
-  navigator.serviceWorker.register('/sw.js').then(() => { try { window.CatboxAndroid?.offlineReady?.(`${location.origin}/`); } catch { /* 旧安卓壳没有 */ } }, () => {});
+  navigator.serviceWorker.register('/sw.js').then(() => { nativeSync('host.offlineReady', { url: `${location.origin}/` }); }, () => {});
   // 接管前就打开了的（首页、开着的对话页和页面）补存一份：第一次打开时它们没经过离线那层
   navigator.serviceWorker.ready.then(r => {
     // 首页、左栏数据、皮肤，外壳已经载入的静态文件（接口只带只读的这两个，别的不替它再取一遍），开着的对话页和页面
@@ -411,28 +412,23 @@ const hhmm = t => { const d = new Date(t), p = n => String(n).padStart(2, '0'); 
 // 存下的时间：离线缓存里左栏数据那份回应的 Date（电脑最后一次回的时候）
 const savedAt = async () => { try { return Date.parse((await caches.match(new URL('/api/tree', location.origin).href))?.headers.get('date') || '') || 0; } catch { return 0; } };
 const offNote = t => { $('off-note').textContent = t; };
-const offPairable = () => !hostApp() && !!(window.CatboxAndroid?.pair || window.catbox?.hosts?.list);
+const offPairable = () => !hostApp() && !!(nativeHas('host.pair') || window.catbox?.hosts?.list);
 function showOffMore(open) {
   if (open && !offPairable()) open = false;
   $('offbar-more').hidden = !open;
   $('offbar-main').setAttribute('aria-expanded', String(open));
   if (open) { offNote(''); $('off-pair').hidden = false; }
 }
-// 安卓 App 里换电脑（多对多：一台电脑配几台手机，一台手机也配几台电脑）。配过哪几台由 App 记（hostList），页面这边列出来：
+// 安卓 App 里换电脑（多对多：一台电脑配几台手机，一台手机也配几台电脑）。配过哪几台由 App 记（host.list），页面这边列出来：
 // 手机顶栏左边是现在连的这台的名字，点开能换过去、移除一台、加一台（回 App 的配对界面）；离线小条里的「换电脑」开同一个菜单
 let computerName = '';
-const hostApp = () => (window.CatboxAndroid?.hostList ? window.CatboxAndroid : null);
-// 安卓壳的桥会注入到每一层框：能动配对、换电脑的方法新版要带钥匙（App 只放进主页面的 window.__catboxKey），旧版不带；钥匙还没到就当没有
-function droid(name, ...args) {
-  const app = window.CatboxAndroid;
-  if (typeof app?.[name] !== 'function') return undefined;
-  let keyed = false;
-  try { keyed = !!app.keyed?.(); } catch { keyed = false; }
-  if (!keyed) return app[name](...args);
-  return window.__catboxKey ? app[name](...args, window.__catboxKey) : undefined;
-}
+const hostApp = () => (nativeHas('host.list') ? androidBridge() : null);
 window.addEventListener('catbox-key', () => drawHost());
-function hostInfo() { try { const j = JSON.parse((hostApp() && droid('hostList')) || 'null'); return j && Array.isArray(j.list) ? j : null; } catch { return null; } }
+function hostInfo() {
+  if (!hostApp() || !window.__catboxKey) return null;
+  const j = nativeSync('host.list');
+  return j && Array.isArray(j.list) ? j : null;
+}
 function drawHost() {
   const b = $('hostbtn'), info = hostInfo();
   if (!b) return;
@@ -453,16 +449,16 @@ function hostMenu(open, at = $('hostbtn')) {
     const nm = el('span', '', now && computerName ? computerName : h.name);
     nm.setAttribute('translate', 'no');
     go.append(nm);
-    go.onclick = () => { hostMenu(false); if (!now || offNow) droid('useHost', h.id); };
+    go.onclick = () => { hostMenu(false); if (!now || offNow) nativeSync('host.use', { id: h.id }); };
     x.setAttribute('aria-label', '移除');
     x.title = '移除';
-    x.onclick = async () => { hostMenu(false); if (await sayConfirm(`移除「${nm.textContent}」？手机上不再记它，以后要连得重新配对。`)) droid('removeHost', h.id); };
+    x.onclick = async () => { hostMenu(false); if (await sayConfirm(`移除「${nm.textContent}」？手机上不再记它，以后要连得重新配对。`)) nativeSync('host.remove', { id: h.id }); };
     row.append(go, x);
     m.append(row);
   }
   const add = el('button', 'add', '添加电脑');
   add.type = 'button';
-  add.onclick = () => { hostMenu(false); droid('addHost'); };
+  add.onclick = () => { hostMenu(false); nativeSync('host.add'); };
   m.append(add);
   m.hidden = false;
   const r = at.getBoundingClientRect();
@@ -501,8 +497,7 @@ async function retryOffline() {
   offText('正在重新连接…');
   const ok = await fetch('/api/tree?probe=1', { cache: 'no-store', signal: AbortSignal.timeout(6000) }).then(r => r.ok || r.status === 403, () => false);
   if (ok) return location.reload();
-  const app = window.CatboxAndroid;
-  const viaApp = app?.retry ? await new Promise(res => { window.catboxRetried = res; try { app.retry(); } catch { res(false); } setTimeout(() => res(false), 15000); }) : false;
+  const viaApp = nativeHas('host.retry') ? await new Promise(res => { window.catboxRetried = res; nativeSync('host.retry'); setTimeout(() => res(false), 15000); }) : false;
   if (viaApp) return location.reload();
   retrying = false;
   for (const id of ['mtop-refresh', 'desk-refresh']) $(id)?.classList.remove('retrying');
@@ -533,7 +528,7 @@ async function desktopHostMenu(at) {
 }
 if ($('offbar')) {
   $('offbar-main').onclick = () => showOffMore($('offbar-more').hidden);
-  $('off-pair').onclick = e => { e.stopPropagation(); if (hostApp()) return hostMenu(true, $('off-pair')); if (window.catbox?.hosts?.list) return void desktopHostMenu($('off-pair')); try { droid('pair'); } catch { /* 旧安卓壳没有 */ } };
+  $('off-pair').onclick = e => { e.stopPropagation(); if (hostApp()) return hostMenu(true, $('off-pair')); if (window.catbox?.hosts?.list) return void desktopHostMenu($('off-pair')); nativeSync('host.pair'); };
 }
 // 连没连上电脑只看心跳（GET /api/ping?probe=1，绕过离线缓存、最多等 3.5 秒）：连续两次不通才算离线，离线后连续两次通才算连上，
 // 慢一点、偶尔掉一个都不来回跳。平时 15 秒问一次，离线或刚不通时 2.5 秒一次；页面藏着不问，切回来、手机说网变了、离线缓存拿了存货时马上问
@@ -661,7 +656,7 @@ async function loadTreeOnce() {
   if (!j.kept) forgetGone();
   if (booted && takeWantPick()) { drawTree(); revealPick(); return; }
   // 试用版：「平台」旁边挂上「试用版」、左栏打斜纹，和正式版一眼分得开
-  if (j.computer && j.computer !== computerName) { computerName = j.computer; try { window.CatboxAndroid?.hostName?.(computerName); } catch { /* 旧安卓壳没有 */ } try { window.catbox?.hosts?.rename?.(computerName); } catch { /* 非桌面壳忽略 */ } drawHost(); }
+  if (j.computer && j.computer !== computerName) { computerName = j.computer; nativeSync('host.rename', { name: computerName }); try { window.catbox?.hosts?.rename?.(computerName); } catch { /* 非桌面壳忽略 */ } drawHost(); }
   if (j.staging && !staging) { staging = true; document.documentElement.classList.add('staging'); $('home').append(el('b', 'stage', '试用版')); }
   if (!byId(pick)) {
     const fallback = (prevParent && byId(prevParent)?.id) || nodes[0]?.id || '';
@@ -999,7 +994,7 @@ window.addEventListener('message', async e => {
   if (d?.catbox === 'popup-close') { closePopup(); return; }
   if (d?.catbox === 'fullscreen') { setFull(d.on !== false); return; }
   // 视频项目「录音」页点「浮窗提词」：同源的框（模板页经 /svc/ 嵌在里面，可能隔了几层）发 { catbox: 'prompter', text, title }，交给安卓 App 浮在相机上
-  if (d?.catbox === 'prompter' && e.origin === location.origin && typeof d.text === 'string') { droid('prompter', JSON.stringify({ text: d.text.slice(0, 200000), title: String(d.title || '').slice(0, 200) })); return; }
+  if (d?.catbox === 'prompter' && e.origin === location.origin && typeof d.text === 'string') { nativeSync('overlay.show', { text: d.text.slice(0, 200000), title: String(d.title || '').slice(0, 200) }); return; }
   // 开发 › 后台的背景任务图里点了某段对话：切过去
   if (d?.catbox === 'go' && d.id && byId(d.id)) { choose(d.id, true); revealPick(); return; }
   // 右栏页面把草稿填进聊天输入框：必要时切到对应对话，不自动发送
@@ -1640,7 +1635,7 @@ function setFull(on) {
   document.body.classList.toggle('full', !!fullView);
   $('full-exit').hidden = !fullView;
   // 安卓壳自己藏系统栏、管转向（WebView 里调网页全屏要壳另外接，不接会黑屏）；别处用浏览器全屏
-  if (window.CatboxAndroid?.fullscreen) try { window.CatboxAndroid.fullscreen(!!fullView); } catch { /* 壳出错照样铺满 */ }
+  if (nativeHas('ui.fullscreen')) nativeSync('ui.fullscreen', { on: !!fullView });
   else try {
     if (fullView && !document.fullscreenElement) document.documentElement.requestFullscreen?.({ navigationUI: 'hide' })?.catch?.(() => {});
     else if (!fullView && document.fullscreenElement) document.exitFullscreen?.()?.catch?.(() => {});
@@ -1652,7 +1647,7 @@ function setFull(on) {
   shownTell();
 }
 for (const id of ['desk-full', 'mtop-full']) $(id).onclick = () => setFull(true);
-try { window.CatboxAndroid?.fullscreen?.(false); } catch { /* 页面重载时安卓壳还停在全屏：还原 */ }
+if (nativeHas('ui.fullscreen')) nativeSync('ui.fullscreen', { on: false });
 $('full-exit').onclick = () => setFull(false);
 document.addEventListener('fullscreenchange', () => {
   // 全屏的是某个框：页面里的视频自己按的，不归这里管（进来不退它，它退了也不跟着动）
@@ -1784,8 +1779,7 @@ async function handleManualRefresh(btn) {
   // 安卓 App 里电脑连不上了（比如关了 Wi-Fi，页面还开在局域网地址上）：让 App 把配对的几个地址重新试一遍，换到能连的那个
   // 离线时点它：重新连接
   if (offNow) { void retryOffline(); return; }
-  const app = window.CatboxAndroid;
-  if (app?.reconnect && !(await fetch('/api/tree?probe=1', { cache: 'no-store', signal: AbortSignal.timeout(3000) }).then(r => r.ok || r.status === 403, () => false))) { app.reconnect(); return; }
+  if (nativeHas('host.reconnect') && !(await fetch('/api/tree?probe=1', { cache: 'no-store', signal: AbortSignal.timeout(3000) }).then(r => r.ok || r.status === 403, () => false))) { nativeSync('host.reconnect'); return; }
   if (updatePending) return reloadHere();
   if (btn) {
     btn.classList.remove('spin');

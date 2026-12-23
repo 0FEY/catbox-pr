@@ -6,7 +6,7 @@
     "detail": "每段对话都可以是一款软件，有自己的页面、资料和做事方式。你可以随时换 Agent 接着做，也可以加页面、改流程，连猫窝本身都能改。",
     "actions": [
       { "label": "旅游猫 TravelCat", "description": "排每日行程、看路线和预订，出门用手机就能翻。", "project": "trip-planner", "template": "trip-planner", "install": "帮我装上旅游模板（{repo}）" },
-      { "label": "CupCat 自媒体", "description": "聊着天剪视频，在一页看各个平台的数据。", "project": "media", "template": "media", "install": "帮我装上自媒体模板（{repo}）" },
+      { "label": "哈基杯 CupCat", "description": "聊着天剪视频，在一页看各个平台的数据。", "project": "media", "template": "media", "install": "帮我装上自媒体模板（{repo}）" },
       { "label": "CatMoney 游戏钞", "description": "给孩子做一套自己的玩具钞票，先预览，再双面打印。", "project": "play-money", "prompt": "帮我用 CatMoney 做一套游戏钞，先给我看预览。如果还没装，请先从 {repo} 安装 play-money 技能。" },
       { "label": "做你自己想做的东西", "description": "开一段空白对话，说说你的想法，让猫窝按你的用法做出来。", "template": "" }
     ]

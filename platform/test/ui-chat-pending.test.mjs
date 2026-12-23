@@ -63,3 +63,45 @@ test('对话页：发出去马上显示，确认、推回、失败都对', { ski
     assert.deepEqual(await rows(), ['它:你好', '我:第一句', '它:收到', '我:第二句']);
   } finally { await ctx.close(); srv.close(); }
 });
+
+test('对话页：手机切后台回来或恢复在线时，自动静默重连补拉其他端新消息', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+  const state = { items: [{ k: 'ai', text: '旧消息' }], streams: 0 };
+  const srv = await chatPageServer(async (_req, res, p) => {
+    const json = (body, code = 200) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+    if (p === '/api/chat/list') return json({ chats: [{ id: 'k', name: '测试' }] });
+    if (p === '/term/api/open') return json({ kind: 'chat' });
+    if (p === '/term/api/agent/stream') {
+      state.streams++;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ op: 'reset', items: state.items, phase: 'done', now: Date.now() })}\n\n`);
+      return new Promise(() => {});
+    }
+  });
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await ctx.newPage();
+  try {
+    await page.goto(`${srv.base}/term/chat?id=k`);
+    await page.waitForFunction(() => document.querySelectorAll('#log .row').length === 1);
+
+    // 模拟在电脑端新增了一条消息，但手机旧 SSE 已挂起没收到推送
+    state.items = [...state.items, { k: 'me', text: '电脑上刚发的话', at: Date.now() }];
+    // 模拟手机切后台再切回前台（visibilitychange hidden=true -> hidden=false）
+    await page.evaluate(() => {
+      let hid = true;
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => hid });
+      document.dispatchEvent(new Event('visibilitychange'));
+      hid = false;
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.waitForFunction(() => [...document.querySelectorAll('#log .row.me')].some(r => r.textContent.includes('电脑上刚发的话')), null, { timeout: 5000 });
+    assert.ok(state.streams >= 2, '切回前台后自动静默重连拉取了最新记录');
+
+    // 再模拟离线恢复在线（catbox: offline false）自动补拉新消息
+    state.items = [...state.items, { k: 'ai', text: '离线期间的新回复' }];
+    await page.evaluate(() => {
+      window.postMessage({ catbox: 'offline', on: true }, '*');
+      window.postMessage({ catbox: 'offline', on: false }, '*');
+    });
+    await page.waitForFunction(() => [...document.querySelectorAll('#log .row.ai')].some(r => r.textContent.includes('离线期间的新回复')), null, { timeout: 5000 });
+  } finally { await ctx.close(); srv.close(); }
+});

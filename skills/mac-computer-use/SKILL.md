@@ -118,14 +118,14 @@ HU="$HOME/CatBox/skills/mac-computer-use/scripts/human"
 
 **规矩**：
 
-1. 开始前跟用户说一句：「接下来要用前台操控屏幕，先别动鼠标键盘，做完告诉你。」用户在用电脑时不开始。
+1. 开始前跟用户说一句：「接下来要用前台操控屏幕，先别动鼠标键盘，做完告诉你。」用户在用电脑时不开始。在 CatBox 里运行时，先占 `screen` 锁亮起屏幕右上角「请勿操作键鼠」浮窗（`human` 每次执行前台操作会自动续占 `screen` 锁；使用 Agent 自带 computer use 工具时，开始前调 `POST http://127.0.0.1:4500/api/locks/take` 传 `{"name":"screen","chat":"<对话编号>","what":"正在做什么","hold":true}`，做完调 `POST /api/locks/give` 传 `{"name":"screen","chat":"<对话编号>","hold":true}` 收掉浮窗）。
 2. 先把要操作的窗口切到前台（`osascript -e 'tell application "Google Chrome" to activate'`），网页要在前台、可见、有焦点时才动。
 3. 每一步先看再动：`mac-ax tree "Google Chrome" --find …` 拿按钮坐标和大小，读不到用 `mac-ax ocr` 或截图；点的时候把宽高交给 `--box`。
 4. 点、打字、滚动、拖动、按键全用 `human`；不用 `cliclick`、`osascript keystroke` 直接点或打字（瞬移、没有节奏），也不用 `mac-ax click/set` 动网页。
 5. 中文用 `human paste`，英文短词用 `human type`。**地址栏一律粘贴、不逐字敲**：`human key l --cmd` 选中地址栏，`human paste '<完整网址>'`，再 `human key enter`；自带 computer use 工具的也一样，⌘L 后用工具的剪贴板或 `pbcopy` 放好网址、按 ⌘V，原来剪贴板里的内容用完放回去。
 6. 步骤之间用 `human pause` 停一停（一般 0.5–3 秒，看完页面再动，长短不一），不连珠炮。
 7. `human` 退出码 3 表示鼠标被人动过（离上一步停的位置变了）：立刻停手问用户，不加 `--force` 硬来。
-8. 做完把鼠标移到不碍事的地方，告诉用户「做完了，可以用电脑了」。
+8. 做完把鼠标移到不碍事的地方，释放 `screen` 锁（`POST /api/locks/give` 传 `{"name":"screen","chat":"<对话编号>","hold":true}`）收掉屏幕浮窗，告诉用户「做完了，可以用电脑了」。
 
 ### 截屏
 

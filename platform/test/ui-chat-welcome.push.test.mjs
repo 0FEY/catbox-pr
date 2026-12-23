@@ -158,9 +158,9 @@ test('猫窝欢迎区：标志、完整仓库网址与中英文文案，按模�
       }
     }
     assert.equal(await section.locator('.welcome-intro').innerText(), '猫窝是你的自定义工作台。');
-    assert.deepEqual(await section.getByRole('button').allTextContents(), ['旅游猫 TravelCat', 'CupCat 自媒体', 'CatMoney 游戏钞', '做你自己想做的东西']);
+    assert.deepEqual(await section.getByRole('button').allTextContents(), ['旅游猫 TravelCat', '哈基杯 CupCat', 'CatMoney 游戏钞', '做你自己想做的东西']);
     assert.match(await section.locator('.welcome-detail').innerText(), /每段对话都可以是一款软件/);
-    const media = section.getByRole('button', { name: 'CupCat 自媒体' });
+    const media = section.getByRole('button', { name: '哈基杯 CupCat' });
     await media.click();
     await section.locator('.cb-loading.inline').waitFor();
     allowRead();

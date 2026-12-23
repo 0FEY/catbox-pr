@@ -24,7 +24,10 @@ async function adbDevices(now = Date.now()) {
 }
 
 export async function lockResources({ home, adb = adbDevices } = {}) {
-  const out = [{ name: 'chrome', label: '主浏览器', note: 'Chrome', kind: 'browser' }];
+  const out = [
+    { name: 'chrome', label: '主浏览器', note: 'Chrome', kind: 'browser' },
+    { name: 'screen', label: '电脑屏幕', note: '键鼠与前台窗口', kind: 'screen' },
+  ];
   const win = path.join(home, 'release', 'windows.json');
   if (existsSync(win)) {
     let host = '';

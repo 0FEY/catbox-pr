@@ -3,6 +3,7 @@ import { drawDevices } from './devices.js';
 import { drawWebAccess } from './web-access.js';
 import { drawHosts } from './hosts.js';
 import { drawData } from './data.js';
+import { androidBridge, nativeHas, nativeSync } from '/android-bridge.js';
 const MODES = [
   { key: '', name: '跟随系统', color: 'linear-gradient(135deg, #16171c 50%, #ffffff 50%)' },
   { key: 'dark', name: '黑夜', color: '#16171c' },
@@ -616,27 +617,20 @@ function drawAgentPane() {
 function drawAll() { drawPrefs(); drawIntegrations(); drawConnections(); drawAgentPane(); }
 
 // 安卓 App 专用的桥和钥匙（钥匙在外壳主页面上，同源能读；旧版安卓壳不要钥匙）
-function phoneApp() {
-  try { return window.CatboxAndroid || window.parent?.CatboxAndroid || window.top?.CatboxAndroid || null; } catch { return null; }
-}
-function phoneKey(app) {
-  try { return app.keyed?.() ? (window.__catboxKey || window.top?.__catboxKey || '') : ''; } catch { return ''; }
-}
+function phoneApp() { return androidBridge(); }
 // 安卓 App 专用：通知三选一，记在手机上；系统没允许时给个去开的按钮
 const NOTIFY = [{ key: 'events', name: '有事才通知' }, { key: 'off', name: '始终不通知' }, { key: 'always', name: '常驻通知' }];
 function drawNotify() {
-  const app = phoneApp();
-  let now = null;
-  try { now = JSON.parse(app?.notifyState?.() || 'null'); } catch { now = null; }
+  const now = nativeHas('notify.state') ? nativeSync('notify.state') : null;
   $('sec-notify').hidden = !now;
   if (!now) return;
   $('notify').replaceChildren(...NOTIFY.map(m => {
     const b = el('button', 'pill', m.name); b.type = 'button'; b.setAttribute('role', 'radio'); b.setAttribute('aria-checked', String(now.mode === m.key));
-    b.onclick = () => app.setNotify(m.key, phoneKey(app));   // 存好了 App 发 catbox-notify，照它存下的重画
+    b.onclick = () => nativeSync('notify.setMode', { mode: m.key });   // 存好了 App 发 catbox-notify，照它存下的重画
     return b;
   }));
   $('notify-off').hidden = now.allowed || now.mode === 'off';
-  $('notify-allow').onclick = () => app.allowNotify(phoneKey(app));
+  $('notify-allow').onclick = () => nativeSync('notify.allow');
 }
 try { window.top.addEventListener('catbox-notify', drawNotify); window.addEventListener('pagehide', () => window.top.removeEventListener('catbox-notify', drawNotify)); } catch { /* 跨域框里没有安卓桥 */ }
 
@@ -644,10 +638,9 @@ try { window.top.addEventListener('catbox-notify', drawNotify); window.addEventL
 let appUpdateReq = 0, appUpdateData = null;
 const isAndroidClient = () => !!phoneApp() || /Android/i.test(navigator.userAgent || '');
 function startNativeInstall(v) {
-  const app = phoneApp();
-  if (!app?.installUpdate || !v?.ready || !v?.sha256) return;
+  if (!nativeHas('update.install') || !v?.ready || !v?.sha256) return;
   const apkUrl = new URL('/api/android/apk', location.origin).href;
-  app.installUpdate(apkUrl, v.sha256, phoneKey(app));
+  nativeSync('update.install', { url: apkUrl, sha256: v.sha256 });
 }
 function triggerApkDownload() {
   const a = document.createElement('a');
@@ -669,10 +662,8 @@ function drawAppUpdate() {
     box.replaceChildren(el('span', '', '没连上'), again);
     return;
   }
-  const app = phoneApp();
-  let info = null, native = null;
-  try { info = app?.appInfo ? JSON.parse(app.appInfo() || 'null') : null; } catch { info = null; }
-  try { native = app?.updateState ? JSON.parse(app.updateState() || 'null') : null; } catch { native = null; }
+  const info = nativeHas('app.info') ? nativeSync('app.info') : null;
+  const native = nativeHas('update.state') ? nativeSync('update.state') : null;
   const plain = text => { const e = el('span', '', text); e.translate = false; return e; };
 
   if (info && info.packageName && info.packageName !== v.packageName) {
@@ -703,7 +694,7 @@ function drawAppUpdate() {
       meta.append(el('span', 'app-stat has-new', '有新版本'));
       const go = el('button', 'ag-update', '更新'); go.type = 'button';
       go.onclick = () => {
-        if (native?.canInstall === false || info.canInstall === false) { app.allowInstall?.(phoneKey(app)); return; }
+        if (native?.canInstall === false || info.canInstall === false) { nativeSync('update.allowInstall'); return; }
         startNativeInstall(v);
       };
       act.append(go);
@@ -744,13 +735,12 @@ try { window.top.addEventListener('catbox-update', drawAppUpdate); window.addEve
 function drawWebDebug() {
   const sec = $('sec-webdebug'), cb = $('webdebug');
   if (!sec || !cb) return;
-  const bridge = phoneApp();
-  if (!bridge || typeof bridge.setWebDebug !== 'function') { sec.hidden = true; return; }
+  if (!nativeHas('web.debugSet')) { sec.hidden = true; return; }
   sec.hidden = false;
-  try { cb.checked = !!bridge.webDebug?.(); } catch { cb.checked = false; }
+  cb.checked = !!nativeSync('web.debugGet');
   cb.onchange = () => {
-    const key = phoneKey(bridge);
-    try { if (key) bridge.setWebDebug(cb.checked, key); else bridge.setWebDebug(cb.checked); } catch { cb.checked = !cb.checked; }
+    const ok = nativeSync('web.debugSet', { on: cb.checked });
+    if (ok === null) cb.checked = !cb.checked;
   };
 }
 

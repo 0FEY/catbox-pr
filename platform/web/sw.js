@@ -13,7 +13,7 @@ const SKIP_PARAMS = ['_cb', 'v', 't', '_', 'boot'];
 // 对话页 HTML 静态内容与 id/tone/phone 无关，统一按 /term/chat 存一份，离线切换任何对话或深浅色都不漏缓存
 const CHAT_PARAMS = ['id', 'tone', 'phone', 'lang'];
 // 装好时只预存主服务上的核心外壳静态文件（并行 + 短超时），不碰 /term/ 以免对话服务未起时卡住 install
-const CORE_URLS = ['/', '/shell.css', '/shell.js', '/i18n.js', '/theme.css', '/logo.svg'];
+const CORE_URLS = ['/', '/shell.css', '/shell.js', '/android-bridge.js', '/i18n.js', '/theme.css', '/logo.svg'];
 const NOISY_MS = 30000;   // 外壳每 1.5 秒取一次的接口：最多 30 秒存一次，别一直写
 const PREFETCH_MS = 10 * 60e3;
 const lastPut = new Map(), lastPrefetch = new Map();

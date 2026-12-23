@@ -68,7 +68,10 @@ public final class Prompter extends Service {
   private void foreground() {
     NotificationManager nm = getSystemService(NotificationManager.class);
     if (nm.getNotificationChannel(CHANNEL) == null) {
-      nm.createNotificationChannel(new NotificationChannel(CHANNEL, Saver.t("浮窗提词", "Floating prompter"), NotificationManager.IMPORTANCE_LOW));
+      NotificationChannel ch = new NotificationChannel(CHANNEL, Saver.t("浮窗提词", "Floating prompter"), NotificationManager.IMPORTANCE_LOW);
+      ch.enableVibration(false);
+      ch.setSound(null, null);
+      nm.createNotificationChannel(ch);
     }
     Intent back = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
     PendingIntent pi = PendingIntent.getActivity(this, 0, back, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
@@ -78,6 +81,7 @@ public final class Prompter extends Service {
       .setContentText(Saver.t("点这里回猫窝", "Tap to go back to CatBox"))
       .setContentIntent(pi)
       .setOngoing(true)
+      .setOnlyAlertOnce(true)
       .build();
     if (Build.VERSION.SDK_INT >= 34) startForeground(7, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
     else startForeground(7, n);

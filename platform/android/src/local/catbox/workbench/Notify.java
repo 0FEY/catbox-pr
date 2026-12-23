@@ -43,7 +43,7 @@ import javax.net.ssl.HttpsURLConnection;
 // events：不留常驻的，由系统定时叫醒 NotifyJob 问一次（有对话在忙隔 2 分钟，都闲着隔 15 分钟；系统省电时会更晚）。
 public final class Notify extends Service {
   static final String EVENTS = "events", OFF = "off", ALWAYS = "always";
-  private static final String CH_STATUS = "status", CH_EVENTS = "events";
+  private static final String CH_STATUS = "status", CH_EVENTS = "events_quiet", CH_EVENTS_OLD = "events";
   private static final int ID_STATUS = 8, ID_EVENT = 9, JOB = 21;
   private static final long BUSY_MS = 2 * 60000, IDLE_MS = 15 * 60000;
   private static volatile Notify running = null;
@@ -82,12 +82,69 @@ public final class Notify extends Service {
   // 换了电脑、移除了电脑：原来那台的提醒收掉，照新的这台重新来
   static void hostChanged(Context c) { clearEvents(c); apply(c); }
 
+  // WebView 下发的通用通知策略（静音/震动/仅响一次/通道 ID），以后改通知行为直接由网页改配置、无需重装 APK
+  static JSONObject config(Context c) {
+    try { return new JSONObject(prefs(c).getString("notify_config", "{}")); } catch (Exception e) { return new JSONObject(); }
+  }
+  static void setConfig(Context c, JSONObject cfg) {
+    if (cfg == null) return;
+    prefs(c).edit().putString("notify_config", cfg.toString()).apply();
+    channels(c);
+  }
+  static void createChannel(Context c, String id, String name, int importance, boolean vibration, boolean sound, boolean badge) {
+    if (id == null || id.isEmpty()) return;
+    NotificationManager nm = c.getSystemService(NotificationManager.class);
+    NotificationChannel ch = new NotificationChannel(id, name == null || name.isEmpty() ? id : name, importance);
+    ch.setShowBadge(badge);
+    ch.enableVibration(vibration);
+    if (!sound) ch.setSound(null, null);
+    nm.createNotificationChannel(ch);
+  }
+  static void deleteChannel(Context c, String id) {
+    if (id == null || id.isEmpty()) return;
+    c.getSystemService(NotificationManager.class).deleteNotificationChannel(id);
+  }
+  static void post(Context c, String tag, int id, String channel, String title, String text, boolean ongoing, boolean onlyAlertOnce, String openChat) {
+    channels(c);
+    String ch = (channel == null || channel.isEmpty()) ? CH_EVENTS : channel;
+    Notification.Builder b = new Notification.Builder(c, ch)
+      .setSmallIcon(R.drawable.ic_notify).setColor(0xFFF5B92E)
+      .setContentTitle(title == null ? "" : title)
+      .setContentText(text == null ? "" : text)
+      .setStyle(new Notification.BigTextStyle().bigText(text == null ? "" : text))
+      .setOngoing(ongoing)
+      .setOnlyAlertOnce(onlyAlertOnce)
+      .setAutoCancel(!ongoing)
+      .setContentIntent(open(c, openChat == null ? "" : openChat));
+    NotificationManager nm = c.getSystemService(NotificationManager.class);
+    if (tag != null && !tag.isEmpty()) nm.notify(tag, id, b.build());
+    else nm.notify(id, b.build());
+  }
+  static void cancel(Context c, String tag, int id) {
+    NotificationManager nm = c.getSystemService(NotificationManager.class);
+    if (tag != null && !tag.isEmpty()) nm.cancel(tag, id);
+    else nm.cancel(id);
+  }
+
   private static void channels(Context c) {
     NotificationManager nm = c.getSystemService(NotificationManager.class);
+    // 旧的 "events" 通道用默认重要度会震动响铃；改用新的静音通道并删掉旧通道，老设备原地升级立刻生效
+    nm.deleteNotificationChannel(CH_EVENTS_OLD);
     NotificationChannel s = new NotificationChannel(CH_STATUS, Saver.t("常驻通知", "Ongoing status"), NotificationManager.IMPORTANCE_LOW);
     s.setShowBadge(false);
+    s.enableVibration(false);
+    s.setSound(null, null);
     nm.createNotificationChannel(s);
-    nm.createNotificationChannel(new NotificationChannel(CH_EVENTS, Saver.t("有事提醒", "Needs your attention"), NotificationManager.IMPORTANCE_DEFAULT));
+    JSONObject cfg = config(c);
+    String evId = cfg.optString("channel", CH_EVENTS);
+    if (evId.isEmpty()) evId = CH_EVENTS;
+    int imp = cfg.optInt("importance", NotificationManager.IMPORTANCE_LOW);
+    boolean vib = cfg.optBoolean("vibration", false);
+    boolean snd = cfg.optBoolean("sound", false);
+    NotificationChannel e = new NotificationChannel(evId, Saver.t("有事提醒", "Needs your attention"), imp);
+    e.enableVibration(vib);
+    if (!snd) e.setSound(null, null);
+    nm.createNotificationChannel(e);
   }
   private static PendingIntent open(Context c, String chat) {
     // 动作里带上对话编号：系统按动作区分 PendingIntent，不然几条通知会共用最后那一个
@@ -125,7 +182,8 @@ public final class Notify extends Service {
         u.setConnectTimeout(5000);
         u.setReadTimeout((wait + 20) * 1000);
         u.setInstanceFollowRedirects(false);
-        String cookie = CookieManager.getInstance().getCookie(o);
+        boolean cookieSafe = o.startsWith("https://") || o.startsWith("http://127.0.0.1") || o.startsWith("http://localhost");
+        String cookie = cookieSafe ? CookieManager.getInstance().getCookie(o) : null;
         if (cookie != null) u.setRequestProperty("Cookie", cookie);
         if (u instanceof HttpsURLConnection) Saver.pinned((HttpsURLConnection) u, pin);
         if (holder != null) holder.conn = u;
@@ -181,10 +239,15 @@ public final class Notify extends Service {
       String id = x.optString("id"), text = x.optString("text");
       chats.add(id);
       if (visible || known == null || known.contains(x.optString("key"))) continue;
-      nm.notify(id, ID_EVENT, new Notification.Builder(c, CH_EVENTS)
+      JSONObject cfg = config(c);
+      String evId = cfg.optString("channel", CH_EVENTS);
+      if (evId.isEmpty()) evId = CH_EVENTS;
+      boolean once = cfg.optBoolean("onlyAlertOnce", true);
+      nm.notify(id, ID_EVENT, new Notification.Builder(c, evId)
         .setSmallIcon(R.drawable.ic_notify).setColor(0xFFF5B92E)
         .setContentTitle(x.optString("title")).setContentText(text)
         .setStyle(new Notification.BigTextStyle().bigText(text))
+        .setOnlyAlertOnce(once)
         .setContentIntent(open(c, id)).setAutoCancel(true).build());
     }
     for (StatusBarNotification n : nm.getActiveNotifications()) if (n.getId() == ID_EVENT && !chats.contains(n.getTag())) nm.cancel(n.getTag(), ID_EVENT);

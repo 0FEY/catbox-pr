@@ -32,6 +32,7 @@ const defaultRt = path.join(root, 'runtime');
 const dataDir = process.env.CATBOX_DATA || (normPath(home) !== normPath(defaultRt) ? home : path.join(root, 'chats', '.catbox'));
 const target = (await readTarget(dataDir)) || { kind: 'drive' };
 const REPO = process.env.CATBOX_SNAPSHOT_REPO || repoOf(target);
+// restic 开源默认本地占位口令，可由环境变量 CATBOX_SNAPSHOT_PASSWORD 覆盖
 const PASSWORD = process.env.CATBOX_SNAPSHOT_PASSWORD || 'catbox';
 const statusFile = path.join(home, 'snapshot-status.json');
 const statsFile = path.join(dataDir, 'backup-stats.json');

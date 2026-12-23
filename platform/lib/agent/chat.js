@@ -1137,7 +1137,16 @@ function showSwitching(sw = serverSwitching || localSwitching) {
   box.append(what);
   box.hidden = false;
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden && !hidden() && bgPhase !== 'gone') void loadWaiting(); });
+let hiddenSince = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { hiddenSince = Date.now(); return; }
+  if (!hidden() && bgPhase !== 'gone') void loadWaiting();
+  // 手机切后台/锁屏回来，WebView 的 EventSource TCP 可能已半死不活、漏掉别端新消息：静默重连一次拉全量比对（无变化不闪烁）
+  if (!hidden() && !offline && joined > 0 && !joining && hiddenSince > 0) {
+    hiddenSince = 0;
+    void join({ quiet: true });
+  }
+});
 if ('BroadcastChannel' in window) {
   const waitBus = new BroadcastChannel('catbox-events');
   waitBus.onmessage = e => { if (e.data?.topic === 'tests' && !document.hidden && !hidden()) void loadWaiting(); };
@@ -1512,11 +1521,13 @@ function setChatOffline(on) {
   document.documentElement.toggleAttribute('data-offline', offline);
   if (!offline && heldVoice) retryVoice();
   if (!offline) void retryBad();
+  if (!offline && !hidden() && joined > 0 && !joining) void join({ quiet: true });
 }
-// 本机不启外壳离线心跳或短时瞬断未触发 offline=true 时，浏览器网络恢复也自动补传待传语音与附件
+// 本机不启外壳离线心跳或短时瞬断未触发 offline=true 时，浏览器网络恢复也自动补传待传语音与附件并静默拉最新记录
 window.addEventListener('online', () => {
   if (!offline && heldVoice) retryVoice();
   if (!offline) void retryBad();
+  if (!offline && !hidden() && joined > 0 && !joining) void join({ quiet: true });
 });
 async function submit({ allowStop = false } = {}) {
   if (offline) { text.focus(); return; }
@@ -2319,7 +2330,10 @@ function voiceBusy(on) { if (recBusy) recBusy.hidden = !on; setPhase(phase); }
 function androidListen() {
   try {
     const b = window.CatboxAndroid || window.parent?.CatboxAndroid;
-    if (b?.listen) { b.listen(); return true; }
+    if (typeof b?.callSync === 'function') {
+      const r = JSON.parse(b.callSync('speech.listen', '{}', '') || 'null');
+      if (r?.ok) return true;
+    }
   } catch { /* 非安卓壳 */ }
   return false;
 }

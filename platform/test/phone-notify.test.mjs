@@ -75,7 +75,10 @@ test('安卓 App：服务和权限声明齐；改设置的入口要钥匙；划�
   assert.match(manifest, /android:name="\.Notify" android:exported="false" android:foregroundServiceType="specialUse"/);
   assert.match(manifest, /android:name="\.Notify\$Check" android:exported="false" android:permission="android\.permission\.BIND_JOB_SERVICE"/);
   const main = await read('android/src/local/catbox/workbench/MainActivity.java'), svc = await read('android/src/local/catbox/workbench/Notify.java');
-  for (const m of [/setNotify\(final String mode, final String k\) \{\s*if \(!keyOk\(k\)\) return/, /allowNotify\(final String k\) \{\s*if \(!keyOk\(k\)\) return/]) assert.match(main, m);
+  assert.match(main, /if \(!keyOk\(k\)\) return errRes\("unauthorized"\);[\s\S]*?case "notify\.setMode":[\s\S]*?case "notify\.allow":/, '通用桥的 notify.setMode / notify.allow 先验钥匙');
+  assert.match(main, /@JavascriptInterface public String capabilities\(\)/, '安卓通用桥暴露 capabilities');
+  assert.match(main, /@JavascriptInterface public String callSync\(/, '安卓通用桥暴露 callSync');
+  assert.match(main, /@JavascriptInterface public void call\(/, '安卓通用桥暴露异步 call');
   assert.match(svc, /onTaskRemoved\(Intent root\) \{ stopSelf\(\); \}/);
   assert.match(manifest, /<activity-alias android:name="\.Pair" android:targetActivity="local\.catbox\.workbench\.MainActivity" android:exported="true" android:permission="android\.permission\.DUMP"/, '配对入口别的 App 进不来');
   assert.match(main, /endsWith\("\.Pair"\)\) return false;\s*String direct/, '配对和本机地址只认那个入口');
@@ -86,6 +89,12 @@ test('安卓 App：服务和权限声明齐；改设置的入口要钥匙；划�
   for (const f of ['scripts/build-android.sh', 'bin/phone.mjs']) assert.match(await read(f), /Pair/, `${f} 从配对入口带进去`);
   assert.match(svc, /if \(visible \|\| known == null \|\| known\.contains/);
   assert.match(svc, /Saver\.pinned\(/, '自签证书只认配对时的指纹');
+  assert.doesNotMatch(svc, /IMPORTANCE_DEFAULT|IMPORTANCE_HIGH/, '安卓通知通道全部静音无震动（IMPORTANCE_LOW）');
+  assert.match(svc, /deleteNotificationChannel\(CH_EVENTS_OLD\)/, '升级时删掉旧的响铃震动通道');
+  assert.match(svc, /enableVibration\(false\)/, '显式关闭震动');
+  assert.match(svc, /setSound\(null, null\)/, '显式静音');
+  assert.match(svc, /optBoolean\("onlyAlertOnce", true\)/, '默认仅提醒一次且可由 WebView 配置');
+  assert.match(svc, /nm\.notify\(id, ID_EVENT,[\s\S]{0,400}setOnlyAlertOnce\(once\)/, '更新内容不重复提醒');
 });
 
 test('设置 › 通用：安卓 App 里能三选一、系统没允许时给去允许；别处不显示；英文不折行不残留中文', { skip: browser ? false : '这台机器没装 Playwright' }, async () => {
@@ -106,7 +115,16 @@ test('设置 › 通用：安卓 App 里能三选一、系统没允许时给去�
       const s = { mode: 'events', allowed: true }; window.calls = [];
       const tell = () => window.dispatchEvent(new Event('catbox-notify'));
       window.__catboxKey = 'K';
-      window.CatboxAndroid = { keyed: () => true, notifyState: () => JSON.stringify(s), setNotify: (m, k) => { calls.push([m, k]); s.mode = m; s.allowed = false; tell(); }, allowNotify: k => { calls.push(['allow', k]); s.allowed = true; tell(); } };
+      window.CatboxAndroid = {
+        capabilities: () => JSON.stringify({ version: 2, keyed: true, methods: ['notify.state', 'notify.setMode', 'notify.allow'] }),
+        callSync: (m, p, k) => {
+          const j = JSON.parse(p || '{}');
+          if (m === 'notify.state') return JSON.stringify({ ok: true, data: s });
+          if (m === 'notify.setMode') { calls.push([j.mode, k]); s.mode = j.mode; s.allowed = false; tell(); return JSON.stringify({ ok: true, data: true }); }
+          if (m === 'notify.allow') { calls.push(['allow', k]); s.allowed = true; tell(); return JSON.stringify({ ok: true, data: true }); }
+          return JSON.stringify({ ok: false, error: 'unknown' });
+        },
+      };
     });
     await page.goto(`${base}/raw/catbox/tabs/settings/index.html?lang=en#general`);
     await page.reload();

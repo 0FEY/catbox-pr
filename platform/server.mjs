@@ -608,7 +608,7 @@ export function createCatbox({ home = homeDir(), dataDir = home, selfDir = here,
   };
   const { server, site } = createPlatform({
     devices, term: createTermProxy({ termInfo }), svc: createSvcProxy({ allowedPorts, ownPorts, onUse: port => procs.touch(port), wake: (port, wait) => procs.wake({ port, wait }) }), handlers: [app], files: [ctx => files.handle(ctx)], root: here, tls, sitePort,
-    pages: { '/': 'web/shell.html', '/shell.js': 'web/shell.js', '/sw.js': 'web/sw.js', '/shell.css': 'web/shell.css', '/cat-default.svg': 'web/cat-default.svg', '/loading.svg': 'web/loading.svg', '/loading.css': 'web/loading.css', '/logo-box.png': 'web/logo-box.png', '/logo-head.png': 'web/logo-head.png' },
+    pages: { '/': 'web/shell.html', '/shell.js': 'web/shell.js', '/android-bridge.js': 'web/android-bridge.js', '/sw.js': 'web/sw.js', '/shell.css': 'web/shell.css', '/cat-default.svg': 'web/cat-default.svg', '/loading.svg': 'web/loading.svg', '/loading.css': 'web/loading.css', '/logo-box.png': 'web/logo-box.png', '/logo-head.png': 'web/logo-head.png' },
     // 没配对也能拿的：配对页的脚本、图标、主屏幕 App 的 manifest（iPhone「添加到主屏幕」要用）
     hosts,
     pairPage: 'web/pair.html',

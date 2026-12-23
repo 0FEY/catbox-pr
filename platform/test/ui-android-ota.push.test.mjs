@@ -32,15 +32,20 @@ test('安卓无线更新 E2E：外壳 SSE 实时推送更新事件给设置页�
       window.__calls = [];
       window.__state = { state: 'idle', progress: 0, error: '', canInstall: true };
       window.CatboxAndroid = {
-        keyed: () => true,
-        appInfo: () => JSON.stringify({ packageName: 'local.catbox.workbench', versionCode: window.__ver, versionName: '2026.12.22', canInstall: true }),
-        updateState: () => JSON.stringify(window.__state),
-        installUpdate: (url, sha, k) => {
-          window.__calls.push({ url, sha, k });
-          window.__state = { state: 'downloading', progress: 60, error: '', canInstall: true };
-          window.dispatchEvent(new Event('catbox-update'));
+        capabilities: () => JSON.stringify({ version: 2, keyed: true, methods: ['app.info', 'update.state', 'update.install', 'update.allowInstall'] }),
+        callSync: (m, p, k) => {
+          const j = JSON.parse(p || '{}');
+          if (m === 'app.info') return JSON.stringify({ ok: true, data: { packageName: 'local.catbox.workbench', versionCode: window.__ver, versionName: '2026.12.22', canInstall: true } });
+          if (m === 'update.state') return JSON.stringify({ ok: true, data: window.__state });
+          if (m === 'update.install') {
+            window.__calls.push({ url: j.url, sha: j.sha256, k });
+            window.__state = { state: 'downloading', progress: 60, error: '', canInstall: true };
+            window.dispatchEvent(new Event('catbox-update'));
+            return JSON.stringify({ ok: true, data: true });
+          }
+          if (m === 'update.allowInstall') return JSON.stringify({ ok: true, data: true });
+          return JSON.stringify({ ok: false, error: 'unknown' });
         },
-        allowInstall: () => {},
       };
     });
     await page.goto(`${base}/?lang=zh`);

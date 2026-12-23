@@ -120,7 +120,8 @@ test('资源列表：默认含本机主浏览器 chrome，adb 连着的手机按
   ]);
   const res = await lockResources({ home: '/nonexistent-catbox-home', adb: async () => out });
   assert.deepEqual(res[0], { name: 'chrome', label: '主浏览器', note: 'Chrome', kind: 'browser' });
-  assert.equal(res.length, 3);
+  assert.deepEqual(res[1], { name: 'screen', label: '电脑屏幕', note: '键鼠与前台窗口', kind: 'screen' });
+  assert.equal(res.length, 4);
 });
 
 test('多资源锁防死锁：全有或全无（申请不到全不锁），并发交叉顺序不死锁，放锁整票释放', async () => {

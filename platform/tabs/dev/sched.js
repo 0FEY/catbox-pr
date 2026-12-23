@@ -7,6 +7,7 @@ const T = s => (window.catboxT ? window.catboxT(s) : s);
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 const pad2 = n => String(n).padStart(2, '0');
 export function whenText(w) {
+  if (String(w || '').trim().toLowerCase() === 'nightly') return '每天半夜（顺序）';
   let m;
   if ((m = w.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/))) return `${+m[2]}月${+m[3]}日 ${m[4]}:${m[5]} 一次`;
   if ((m = w.match(/^(\d+) (\d+) \* \* \*$/))) return `每天 ${pad2(m[2])}:${pad2(m[1])}`;
@@ -95,7 +96,7 @@ export function mountSched(host, id) {
     const back = el('button', 'btn', '撤销'); back.type = 'button';
     back.onclick = async () => {
       back.disabled = true; oops = '';
-      try { await post('/api/schedules/save', { owner: t.owner, task: { id: t.id, name: t.name, when: t.when, prompt: t.prompt, command: t.command, until: t.until, off: t.off, at: gone.get(key)?.at } }); gone.delete(key); }
+      try { await post('/api/schedules/save', { owner: t.owner, task: { id: t.id, name: t.name, when: t.when, ...(t.order != null ? { order: t.order } : {}), prompt: t.prompt, command: t.command, until: t.until, off: t.off, at: gone.get(key)?.at } }); gone.delete(key); }
       catch (err) { oops = T(err.message); }
       await draw();
     };
@@ -110,7 +111,7 @@ export function mountSched(host, id) {
     b.translate = false;
     const owner = t.owner !== id && t.owner !== g ? el('span', '', t.ownerName) : null;
     if (owner) { owner.translate = false; meta.append(owner); }
-    const bits = [t.ok ? whenText(t.when) : '时间写得不对', t.off ? '暂停了' : '', t.running ? `${t.prompt ? '正在对话里做' : '正在跑'}（${atText(t.runAt)} 开始）` : t.next ? `下次 ${atText(t.next)}` : !t.off ? '不再跑了' : '', t.last && !t.running ? `上次 ${atText(t.last.at)}` : ''];
+    const bits = [t.ok ? whenText(t.when) : '时间写得不对', t.off ? '暂停了' : '', t.running ? `${t.prompt ? '正在对话里做' : '正在跑'}（${atText(t.runAt)} 开始）` : t.queued ? '排队中' : t.next ? `下次 ${atText(t.next)}` : !t.off ? '不再跑了' : '', t.last && !t.running ? `上次 ${atText(t.last.at)}` : ''];
     for (const x of bits.filter(Boolean)) meta.append(el('span', '', x));
     what.append(b, meta);
     if (t.last?.summary && !t.running) { const s = el('p', `sum${/^⚠️/.test(t.last.summary) ? ' warn' : ''}`, T(t.last.summary)); s.translate = false; what.append(s); }

@@ -16,9 +16,16 @@ test('装手机 App：装上、要配对码、带进 App；没手机、没允许
   await writeFile(adb, `#!${process.execPath}\nconst fs=require('fs');fs.appendFileSync(${JSON.stringify(log)},JSON.stringify(process.argv.slice(2))+'\\n');\nconst a=process.argv.slice(2);\nif(a[0]==='devices'){process.stdout.write('List of devices attached\\n'+fs.readFileSync(${JSON.stringify(state)},'utf8'));}\nelse if(a.includes('install')){process.stdout.write('Performing Streamed Install\\nSuccess\\n');}\n`);
   await chmod(adb, 0o755);
   await writeFile(path.join(top, 'CatBox.apk'), 'apk');
-  const server = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ links: ['https://mac.x.ts.net:4502/p/abc'], pin: 'f'.repeat(64), name: "Lee's Mac; rm -rf" })); });
+  const server = http.createServer((req, res) => {
+    if (req.url !== '/api/devices/pair') { res.writeHead(404); res.end(); return; }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ links: ['https://mac.x.ts.net:4502/p/abc'], pin: 'f'.repeat(64), name: "Lee's Mac; rm -rf" }));
+  });
   await new Promise(r => server.listen(0, '127.0.0.1', r));
-  const go = () => new Promise(r => execFile(process.execPath, [script, '--apk', path.join(top, 'CatBox.apk')], { env: { ...process.env, CATBOX_ADB: adb, CATBOX_HOME: top, CATBOX_PORT: String(server.address().port) } }, (err, out, errOut) => r({ code: err?.code ?? 0, out: out + errOut })));
+  const cleanEnv = { ...process.env, CATBOX_ADB: adb, CATBOX_HOME: top, CATBOX_PORT: String(server.address().port) };
+  delete cleanEnv.CATBOX_API;
+  delete cleanEnv.CATBOX_LOCK_API;
+  const go = () => new Promise(r => execFile(process.execPath, [script, '--apk', path.join(top, 'CatBox.apk')], { env: cleanEnv }, (err, out, errOut) => r({ code: err?.code ?? 0, out: out + errOut })));
   try {
     await writeFile(state, '');
     let r = await go();
@@ -36,4 +43,15 @@ test('装手机 App：装上、要配对码、带进 App；没手机、没允许
     assert.deepEqual(start.slice(-9), ['--es', 'links', 'https://mac.x.ts.net:4502/p/abc', '--es', 'pin', 'f'.repeat(64), '--es', 'name', "'Lees Mac rm -rf'"], '带上电脑名：手机上的 shell 会再拆一遍参数，只留字母数字空格、套单引号');
     assert.ok(start.includes('https://mac.x.ts.net:4502/p/abc'));
   } finally { server.close(); await rm(top, { recursive: true, force: true }); }
+});
+
+test('withLock：对端返回的 200 JSON 既无 ok 也无 ticket（非锁服务）时直接放行，不陷入死循环', async () => {
+  const { withLock } = await import('../lib/lock-client.mjs');
+  let calls = 0;
+  const ran = await withLock('adb:demo', '装机', () => 'done', {
+    api: 'http://127.0.0.1:1',
+    fetchImpl: async () => { calls++; return { ok: true, status: 200, json: async () => ({ links: [] }) }; },
+  });
+  assert.equal(ran, 'done');
+  assert.equal(calls, 1);
 });

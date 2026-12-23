@@ -17,6 +17,7 @@ import { alive, killTree, notify as osNotify, shellArgv, spawnCommand, startedAt
 import { sameProc } from './proc-id.mjs';
 
 const KEEP_LOGS = 30, KEEP_HISTORY = 20, LATE = 12 * 3600e3, LONGEST = 90 * 60e3, LOG_MAX = 100 * 1024 ** 2;
+const NIGHTLY_CRON = '0 3 * * *';
 const ONCE = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/;
 
 // cron 一段：* */n a-b a-b/n 和逗号列表
@@ -33,7 +34,12 @@ function field(text, lo, hi) {
   return out;
 }
 export function parseWhen(when) {
-  const s = String(when || '').trim(), once = s.match(ONCE);
+  const s = String(when || '').trim();
+  if (s.toLowerCase() === 'nightly') {
+    const base = parseWhen(NIGHTLY_CRON);
+    return base ? { ...base, nightly: true } : null;
+  }
+  const once = s.match(ONCE);
   // 不存在的日子、时刻（13 月、2 月 30 号、25 点）不收，免得 Date 往后进位变成别的时间
   if (once) { const d = new Date(+once[1], once[2] - 1, +once[3], +once[4], +once[5]); return d.getFullYear() === +once[1] && d.getMonth() === once[2] - 1 && d.getDate() === +once[3] && d.getHours() === +once[4] && d.getMinutes() === +once[5] ? { once: d.getTime() } : null; }
   const f = s.split(/\s+/);
@@ -159,11 +165,12 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
     // 跑完了的先收进记录（试用版不按时跑，也靠这里收）
     await check();
     const st = (await readJson(stateFile, {})) || {}, out = [];
+    const nightlyQueue = new Set(Array.isArray(st.__nightly?.queue) ? st.__nightly.queue : []);
     for (const n of await scope(id)) {
       if (n.missing) continue;
       for (const t of await tasksOf(n)) {
-        const s = st[keyOf(n.id, t.id)] || {};
-        out.push({ owner: n.id, ownerName: n.name, id: t.id, name: t.name || t.id, when: t.when, prompt: t.prompt || '', command: t.command || '', until: t.until || '', off: !!t.off, ok: !!parseWhen(t.when), next: t.off || pastUntil(t.until, now()) ? 0 : s.next || nextAfter(t.when, now()), running: !!s.run, runAt: s.run?.at || 0, last: s.history?.[0] || null });
+        const key = keyOf(n.id, t.id), s = st[key] || {}, parsed = parseWhen(t.when);
+        out.push({ owner: n.id, ownerName: n.name, id: t.id, name: t.name || t.id, when: t.when, ...(Number.isFinite(Number(t.order)) ? { order: Number(t.order) } : {}), nightly: !!parsed?.nightly, queued: !s.run && nightlyQueue.has(key), prompt: t.prompt || '', command: t.command || '', until: t.until || '', off: !!t.off, ok: !!parsed, next: t.off || pastUntil(t.until, now()) ? 0 : s.next || nextAfter(t.when, now()), running: !!s.run, runAt: s.run?.at || 0, last: s.history?.[0] || null });
       }
     }
     return out;
@@ -195,7 +202,8 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
     const asked = typeof task.id === 'string' && /^(?!\.+$)[\w.-]{1,80}$/.test(task.id) ? task.id : '';
     let id = had?.id || asked || slug(name).toLowerCase() || 'task';
     if (!had && !asked) for (let i = 2; list.some(x => x.id === id); i++) id = `${slug(name).toLowerCase() || 'task'}-${i}`;
-    const row = { id, name, when, ...(prompt ? { prompt } : { command }), ...(until ? { until } : {}), ...(task.off ? { off: true } : {}) };
+    const order = task.order != null && task.order !== '' && Number.isFinite(Number(task.order)) ? Number(task.order) : null;
+    const row = { id, name, when, ...(order != null ? { order } : {}), ...(prompt ? { prompt } : { command }), ...(until ? { until } : {}), ...(task.off ? { off: true } : {}) };
     const at = Number.isInteger(task.at) ? Math.max(0, Math.min(task.at, list.length)) : list.length;
     await writeTasks(n, had ? list.map(x => (x.id === id ? row : x)) : [...list.slice(0, at), row, ...list.slice(at)]);
     // 改了时间、恢复了：下次从现在算
@@ -206,7 +214,15 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
     const { n, t } = await find(owner, id);
     await stop(owner, id).catch(() => {});
     await writeTasks(n, (await tasksToWrite(n)).filter(x => x.id !== id));
-    await change(st => { delete st[keyOf(owner, id)]; });
+    await change(st => {
+      const key = keyOf(owner, id);
+      delete st[key];
+      if (st.__nightly) {
+        if (st.__nightly.active === key) st.__nightly.active = '';
+        if (Array.isArray(st.__nightly.queue)) st.__nightly.queue = st.__nightly.queue.filter(k => k !== key);
+        if (!st.__nightly.active && !st.__nightly.queue?.length) delete st.__nightly;
+      }
+    });
     await rm(dirOf(keyOf(owner, id)), { recursive: true, force: true });
   }
   const toggle = tasksLine(async (owner, id, off) => {
@@ -303,11 +319,64 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
     await check();
   }
 
+  // 半夜顺序队列：全平台同一时间只跑一个 nightly 任务，跑完/失败/超时立刻推进下一个，不撞车也不卡死
+  let pumping = false;
+  async function pumpNightly() {
+    if (pumping) return;
+    pumping = true;
+    try {
+      while (true) {
+        let picked = null;
+        await change(st => {
+          const nq = st.__nightly;
+          if (!nq) return;
+          if (nq.active && st[nq.active]?.run) return;
+          nq.active = '';
+          const q = Array.isArray(nq.queue) ? nq.queue : [];
+          while (q.length) {
+            const key = q.shift();
+            if (st[key]?.run) continue;
+            nq.active = key;
+            picked = key;
+            break;
+          }
+          if (!nq.active && !q.length) delete st.__nightly;
+        }, { emit: false });
+        if (!picked) break;
+        const slash = picked.indexOf('/'), owner = picked.slice(0, slash), id = picked.slice(slash + 1);
+        let skip = false;
+        try {
+          const { t } = await find(owner, id);
+          if (t.off || pastUntil(t.until, now())) skip = true;
+        } catch { skip = true; }
+        if (skip) {
+          await change(st => { if (st.__nightly?.active === picked) st.__nightly.active = ''; if (st.__nightly && !st.__nightly.active && !st.__nightly.queue?.length) delete st.__nightly; }, { emit: false });
+          continue;
+        }
+        let okStarted = false;
+        try {
+          const res = await start(owner, id, { timer: true });
+          okStarted = !!(res?.started || res?.running);
+        } catch (e) {
+          console.error(`半夜队列任务 ${owner}/${id} 起不来：${e.message}`);
+          const n = await tree.find(owner).catch(() => null), t = n && (await tasksOf(n)).find(x => x.id === id);
+          await record(picked, { at: now(), end: now(), ok: false, summary: '起不来' }).catch(() => {});
+          await report(n || { id: owner, name: owner }, t || { id }, '起不来（原因在平台日志里）').catch(() => {});
+        }
+        if (okStarted) { onChange?.(); break; }
+        await change(st => { if (st.__nightly?.active === picked) st.__nightly.active = ''; if (st.__nightly && !st.__nightly.active && !st.__nightly.queue?.length) delete st.__nightly; }, { emit: false });
+      }
+    } finally {
+      pumping = false;
+    }
+  }
+
   // 正在跑的跑完了没有：跑完的记一笔，要提醒的发通知；太久的收掉
-  async function check() {
+  async function check({ pump = true } = {}) {
     const done = [];
     await change(async st => {
       for (const [key, s] of Object.entries(st)) {
+        if (key.startsWith('__')) continue;
         const r = s.run;
         if (!r) continue;
         if (r.talk) {
@@ -350,6 +419,7 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
       const [owner, id] = d.key.split('/'), n = await tree.find(owner).catch(() => null), t = n && (await tasksOf(n)).find(x => x.id === id);
       notify(`${n?.name || owner} · ${t?.name || id}`, d.summary.replace(/^⚠️\s*/, ''));
     }
+    if (pump && done.length) await pumpNightly();
     return done;
   }
 
@@ -357,8 +427,8 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
   // seen：上一圈各对话定时任务的样子；Agent 或用户直接改了 schedules.json（不经接口）时，下一圈发现不一样就发事件，开着的页跟着更新
   let seen = null;
   async function tick() {
-    await check();
-    const due = [], now_ = [];
+    await check({ pump: false });
+    const due = [], nightlyDue = [], now_ = [];
     for (const n of await tree.nodes()) {
       if (n.missing) continue;
       const tasks = await tasksOf(n);
@@ -369,10 +439,24 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
           if (!c || t.off || pastUntil(t.until, now())) { s.next = 0; s.when = ''; continue; }
           if (s.when !== t.when || !s.next) { s.when = t.when; s.next = nextAfter(c, now()); continue; }
           if (now() < s.next) continue;
-          if (now() - s.next <= LATE && !s.run) due.push([n.id, t.id]);
+          if (now() - s.next <= LATE && !s.run) {
+            if (c.nightly) nightlyDue.push({ owner: n.id, id: t.id, key, order: Number.isFinite(Number(t.order)) ? Number(t.order) : 100 });
+            else due.push([n.id, t.id]);
+          }
           s.next = nextAfter(c, now());
         }
       }, { emit: false });
+    }
+    if (nightlyDue.length) {
+      nightlyDue.sort((a, b) => (a.order - b.order) || a.key.localeCompare(b.key));
+      await change(st => {
+        const nq = (st.__nightly ||= { active: '', queue: [] });
+        if (!Array.isArray(nq.queue)) nq.queue = [];
+        for (const item of nightlyDue) {
+          if (nq.active === item.key || nq.queue.includes(item.key)) continue;
+          nq.queue.push(item.key);
+        }
+      });
     }
     const sig = JSON.stringify(now_);
     if (seen !== null && sig !== seen) onChange?.();
@@ -383,7 +467,8 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
       await record(keyOf(owner, id), { at: now(), end: now(), ok: false, summary: '起不来' }).catch(() => {});
       await report(n || { id: owner, name: owner }, t || { id }, '起不来（原因在平台日志里）').catch(() => {});
     });
-    return due;
+    await pumpNightly();
+    return [...due, ...nightlyDue.map(x => [x.owner, x.id])];
   }
 
   // 一次的记录：输出和交给 Agent 的提示
