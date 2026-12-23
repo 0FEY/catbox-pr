@@ -115,5 +115,7 @@ test('静态守卫：review-tests 监听、templateDir、os.homedir 脱敏、ses
   const snapSrc = await readFile(path.join(plat, 'bin/snapshot.mjs'), 'utf8');
   assert.match(snapSrc, /if \(!listed\.length\)/, 'snapshot drill 防止空列表 0===0 假阳性');
   const schedSrc = await readFile(path.join(plat, 'core/schedules.mjs'), 'utf8');
-  assert.match(schedSrc, /ERRORLEVEL/, 'schedules 兼容 Windows cmd.exe');
+  assert.match(schedSrc, /withExitCode/, 'schedules 使用跨平台 withExitCode');
+  const osSrc = await readFile(path.join(plat, 'lib/os.mjs'), 'utf8');
+  assert.match(osSrc, /ERRORLEVEL/, 'withExitCode 兼容 Windows cmd.exe');
 });

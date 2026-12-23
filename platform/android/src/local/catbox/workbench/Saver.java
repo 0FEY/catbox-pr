@@ -4,6 +4,7 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.net.Uri;
+import android.net.http.X509TrustManagerExtensions;
 import android.os.Environment;
 import android.provider.MediaStore;
 import android.util.Base64;
@@ -128,11 +129,14 @@ final class Saver {
     X509TrustManager sys = null;
     for (TrustManager m : f.getTrustManagers()) if (m instanceof X509TrustManager) sys = (X509TrustManager) m;
     final X509TrustManager base = sys;
+    // 网络安全配置分了域名（本机回环单独放行 http），系统就只收带主机名的校验，不带的一律抛错：正规证书（Tailscale 这类）也会被拒
+    final X509TrustManagerExtensions byHost = new X509TrustManagerExtensions(sys);
+    final String host = c.getURL().getHost();
     final boolean[] byPin = { false };
     X509TrustManager tm = new X509TrustManager() {
       @Override public void checkClientTrusted(X509Certificate[] chain, String auth) throws java.security.cert.CertificateException { base.checkClientTrusted(chain, auth); }
       @Override public void checkServerTrusted(X509Certificate[] chain, String auth) throws java.security.cert.CertificateException {
-        try { base.checkServerTrusted(chain, auth); }
+        try { byHost.checkServerTrusted(chain, auth, host); }
         catch (java.security.cert.CertificateException e) {
           if (chain == null || chain.length == 0 || !pin.equalsIgnoreCase(sha256(chain[0]))) throw e;
           byPin[0] = true;
@@ -144,7 +148,7 @@ final class Saver {
     ssl.init(null, new TrustManager[] { tm }, null);
     c.setSSLSocketFactory(ssl.getSocketFactory());
     final HostnameVerifier sysHost = HttpsURLConnection.getDefaultHostnameVerifier();
-    c.setHostnameVerifier((host, session) -> byPin[0] || sysHost.verify(host, session));
+    c.setHostnameVerifier((name, session) -> byPin[0] || sysHost.verify(name, session));
   }
 
   static String sha256(X509Certificate cert) {

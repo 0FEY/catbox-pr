@@ -164,9 +164,29 @@ export function prepareClone(dir, version) {
   return { push: head !== remote, online, conflicts: [] };
 }
 
+// 要推的提交里有跟线上合出来的、合完的这份还没测过：回要测的提交，不用测回 ''。tested 是上次测过、全过的合并后提交
+export function untestedMerge(dir, tested = '') {
+  const g = (...a) => { try { return execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return ''; } };
+  const head = g('rev-parse', 'HEAD');
+  return head !== tested && g('rev-list', '--merges', 'origin/main..HEAD') ? head : '';
+}
+
 // 复查没过时打出来的部分：从第一套挂了的（✖ 开头）往后全打，跳过的条目不打；没有这样的行才只打最后 15 行。只打尾巴会把挂了的那套切掉
 export function failedPart(text) {
   const lines = String(text || '').split('\n');
   const at = lines.findIndex(l => /^✖ /.test(l));
   return (at < 0 ? lines.slice(-15) : lines.slice(at).filter(l => !/^\s+跳过：/.test(l))).join('\n');
+}
+
+// 推完从 GitHub 全新克隆的文件完整性校验：对照本机导出克隆 HEAD，确保没漏推、没多出，且 README.md / LICENSE 齐全
+export function verifyCloneFiles(localDir, remoteDir) {
+  const list = dir => {
+    const out = execFileSync('git', ['-C', dir, 'ls-tree', '-r', '--name-only', '-z', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 << 20, windowsHide: true });
+    return new Set(out.split('\0').filter(Boolean));
+  };
+  const local = list(localDir), remote = list(remoteDir);
+  const missing = [...local].filter(f => !remote.has(f)).sort();
+  const extra = [...remote].filter(f => !local.has(f)).sort();
+  const missingKey = ['README.md', 'LICENSE'].filter(f => !remote.has(f) || !existsSync(path.join(remoteDir, f)));
+  return { ok: !missing.length && !extra.length && !missingKey.length, missing, extra, missingKey, count: remote.size };
 }

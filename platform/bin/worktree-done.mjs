@@ -8,15 +8,15 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { alive, ancestors, cwdMap, listeners, processRows, shellArgv } from '../lib/os.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { alive, ancestors, cwdMap, processRows, shellArgv } from '../lib/os.mjs';
 import { codeStamp, recordTestRun, testHome } from '../core/dev.mjs';
-import { COMMIT_GOAL_MS, COMMIT_LIMIT_MS, calmMedian, consumePendingRun, findPendingRun, patchStamp, templateTests } from '../core/test-plan.mjs';
+import { COMMIT_GOAL_MS, COMMIT_LIMIT_MS, calmMedian, consumePendingRun, findPendingRun, patchStamp, platformTouched, templateTests } from '../core/test-plan.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const main = (() => { try { return realpathSync(path.resolve(root, execFileSync('git', ['-C', root, 'rev-parse', '--git-common-dir'], { encoding: 'utf8' }).trim(), '..')); } catch { return root; } })();
 const [name, ...flags] = process.argv.slice(2);
-if (!name || name.startsWith('-')) { console.error('用法：worktree-done.mjs <名> [--no-merge] [--no-test]'); process.exit(2); }
+if (!name || name.startsWith('-') || /[\\/]|^\.\.?$/.test(name) || name.includes('..')) { console.error('用法：worktree-done.mjs <名> [--no-merge] [--no-test]'); process.exit(2); }
 const wt = path.join(main, '.worktrees', name);
 if (!existsSync(wt)) { console.error(`没有这个工作树：${wt}`); process.exit(1); }
 const git = (...a) => execFileSync('git', ['-C', main, '-c', 'core.quotePath=false', ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -48,7 +48,7 @@ if (merge) {
     testHomeDir = home;
     const lastRuns = file => { try { return JSON.parse(readFileSync(path.join(home, file), 'utf8')).runs || []; } catch { return []; } };
     const areas = [];
-    if (touched.some(f => f.startsWith('platform/'))) areas.push({ label: '平台', dir: wplat, file: 'dev-tests.json', args: ['bin/test.mjs'] });
+    if (platformTouched(touched)) areas.push({ label: '平台', dir: wplat, file: 'dev-tests.json', args: ['bin/test.mjs'] });
     for (const t of templateTests(wt)) if (touched.some(f => f.startsWith(`templates/${t.template}/`))) areas.push({ label: `模板「${t.name}」`, dir: t.dir, file: t.file, args: ['bin/test.mjs', '--template', t.template] });
     for (const a of areas) {
       const stamp = codeStamp(a.dir);
@@ -66,6 +66,16 @@ if (merge) {
       if (done?.ok && !recorded?.ok) toPromote.push({ file: a.file, dir: a.dir, entry: done, oldStamp: done.stamp, patch });
       const median = a.label === '平台' ? calmMedian(done && !recorded ? [done, ...lastRuns(a.file)] : lastRuns(a.file)) : null;
       if (median > COMMIT_LIMIT_MS) console.log(`⚠️ 平台提交档核心那批最近不忙时的中位数 ${Math.round(median / 1000)} 秒，超过 ${COMMIT_LIMIT_MS / 1000} 秒：合完照规范优化到 ${COMMIT_GOAL_MS / 1000} 秒以下`);
+    }
+    // 新增或改到了模板里只在推送档才跑的测试文件：合并前先跑过它，不等到推送才发现挂了
+    for (const t of templateTests(wt)) {
+      const extra = touched
+        .filter(f => f.startsWith(`templates/${t.template}/`) && /\.test\.m?js$/.test(f) && existsSync(path.join(wt, f)))
+        .filter(f => !t.command.includes(path.basename(f)));
+      if (!extra.length) continue;
+      console.log(`模板「${t.name}」改动了推送档测试，合回前先跑：${extra.map(f => path.basename(f)).join('、')}`);
+      const r = spawnSync(process.execPath, ['--test', ...extra.map(f => path.join(wt, f))], { cwd: t.cwd, stdio: 'inherit' });
+      if (r.status !== 0) { console.error(`模板「${t.name}」的推送档测试没过：先修好再合回（什么都没合、没删）`); process.exit(1); }
     }
   }
   const ffMerge = head => { git('merge', '--ff-only', head); console.log(`合回 main：${git('log', '--oneline', '-1')}`); };
@@ -89,23 +99,21 @@ if (merge) {
   for (const p of toPromote) {
     const dest = path.join(testHomeDir, p.file);
     mkdirSync(path.dirname(dest), { recursive: true });
-    const finalEntry = { ...p.entry, stamp: codeStamp(p.dir) || p.entry.stamp };
+    // 记的是真测过的那份的指纹：自动 rebase 后跟 main 上别人的改动凑在一起的那份没测过，推送档对不上指纹会补跑一次
+    const finalEntry = { ...p.entry };
     delete finalEntry.patch;
     await recordTestRun(dest, finalEntry).catch(() => {});
     consumePendingRun(testHomeDir, p.file, p.oldStamp, p.patch);
   }
 }
 
-// 2. 这份工作树起的试用版：4510/4511 上在听的进程在工作树里，就用它自己的脚本停（连同外壳）
-const rows = await processRows();
-const listen = await listeners();
-const stagingPids = [4510, 4511].flatMap(p => listen.get(p) || []);
-const cwd0 = await cwdMap(stagingPids);
-if (stagingPids.some(p => inside(cwd0.get(p)) || inside(rows.find(r => r.pid === p)?.cmd.split(/\s+/)[1] || ''))) {
-  // 停试用版的脚本是 sh：mac/Linux 用系统 shell，Windows 用 Git bash；只有 cmd 的跑不了，交给下面按目录兜底
-  const [sh] = shellArgv({ login: false });
-  if (!/cmd(\.exe)?$/i.test(sh)) try { execFileSync(sh, [path.join(wt, 'platform', 'scripts', 'staging.sh'), 'stop'], { stdio: 'inherit' }); } catch { /* 下面按目录兜底 */ }
+// 2. 这份工作树起的试用版（bin/staging.mjs，各用各的端口）：起着就用它自己的脚本停，连临时数据一起删；Mac 上经 staging.sh，外壳也停
+const staging = path.join(wt, 'platform', 'bin', 'staging.mjs');
+if (existsSync(staging) && spawnSync(process.execPath, [staging, 'info'], { stdio: 'ignore', windowsHide: true }).status === 0) {
+  const [sh] = shellArgv({ login: false }), zsh = /zsh$/.test(sh);
+  spawnSync(zsh ? sh : process.execPath, [zsh ? path.join(wt, 'platform', 'scripts', 'staging.sh') : staging, 'stop'], { stdio: 'inherit', windowsHide: true });   // 没停成的下面按目录兜底
 }
+const rows = await processRows();
 
 // 3. 还在工作树里的进程（工作目录或命令行在里面）：自己和一路上级（跑这个脚本的 shell）不算
 const self = new Set([process.pid, ...ancestors(rows, process.pid)]);
@@ -126,3 +134,11 @@ if (hit.length) {
 try { git('worktree', 'remove', wt); console.log(`删了工作树 ${path.relative(main, wt)}`); }
 catch (e) { console.error(`工作树删不掉（多半有没提交的改动）：${String(e.stderr || e.message).trim()}`); process.exit(1); }
 if (merge) { try { git('branch', '-d', name); console.log(`删了分支 ${name}`); } catch (e) { console.error(`分支没删：${String(e.stderr || e.message).trim()}`); } }
+// 5. 若本次合回改了安卓源码且本机配了打包环境，顺手在本地打好最新正式 APK 供已配对手机更新
+if (merge && existsSync(path.join(main, 'platform', 'core', 'android-update.mjs'))) {
+  try {
+    const { createAndroidUpdate } = await import(pathToFileURL(path.join(main, 'platform', 'core', 'android-update.mjs')).href);
+    const r = await createAndroidUpdate({ selfDir: path.join(main, 'platform'), home: path.join(main, 'runtime') }).ensureBuilt();
+    if (r?.built) console.log(`已本地刷新安卓正式包（versionCode=${r.versionCode}）`);
+  } catch (e) { console.error(`本地刷新安卓正式包未完成：${e.message}`); }
+}

@@ -67,6 +67,7 @@ function stepLabel(node, text) {
   const m = /^(跑命令|看|改|写|找|读网页|搜|派子任务|用技能) ([\s\S]*)$/.exec(text);
   const what = Object.assign(document.createElement('span'), { textContent: m ? m[2] : text, translate: false });
   if (m) node.append(window.catboxLang === 'en' ? STEP_VERB[m[1]] : m[1], ' ');
+  else if (window.catboxT) what.textContent = window.catboxT(text);   // 整句是平台写的（「要更多权限」）
   node.append(what);
   return node;
 }
@@ -286,6 +287,8 @@ function view(it) {
   } else if (it.k === 'ask') askView(it, row);
   return row;
 }
+// 提问卡片上选了还没发的
+const askPicked = new Map();
 function askView(it, row) {
   if (it.done || !it.id) {
     row.classList.add('closed');
@@ -302,7 +305,9 @@ function askView(it, row) {
   if (it.kind === 'question') {
     row.classList.add('qask');
     const REC = /\s*[（(]\s*(?:推荐|recommended)\s*[)）]\s*/i;
-    const picks = it.questions.map(() => new Set()), own = it.questions.map(() => '');
+    // 选了一半的按提问编号记着：整页重画（换技能清单、翻历史）时照原样放回
+    if (!askPicked.has(it.id)) askPicked.set(it.id, { picks: it.questions.map(() => new Set()), own: it.questions.map(() => '') });
+    const { picks, own } = askPicked.get(it.id);
     const one = it.questions.length === 1 && !it.questions[0].multi;
     const answerOf = n => [...picks[n], ...(own[n].trim() ? [own[n].trim()] : [])];
     const go = el('button', 'qchip qsend', '发送'); go.type = 'button';
@@ -315,7 +320,7 @@ function askView(it, row) {
       const opts = el('div', 'qgroup');
       for (const o of qq.options) {
         const b = el('button', `qchip${REC.test(o.label) ? ' rec' : ''}`, o.label.replace(REC, '').trim());
-        b.type = 'button'; b.translate = false; b.setAttribute('aria-pressed', 'false');
+        b.type = 'button'; b.translate = false; b.setAttribute('aria-pressed', String(picks[n].has(o.label)));
         if (o.desc) b.title = o.desc;
         b.onclick = () => {
           if (one) return answer(it, { answers: [[o.label]] });
@@ -327,7 +332,7 @@ function askView(it, row) {
         };
         opts.append(b);
       }
-      const input = el('input', 'qown'); input.type = 'text'; input.placeholder = window.catboxT ? window.catboxT('其他') : '其他'; input.translate = false;
+      const input = el('input', 'qown'); input.type = 'text'; input.placeholder = window.catboxT ? window.catboxT('其他') : '其他'; input.translate = false; input.value = own[n];
       input.oninput = () => {
         own[n] = input.value;
         if (!qq.multi && input.value.trim()) { picks[n].clear(); for (const x of opts.querySelectorAll('.qchip')) x.setAttribute('aria-pressed', 'false'); }
@@ -369,6 +374,8 @@ async function answer(it, reply) {
   if (!r?.ok) {
     for (const b of ctrls) b.disabled = false;
     alert('没能发出去，请再试一次');
+  } else {
+    askPicked.delete(it.id);
   }
 }
 // 智能快捷回复：最后一条 AI 回复明确在问时才出可点的芯片，没有就不强行显示。回 [{ title, key, options: [{ label, send, rec }] }]：
@@ -783,7 +790,7 @@ function addPending(text, at) {
 function dropPending(p) { const i = pends.indexOf(p); if (i >= 0) pends.splice(i, 1); p.row.remove(); if (!pends.length) pendBox.remove(); }
 // 推回来一条「我」：对上的那句收掉
 // 外壳问：现在换成新版对话页会不会打断人（草稿存在设备上，重载不丢字）：在打字、有正在发的、在录音或在传附件时先不换
-window.catboxCanReload = () => !pends.length && !composing && !(rec && rec.state === 'recording') && !micBtn.dataset.wait && !attached.some(a => !a.file && !a.bad) && !(document.activeElement === text && document.hasFocus());
+window.catboxCanReload = () => !pends.length && !composing && !(rec && rec.state === 'recording') && !micBtn.dataset.wait && !attached.some(a => !a.file && !(a.bad && !a.src)) && !(document.activeElement === text && document.hasFocus());
 function settlePending(it) { const p = pends.find(x => sameSend(x.text, it?.text)); if (p) dropPending(p); }
 // 重画：同一段（第一条没变）往上翻开过的接着保留，换了一段就回到只画最后一截
 let shownFirst = 0;
@@ -799,6 +806,13 @@ function drawAll() {
   syncQuickReplies();
   log.scrollTop = syncWelcome() ? 0 : log.scrollHeight;
   fillUp();
+}
+// 内容没变、只是样子要跟着换（技能清单到了）：重画完停在原来看的地方
+let slashNames = '';
+function drawKeep() {
+  const top = log.scrollTop, end = log.scrollHeight - top - log.clientHeight < 40;
+  drawAll();
+  if (!end) log.scrollTop = top;
 }
 // 往上补手上还没画的那几条，停在原来看的那一条上
 function showMore() {
@@ -1046,6 +1060,8 @@ async function loadWaiting(retry = []) {
   const seq = ++bgSeq;
   const j = await fetch(`/api/chat/waiting?id=${encodeURIComponent(id)}`).then(r => (r.ok ? r.json() : null)).catch(() => null);
   if (seq !== bgSeq) return;
+  // 没读到（服务正在重启、断了一下）：留着原样，过一会儿再读，不当成后台没活
+  if (!j) { bgTimer = setTimeout(loadWaiting, 10000); return; }
   const list = Array.isArray(j?.items) ? j.items : [];
   box.replaceChildren();
   if (list.length) {
@@ -1390,15 +1406,21 @@ if (!phone && sayH > 0) grow();
 // 没发出去的话存在这台设备上（localStorage）：页面重新载入、App 关了再开、网络不好发了没回音，都放回输入框。
 // 送出时先留着（sent：送出的时间），服务器确认收到才删；重新载入后对话里已经有这句了（送出之后的「我」说的）就不再放回
 const draftKey = `catbox-draft:${params.get('id') ?? ''}`;
-const readDraft = () => { try { const j = JSON.parse(localStorage.getItem(draftKey) || 'null'); return j && typeof j.text === 'string' && j.text ? j : null; } catch { return null; } };
-const saveDraft = d => { try { if (d?.text) store(draftKey, JSON.stringify(d)); else localStorage.removeItem(draftKey); } catch { /* 存不了就算了 */ } };
-{ const d = readDraft(); if (d && !text.value) { text.value = d.text; grow(); } }
+// 草稿除了字，还带着传好没发的附件和选了的技能：页面换新版、被收掉再开都放回来
+const readDraft = () => { try { const j = JSON.parse(localStorage.getItem(draftKey) || 'null'); return j && typeof j.text === 'string' && (j.text || j.files?.length || j.skill) ? j : null; } catch { return null; } };
+let draftOn = false;   // 放回来之前不存，免得空的先盖掉
+const draftMore = () => { if (!draftOn) return {}; const files = attached.filter(a => a.file).map(a => ({ file: a.file, kind: a.kind, name: a.name })); const sk = ring && ring.list[ring.at]?.text === text.value && ring.list[ring.at]?.skill === skillPick ? ring.list.at(-1).skill : skillPick; return { ...(files.length ? { files } : {}), ...(sk ? { skill: sk } : {}) }; };
+const saveDraft = d => { try { const v = { text: '', at: Date.now(), ...d, ...draftMore() }; if (v.text || v.files || v.skill) store(draftKey, JSON.stringify(v)); else localStorage.removeItem(draftKey); } catch { /* 存不了就算了 */ } };
+const syncDraft = () => { if (!draftOn) return; const d = readDraft() || { text: '', at: Date.now() }; delete d.files; delete d.skill; saveDraft(d); };
+{ const d = readDraft(); if (d?.text && !text.value) { text.value = d.text; grow(); } }
 // 字没变（载入时也会来一次 input）：别冲掉「送出过」那个记号
-text.addEventListener('input', () => { if (readDraft()?.text !== text.value) saveDraft(text.value ? { text: text.value, at: Date.now() } : null); });
+// 翻着发过的话时，存的还是没发的那句（页面重开放回的是它）
+let ring = null;
+text.addEventListener('input', () => { const mine = flipping() ? ring.list.at(-1).text : text.value; if ((readDraft()?.text || '') !== mine) saveDraft(mine ? { text: mine, at: Date.now() } : null); });
 // 对话里出现了送出去的那句：草稿删掉，输入框里还是那句的也清掉（两台设备的钟差一点也认）
 function sawSent(it) {
   let d; try { d = readDraft(); } catch { return; }   // 页面开头先画历史时草稿这一段还没跑到
-  if (!d?.sent || !(Number(it.at) >= d.sent - 60e3) || !String(it.text || '').includes(d.text.trim())) return;
+  if (!d?.sent || !(Number(it.at) >= d.sent - 60e3) || !d.text.trim() || !String(it.text || '').includes(d.text.trim())) return;
   saveDraft(null);
   if (text.value === d.text) { text.value = ''; grow(); }
 }
@@ -1424,6 +1446,7 @@ function drawChip() {
   chip.hidden = !skillPick;
   if (skillPick) chip.append(skillTag(skillPick, () => { skillPick = ''; drawChip(); text.focus(); }));
   setPhase(phase);
+  syncDraft();
 }
 const slashQuery = () => { const m = /^\/([^\s/]*)$/.exec(text.value); return m ? m[1].toLowerCase() : null; };
 function slashMatches(qs) {
@@ -1503,6 +1526,7 @@ async function submit({ allowStop = false } = {}) {
   if (new Blob([text.value]).size > LONG_TEXT) { const t = text.value; text.value = ''; grow(); await upload([textFile(t)]); return submit({ allowStop }); }
   const said = text.value.trim(), held = attached.filter(a => a.file), skill = skillPick;
   if (attached.some(a => !a.file && !a.bad)) return;
+  if (attached.some(a => a.bad && !a.src)) { alert('有附件没传上去，先把它拿掉再发'); return; }
   if (attached.some(a => a.bad)) { void retryBad(); return; }
   if (!said && !held.length && !skill) { if (allowStop && (phase === 'run' || phase === 'ask')) void askStop(); return; }
   // 选了技能：/名字（Codex 是 $名字）排在话前面
@@ -1511,6 +1535,7 @@ async function submit({ allowStop = false } = {}) {
   const full = [lead, ...held.map(a => `（贴了${a.kind === 'image' ? '一张图' : a.kind === 'pdf' ? '一个 PDF' : '一个文件'}：${a.file}）`)].filter(Boolean).join('\n');
   const kept = attached;
   const sent = Date.now();
+  keepSaid(lead); ring = null;
   text.value = ''; attached = []; drawPics(); skillPick = ''; drawChip(); hideSlash(); saveDraft(said ? { text: said, at: sent, sent } : null);
   pinUntil = Date.now() + 2500;
   const pend = addPending(full, sent);
@@ -1526,6 +1551,8 @@ async function submit({ allowStop = false } = {}) {
     if (!skillPick && skill) skillPick = skill;
     drawChip();
     saveDraft(text.value.trim() ? { text: text.value, at: Date.now(), sent } : null);
+    // 电脑回了话说不行的，说出原因；没连上的（没回应）照旧只把话放回来
+    if (r) { const j = await r.json().catch(() => null); alert(j?.error || '没能发出去，请再试一次'); }
   }   // 没回音不等于没送到：留着记号，对话里真出现了这句再清
 }
 form.onsubmit = e => { e.preventDefault(); submit({ allowStop: true }); };
@@ -1543,6 +1570,63 @@ text.addEventListener('keydown', e => {
   if (composing && !e.isComposing && e.keyCode !== 229) composing = false;
   lastKey = { key: e.key, shift: e.shiftKey, at: Date.now() };
   if (e.key === 'Enter' && !e.shiftKey && !phone && !picking(e)) { e.preventDefault(); submit(); }
+});
+// ↑↓ 翻发过的话：↑ 往前、↓ 往回，到头接着转；没发的那句也在圈里。框里有好几行时箭头先照常挪光标，挪不动了（最上一行按 ↑、最下一行按 ↓）才翻。
+// 发过的 = 这段对话里「我」说的，加上这台设备记着的（清空对话后还翻得到）；平台代发的（执行待办、报错、跨对话、换模型接着做）不算：
+// 条目带 by: 'platform'（server.mjs 的 term）；从 Agent 自己的记录恢复出来的没有这个标记，按开头认
+const saidKey = `catbox-said:${params.get('id') ?? ''}`, SAID_ONE = 4000, SAID_ALL = 60000;
+const readSaid = () => { try { const a = JSON.parse(localStorage.getItem(saidKey) || '[]'); return (Array.isArray(a) ? a : []).map(x => (typeof x === 'string' ? { text: x, at: 0 } : x)).filter(x => typeof x?.text === 'string'); } catch { return []; } };
+// 只记最近的，太长的不记；存不下就算了，不去挤别段对话的离线记录
+const keepSaid = s => {
+  if (!s || s.length > SAID_ONE) return;
+  const list = [...readSaid().filter(x => x.text !== s), { text: s, at: Date.now() }].slice(-50);
+  while (list.length > 1 && list.reduce((n, x) => n + x.text.length, 0) > SAID_ALL) list.shift();
+  try { localStorage.setItem(saidKey, JSON.stringify(list)); } catch { /* 存不了就算了 */ }
+};
+const BY_PLATFORM = /^(?:【(?:执行待办|待议讨论|跨对话消息|推送远端|平台)|⚠️|（「[^」]+」那段对话打不开|对话服务已经按你刚才的命令重启好了|CatBox 刚才重启了|额度应该恢复了，接着|试一下额度恢复了没有|已换成 .+接着刚才没做完的事|.+额度用完了，换成 .+接着做|接着做。$|这是从上一个 Agent 交接过来的对话|这段对话中间交给别的 Agent 做了一段)/;
+// 每个 { text, skill }：带技能的拆成标签和正文，发的时候按现在的 Agent 重新拼
+const saidOf = s => { const head = skillHead(s); return head ? { text: head.rest, skill: head.name } : { text: s, skill: '' }; };
+const same = (a, b) => a.text === b.text && a.skill === b.skill;
+ring = null;   // { list, at, drafts }：list 最后面几个（drafts 个）是没发的，at 是现在显示哪个
+function flip(step) {
+  const now = { text: text.value, skill: skillPick };
+  if (!ring || !same(now, ring.list[ring.at])) {
+    const mine = items.filter(x => x?.k === 'me' && x.by !== 'platform').map(x => ({ text: String(x.text || '').replace(PASTED, '').trim(), at: Number(x.at) || 0 })).filter(x => !BY_PLATFORM.test(x.text));
+    // 翻出旧话改了几个字再翻：原来没发的那句还在圈里
+    const drafts = [...(ring ? ring.list.slice(-ring.drafts).slice(-3) : []), now].filter((d, i, all) => i === all.length - 1 || ((d.text.trim() || d.skill) && !all.slice(i + 1).some(x => same(x, d))));
+    const list = [];
+    for (const s of [...readSaid(), ...mine].sort((a, b) => a.at - b.at).reverse()) { const x = saidOf(s.text); if ((x.text || x.skill) && ![...list, ...drafts].some(y => same(x, y))) list.unshift(x); }   // 重复的只留最近那次
+    if (!list.length || step > 0) return false;   // 还没翻起来时 ↓ 不管
+    ring = { list: [...list, ...drafts], at: list.length + drafts.length - 1, drafts: drafts.length };
+  }
+  ring.at = (ring.at + step + ring.list.length) % ring.list.length;
+  const to = ring.list[ring.at];
+  text.value = to.text;
+  if (skillPick !== to.skill) { skillPick = to.skill; drawChip(); }
+  text.selectionStart = text.selectionEnd = text.value.length;
+  text.dispatchEvent(new Event('input'));
+  hideSlash();
+  text.scrollTop = text.scrollHeight;
+  return true;
+}
+// 正翻着、没动过
+const flipping = () => !!ring && same({ text: text.value, skill: skillPick }, ring.list[ring.at]);
+// 框里的字是不是只占一行（自动折行的也算多行）
+function oneLine() {
+  if (text.value.includes('\n')) return false;
+  const { height, minHeight } = text.style, cs = getComputedStyle(text), top = text.scrollTop;
+  text.style.minHeight = '0'; text.style.height = '0';
+  const h = text.scrollHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+  text.style.height = height; text.style.minHeight = minHeight; text.scrollTop = top;
+  return h < (parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.5) * 1.6;
+}
+text.addEventListener('keydown', e => {
+  if ((e.key !== 'ArrowUp' && e.key !== 'ArrowDown') || e.defaultPrevented || e.shiftKey || e.altKey || e.metaKey || e.ctrlKey || e.keyCode === 229 || picking(e)) return;
+  const step = e.key === 'ArrowUp' ? -1 : 1, a = text.selectionStart, b = text.selectionEnd, end = text.value.length;
+  // 正翻着、没动过：直接翻下一个；只有一行，或光标已经在最头上（↑）、最末尾（↓）：也直接翻
+  if (a === b && ((flipping() && a === end) || a === (step < 0 ? 0 : end) || oneLine())) { if (flip(step)) e.preventDefault(); return; }
+  // 好几行：先让光标自己走，走不动才翻（Mac 上走不动时会先跳到最头上或最末尾，再按一下就翻）
+  if (a === b) setTimeout(() => { if (text.selectionStart === a && text.selectionEnd === b && text.value.length === end) flip(step); });
 });
 // 回车没以 keydown 报上来、却要往框里换行：一样当送出（Shift+回车照样换行；手机上回车就是换行）
 text.addEventListener('beforeinput', e => {
@@ -1792,7 +1876,23 @@ function openPop(sel, btn) {
   const on = pop.querySelector('[aria-selected="true"]') || pop.querySelector('.item');
   on?.scrollIntoView({ block: 'nearest' }); if (!phone) on?.focus();
 }
+// 选模型弹窗里：能点的按钮、所在的那一栏；哪一项（栏里的第几个栏、写的什么），重画后认得出
+const popBtns = (box = pop) => [...box.querySelectorAll('button:not(:disabled)')].filter(b => b.offsetParent);
+const colOf = b => b?.closest('.mp-col, .mp-img-opts, .mp-acts');
+const optKey = b => `${[...pop.querySelectorAll('.mp-col, .mp-img-opts, .mp-acts')].indexOf(colOf(b))}|${b.querySelector('.mp-name')?.textContent || b.textContent}`;
 pop.addEventListener('keydown', e => {
+  if (popFor?.sel === 'dialog') {
+    const cur = document.activeElement, all = popBtns(), step = (list, d) => list[(list.indexOf(cur) + d + list.length) % list.length]?.focus();
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closePop(true); }
+    // Tab 在弹窗里循环；↑↓ 在本栏里走；←→ 到旁边一栏
+    else if (e.key === 'Tab') { e.preventDefault(); step(all, e.shiftKey ? -1 : 1); }
+    else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); step(popBtns(colOf(cur) || pop), e.key === 'ArrowDown' ? 1 : -1); }
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      const cols = [...pop.querySelectorAll('.mp-col')], i = cols.indexOf(colOf(cur)), to = cols[i + (e.key === 'ArrowRight' ? 1 : -1)];
+      if (i >= 0 && to) { e.preventDefault(); (to.querySelector('.mp-opt[aria-selected="true"]') || popBtns(to)[0])?.focus(); }
+    }
+    return;
+  }
   const items = [...pop.children], i = items.indexOf(document.activeElement);
   if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closePop(true); }
   else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus(); }
@@ -1980,7 +2080,10 @@ function openModelDialog(anchorBtn) {
     foot.append(acts);
 
     const head = phone ? [el('div', 'menu-grip')] : [];
+    // 重画以后焦点回到原来那一项（键盘操作时）
+    const at = pop.contains(document.activeElement) ? optKey(document.activeElement) : null;
     pop.replaceChildren(...head, mainCard, ...extra, foot);
+    if (at) (popBtns().find(b => optKey(b) === at) || popBtns()[0])?.focus();
   };
 
   dialogRender = render;
@@ -2009,6 +2112,7 @@ function openModelDialog(anchorBtn) {
   fitList();
   setTimeout(fitList, 400);
   popFor.btn?.setAttribute?.('aria-expanded', 'true');
+  if (!phone) (pop.querySelector('.mp-opt[aria-selected="true"]') || popBtns()[0])?.focus();
 }
 
 if (mModelBtn) {
@@ -2026,7 +2130,7 @@ window.addEventListener('message', e => {
   if (d?.catbox === 'active') { if (d.on) { syncActive(); void loadWaiting(); } else disconnect(); return; }
   if (d?.catbox === 'speech' && d.text) { insertAtCursor(String(d.text)); return; }
   if (d?.catbox === 'draft' && d.text) { fillDraft(String(d.text)); return; }
-  if (d?.catbox === 'slash' && Array.isArray(d.skills)) { slashSkills = d.skills.filter(x => x && typeof x.name === 'string').map(x => ({ name: x.name, description: String(x.description || ''), own: !!x.own })); if (slashEditing && document.activeElement === text) drawSlash(); if (items.some(x => x?.k === 'me')) drawAll(); return; }
+  if (d?.catbox === 'slash' && Array.isArray(d.skills)) { slashSkills = d.skills.filter(x => x && typeof x.name === 'string').map(x => ({ name: x.name, description: String(x.description || ''), own: !!x.own })); if (slashEditing && document.activeElement === text) drawSlash(); const names = JSON.stringify(slashSkills.map(x => x.name)); if (names !== slashNames) { slashNames = names; if (items.some(x => x?.k === 'me')) drawKeep(); } return; }
   if (d?.catbox === 'all-usage' && d.byAgent && typeof d.byAgent === 'object') { allUsageByAgent = freshBook(d.byAgent); allUsageLoaded = true; dialogRender?.(); return; }
   if (d?.catbox === 'usage' && tune && d.agent === tune.agent && d.model === tune.model && Array.isArray(d.windows)) { usageBy = d.byModel && typeof d.byModel === 'object' ? freshBook({ x: { byModel: d.byModel } }).x.byModel : {}; imageBy = d.imageBy && typeof d.imageBy === 'object' ? freshImgBook(d.imageBy) : {}; allUsageByAgent[d.agent] = { windows: freshWins(d.windows), byModel: usageBy, authNeeded: !!d.authNeeded }; drawUsage(d.windows, !!d.authNeeded); dialogRender?.(); return; }
   // 外壳换完了、现在的配置却没读到：放开按钮，留着手上的
@@ -2081,6 +2185,15 @@ function drawPics() {
   pics.hidden = !attached.length;
   form.toggleAttribute('data-pics', !!attached.length);
   grow();
+  syncDraft();
+}
+{
+  const d = readDraft();
+  if (Array.isArray(d?.files)) attached = d.files.filter(f => typeof f?.file === 'string' && f.file).map(f => ({ url: f.kind === 'image' ? `api/agent/image${q}&path=${encodeURIComponent(f.file)}` : '', kind: String(f.kind || 'file'), name: String(f.name || ''), file: f.file, bad: false }));
+  if (typeof d?.skill === 'string') skillPick = d.skill;
+  draftOn = true;
+  if (attached.length) drawPics();
+  if (skillPick) drawChip();
 }
 async function upload(files) {
   for (const f of files) {
@@ -2211,7 +2324,7 @@ function androidListen() {
   return false;
 }
 // 录好的交给电脑转成字。连不上电脑（离线、断网）：录音留着、「识别中」一直亮，连上了再转，说的话不丢
-let heldVoice = null, heldTimer = 0;
+let heldVoice = null, heldTimer = 0, voiceTries = 0;
 const voiceFlush = () => { if (sendAfterRec) { sendAfterRec = false; void submit(); } };
 async function transcribe(blob) {
   micBtn.dataset.wait = '1'; voiceBusy(true);
@@ -2220,16 +2333,20 @@ async function transcribe(blob) {
     // 转文字最多等 90 秒：服务卡住也不让麦克风一直灰着按不动
     const r = await post('api/voice', blob, blob.type || 'audio/webm', {}, { signal: AbortSignal.timeout(90000) });
     const j = await r.json().catch(() => ({}));
+    // 对话服务正在重启（502、503、504）：跟断网一样留着，过一会儿再转
+    if ([502, 503, 504].includes(r.status)) throw Object.assign(new Error('服务没起来'), { name: 'Later' });
+    voiceTries = 0;
     if (r.ok && j.text) insertAtCursor(j.text);
     else if (!r.ok || j.error) { sendAfterRec = false; alert(j.error || '语音识别失败'); }
   } catch (e) {
-    if (offline || e?.name === 'TypeError') {
+    // 断网的一直留着；服务没起来、等太久的再试几回还不行才放弃
+    if (offline || e?.name === 'TypeError' || (['Later', 'TimeoutError'].includes(e?.name) && ++voiceTries <= (e.name === 'Later' ? 12 : 1))) {
       held = true; heldVoice = blob;
       // 外壳没判成离线（一下子断了又好）：隔几秒自己再试
       if (!offline) { clearTimeout(heldTimer); heldTimer = setTimeout(retryVoice, 5000); }
       return;
     }
-    sendAfterRec = false; alert('语音识别失败');
+    voiceTries = 0; sendAfterRec = false; alert('语音识别失败');
   } finally { if (!held) { delete micBtn.dataset.wait; voiceBusy(false); voiceFlush(); } }
 }
 function retryVoice() { clearTimeout(heldTimer); const b = heldVoice; heldVoice = null; if (b) void transcribe(b); }

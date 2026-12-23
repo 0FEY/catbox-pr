@@ -41,5 +41,5 @@ Skills, guidelines, instructions and comments state current rules only: no case 
 
 ## 6. Development
 
-- Change code in a Git worktree, verify it on the staging instance (4510/4511), and merge back to `main` after the tests pass.
+- Change code in a Git worktree, verify it on the staging instance (`platform/bin/staging.mjs`), and merge back to `main` after the tests pass.
 - Background processes always start through `platform/bin/catbox-run.mjs`, are recorded under their chat, and are stopped when done.

@@ -40,5 +40,36 @@ test('手机：点开干完没看的对话，「列表」页签的黄点跟着�
     await page.waitForFunction(() => document.querySelector('.node[data-id="life.trip"]')?.getAttribute('aria-current') === 'true');
     assert.equal(await page.getAttribute('.node[data-id="life.trip"]', 'data-phase'), null, '那一行的点没了');
     assert.equal(await page.isHidden('#navbadge'), true, '页签上的黄点也跟着灭');
+    // 收起的上级替下级亮点：点开上级、上级自己在忙，点都还在，跟页签一致；下级看过了两处一起灭
+    let phase = 'done', busy = 'run';
+    await page.unroute('**/api/tree');
+    await page.route('**/api/tree', async r => {
+      const res = await r.fetch(), j = await res.json();
+      for (const n of j.nodes) { if (n.id === 'life.trip') Object.assign(n, { phase, doneAt: doneAt + 1000, seenAt: 0 }); if (n.id === 'life') n.phase = busy; }
+      await r.fulfill({ response: res, json: j });
+    });
+    await page.evaluate(() => { localStorage.clear(); });
+    await page.reload();
+    await page.waitForSelector('.node[data-id="life.trip"][data-phase="done"]', { state: 'attached' });
+    await page.click('#mtop [data-pane="left"]');
+    await page.tap('.node[data-id="life"] .caret');
+    const dot = () => page.$eval('.node[data-id="life"] .dot', e => getComputedStyle(e).backgroundColor !== 'rgba(0, 0, 0, 0)');
+    await page.waitForSelector('.node[data-id="life"][data-phase="run"]');
+    assert.equal(await dot(), true, '上级自己在忙，也看得出下面有没看的');
+    await page.tap('.node[data-id="life"] .name');
+    await page.waitForFunction(() => document.querySelector('.node[data-id="life"]')?.getAttribute('aria-current') === 'true');
+    assert.deepEqual([await dot(), await page.isHidden('#navbadge')], [true, false], '点开上级不算看过下级：两处都还亮');
+    // 开着在等回答的下级，收起上级再点走：点补上
+    phase = 'ask'; busy = '';
+    await page.reload();
+    await page.waitForSelector('.node[data-id="life"]', { state: 'attached' });
+    await page.click('#mtop [data-pane="left"]');
+    if (await page.getAttribute('.node[data-id="life"] .name', 'aria-expanded') === 'false') await page.tap('.node[data-id="life"] .caret');
+    await page.tap('.node[data-id="life.trip"] .name');
+    await page.click('#mtop [data-pane="left"]');
+    await page.tap('.node[data-id="life"] .caret');
+    await page.tap('#home');
+    await page.waitForFunction(() => document.getElementById('home').getAttribute('aria-current') === 'true');
+    assert.deepEqual([await page.$eval('.node[data-id="life"]', e => e.hasAttribute('data-under')), await page.isHidden('#navbadge')], [true, false]);
   } finally { await page.close(); box.server.close(); await rm(top, { recursive: true, force: true }); }
 });

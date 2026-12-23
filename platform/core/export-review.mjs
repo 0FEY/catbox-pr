@@ -63,3 +63,23 @@ export function realLeaks(list, publish) {
     return true;
   }).map(x => ({ file: String(x.File), line: x.StartLine, rule: x.RuleID }));
 }
+
+// 导出目录相对上次发布提交（HEAD）是否有改动：不是 Git 仓库、还没有 HEAD（首次导出）或工作区有变动都算有改动
+export function hasRepoChanges(dir) {
+  if (!existsSync(path.join(dir, '.git'))) return true;
+  try {
+    execFileSync('git', ['-C', dir, 'rev-parse', '--verify', '-q', 'HEAD'], { stdio: 'ignore', windowsHide: true });
+  } catch { return true; }
+  try {
+    const out = execFileSync('git', ['-C', dir, 'status', '--porcelain'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    return out.trim().length > 0;
+  } catch { return true; }
+}
+
+// 挑出需要跑自测的仓库：默认只测有改动的，all=true 时全测
+export function selectTestRepos(repos, dirOf, { all = false } = {}) {
+  if (all) return { changed: [...repos], skipped: [] };
+  const changed = [], skipped = [];
+  for (const r of repos) (hasRepoChanges(dirOf(r)) ? changed : skipped).push(r);
+  return { changed, skipped };
+}

@@ -1,7 +1,7 @@
 // 设置 › 连接 › 设备：配过对的手机、平板、别的电脑，和「连一台新的」配对面板。
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
-const post = (u, data = {}) => fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify(data) }).catch(e => { throw e instanceof TypeError ? new Error('没连上，稍后再试') : e; }).then(async r => { const j = await r.json().catch(() => null); return r.ok ? j : { ...(j && typeof j === 'object' ? j : {}), ok: false, error: j?.error || '没连上，稍后再试' }; });
+const post = (u, data = {}) => fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify(data) }).catch(e => { throw e instanceof TypeError ? new Error('没连上，稍后再试') : e; }).then(async r => { const j = await r.json().catch(() => null); if (!r.ok) throw new Error(j?.error || '没连上，稍后再试'); return j || {}; });
 
 let pairLinks = [], pairPin = '', pairDigits = '', pairAt = 0, pairTimer = 0, pairHelp = false;
 // 收起配对面板：点「收起」、配上了新设备或配对码 10 分钟过期
@@ -10,7 +10,7 @@ const closePair = () => { pairLinks = []; pairPin = ''; pairDigits = ''; pairAt 
 export async function drawDevices() {
   const box = $('devices'), acts = $('device-acts');
   if (!box) return;
-  const j = await fetch('/api/devices').then(r => r.json()).catch(() => null);
+  const j = await fetch('/api/devices').then(r => (r.ok ? r.json() : null)).catch(() => null);
   const list = j?.devices || [];
   if (pairAt && list.some(d => d.at >= pairAt)) closePair();
   const open = !!pairLinks.length;
@@ -26,7 +26,8 @@ export async function drawDevices() {
     else {
       try {
         const r = await post('/api/devices/pair', {});
-        pairLinks = r.links || [];
+        if (!r.links?.length) throw new Error('外面的口没开，连不了别的设备');
+        pairLinks = r.links;
         pairPin = r.pin || '';
         pairDigits = r.digits || '';
         pairAt = Date.now() - 5000;

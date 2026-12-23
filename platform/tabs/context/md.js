@@ -78,3 +78,27 @@ const make = (img = src => src, { github = false } = {}) => { const used = new M
 const plain = make();
 export const md = (src, img, opts) => (img || opts?.github ? make(img || (x => x), opts) : plain).parse(String(src || ''));
 export const inline = src => plain.parseInline(String(src || ''));
+
+// Markdown 里的链接、图片地址 → 本机绝对路径（相对的照这份文件所在的目录算）
+export function resolveRel(baseDir, href) {
+  if (!href) return '';
+  if (/^file:\/\//i.test(href)) {
+    const clean = href.replace(/^file:\/\//i, '').replace(/^\/([a-zA-Z]:\/)/, '$1');
+    try { return decodeURIComponent(clean); } catch { return clean; }
+  }
+  if (href.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(href)) return href;
+  const cut = href.indexOf('#'), hash = cut < 0 ? '' : href.slice(cut + 1);
+  // Markdown 里的相对路径常是编码过的（空格、中文）：先解开再拼，解不开的照原样
+  let rel = cut < 0 ? href : href.slice(0, cut);
+  try { rel = decodeURIComponent(rel); } catch { /* 原样 */ }
+  const normBase = String(baseDir || '').replace(/\\/g, '/');
+  const winDrive = /^([a-zA-Z]:)\/?(.*)$/.exec(normBase);
+  const prefix = winDrive ? `${winDrive[1]}/` : '/';
+  const parts = (winDrive ? winDrive[2] : normBase).split('/').filter(Boolean);
+  for (const seg of rel.replace(/\\/g, '/').split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') parts.pop();
+    else parts.push(seg);
+  }
+  return prefix + parts.join('/') + (hash ? `#${hash}` : '');
+}

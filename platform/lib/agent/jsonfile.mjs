@@ -23,7 +23,7 @@ export async function readJsonStrict(file, fallback, { check = null } = {}) {
 // 改名盖过去：Windows 上目标文件正被别的程序（杀毒、索引、另一个进程在读）短暂占着时会报 EPERM / EACCES / EBUSY，
 // 隔一会儿再试，最多等两秒左右；别的错和试完还不行的照样抛出去
 const BUSY = new Set(['EPERM', 'EACCES', 'EBUSY']);
-export async function renameRetry(from, to, { tries = 8, doRename = rename, wait = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
+export async function renameRetry(from, to, { tries = 12, doRename = rename, wait = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
   for (let i = 0; ; i++) {
     try { return await doRename(from, to); }
     catch (e) { if (!BUSY.has(e?.code) || i >= tries - 1) throw e; await wait(Math.min(500, 30 * 2 ** i)); }
@@ -31,7 +31,7 @@ export async function renameRetry(from, to, { tries = 8, doRename = rename, wait
 }
 
 const sleepSync = ms => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { const end = Date.now() + ms; while (Date.now() < end) { /* busy wait fallback */ } } };
-export function renameRetrySync(from, to, { tries = 8, doRename = renameSync, wait = sleepSync } = {}) {
+export function renameRetrySync(from, to, { tries = 12, doRename = renameSync, wait = sleepSync } = {}) {
   for (let i = 0; ; i++) {
     try { return doRename(from, to); }
     catch (e) { if (!BUSY.has(e?.code) || i >= tries - 1) throw e; wait(Math.min(500, 30 * 2 ** i)); }

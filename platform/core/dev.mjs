@@ -15,7 +15,7 @@ import { ARCHIVED, HISTORY } from './personal.mjs';
 import { runSnapshot } from './snapshot-run.mjs';
 import { historyOf, safeId } from '../lib/agent/archive.mjs';
 import { applyTarget, belongsToBackupRepo, targetFile, targetStatus } from './backup-target.mjs';
-import { EXPORT_REVIEW, listTests, readDurations, readLive, templateTests } from './test-plan.mjs';
+import { EXPORT_REVIEW, listTests, readDurations, readLive, templateTests, coverOf } from './test-plan.mjs';
 import { alive, shellDataDir, spawnShell } from '../lib/os.mjs';
 import { jsonFrom } from '../lib/agent/agents.mjs';
 import { matchDirectPick, normalizeOptions, normalizeThread, parseTriage } from '../tabs/dev/triage.js';
@@ -185,6 +185,16 @@ export function testHome(plat) {
   return homeDir(plat);
 }
 // 这份代码现在的样子（目录在 Git 里的内容指纹，没提交的改动也算进去）：测完记下，测试页拿它跟现在的比，看测过的是不是现在这份
+// 管到的几处（core/test-plan.mjs 的 coverOf）在一棵树里的样子 → 指纹
+const stampOf = lines => (lines ? createHash('sha256').update(lines).digest('hex').slice(0, 12) : '');
+// 某个提交里的这份代码的指纹：跟工作区的比，看测的是不是就是这个提交
+export function commitStamp(dir, ref) {
+  try {
+    const git = args => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 20000 }).trim();
+    const top = git(['rev-parse', '--show-toplevel']), rel = git(['rev-parse', '--show-prefix']).replace(/\/+$/, '');
+    return stampOf(git(['-C', top, 'ls-tree', ref, '--', ...coverOf(top, rel)]));
+  } catch { return ''; }
+}
 export function codeStamp(dir) {
   const idx = path.join(os.tmpdir(), `catbox-stamp-${process.pid}-${randomBytes(3).toString('hex')}`);
   try {
@@ -194,9 +204,9 @@ export function codeStamp(dir) {
     const rel = git(['rev-parse', '--show-prefix']).replace(/\/+$/, '');
     const env = { GIT_INDEX_FILE: idx };
     git(['-C', top, 'read-tree', 'HEAD'], env);
-    git(['-C', top, 'add', '-A', '--', rel || '.'], env);
-    const tree = git(['-C', top, 'write-tree'], env);
-    return (rel ? git(['-C', top, 'rev-parse', `${tree}:${rel}`]) : tree).slice(0, 12);
+    const cover = coverOf(top, rel);
+    git(['-C', top, 'add', '-A', '--', ...cover], env);
+    return stampOf(git(['-C', top, 'ls-tree', git(['-C', top, 'write-tree'], env), '--', ...cover]));
   } catch { return ''; } finally { rmSync(idx, { force: true }); }
 }
 
@@ -209,9 +219,9 @@ export async function codeStampAsync(dir) {
     const rel = (await git(['rev-parse', '--show-prefix'])).replace(/\/+$/, '');
     const env = { GIT_INDEX_FILE: idx };
     await git(['-C', top, 'read-tree', 'HEAD'], env);
-    await git(['-C', top, 'add', '-A', '--', rel || '.'], env);
-    const tree = await git(['-C', top, 'write-tree'], env);
-    return (rel ? await git(['-C', top, 'rev-parse', `${tree}:${rel}`]) : tree).slice(0, 12);
+    const cover = coverOf(top, rel);
+    await git(['-C', top, 'add', '-A', '--', ...cover], env);
+    return stampOf(await git(['-C', top, 'ls-tree', await git(['-C', top, 'write-tree'], env), '--', ...cover]));
   } catch { return ''; } finally { await rm(idx, { force: true }).catch(() => {}); }
 }
 
@@ -303,6 +313,14 @@ export const pushSpec = { summarize: pushStage, explain: pushError };
 
 export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, tree, chat, buttonJobs, agents = null, swarmTune = null, swarmCap = swarmMax, triageDecide = null, triagePollMs = 1000, triageWaitMaxMs = 600000, events = null, schedules = null, tools = null, todoFile = path.join(catboxDir, '.catbox', 'todos.json'), now = Date.now }) {
   const pushJob = () => buttonJobs?.state('push') || EMPTY_JOB;
+  // 若按钮推送失败之后已经通过命令行等途径成功推上远端（或本地已无未推送提交），不再继续展示过期的失败红条
+  const freshPushJob = (job, { unpushedCount = null, pushes = null } = {}) => {
+    if (!job || job.running || job.ok !== false) return job || EMPTY_JOB;
+    if (unpushedCount === 0) return EMPTY_JOB;
+    const latestPushMs = Array.isArray(pushes) && pushes.length ? Number(pushes[0].at || 0) * 1000 : 0;
+    if (latestPushMs && latestPushMs >= Number(job.at || 0)) return EMPTY_JOB;
+    return job;
+  };
   const testFile = path.join(home, 'dev-tests.json');
   const localBackupSizes = async () => ({ at: Date.now(), ...(await backupSizes(dataDir, await tree.nodes())) });
   const e2eFile = path.join(home, 'dev-e2e.json');
@@ -1040,7 +1058,7 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
       totalCommits,
       worktrees: worktrees.length,
       uncommitted: { files: list.length, added, deleted, list: list.slice(0, 40) },
-      push: pushJob(),
+      push: freshPushJob(pushJob(), { unpushedCount: unpushedCommits.length, pushes }),
       unpushed: { hasUpstream, upstream, commits: unpushedCommits.length, added: unpushedAdded, deleted: unpushedDeleted, list: unpushedCommits.slice(0, 20) },
       recent,
       todos,
@@ -1213,9 +1231,12 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
   };
 
   async function pushTrees(ref) {
-    const rev = cwd => run('git', ['rev-parse', '--verify', `${ref}:./`], { cwd });
-    const [platform, templates] = await Promise.all([rev(selfDir), rev(path.join(path.dirname(selfDir), 'templates'))]);
-    return [platform.slice(0, 12), templates.slice(0, 12)];
+    const rev = async cwd => {
+      const git = async (...a) => (await run('git', a, { cwd })).trim();
+      const [top, rel] = [await git('rev-parse', '--show-toplevel'), (await git('rev-parse', '--show-prefix')).replace(/\/+$/, '')];
+      return top ? stampOf(await git('-C', top, 'ls-tree', ref, '--', ...coverOf(top, rel))) : '';
+    };
+    return Promise.all([rev(selfDir), rev(path.join(path.dirname(selfDir), 'templates'))]);
   }
 
   async function pendingPushTests(repo, upstream, count, history) {
@@ -2015,7 +2036,15 @@ try {
       return true;
     }
     // 点按钮后平台直接运行 Git，钩子仍按仓库自己的规则执行。
-    if (p === '/api/dev/push' && req.method === 'GET') { send(200, pushJob()); return true; }
+    if (p === '/api/dev/push' && req.method === 'GET') {
+      const job = pushJob();
+      if (job.ok === false && !job.running) {
+        const repo = await repoRoot();
+        const pushes = repo ? await readPushes(repo) : null;
+        send(200, freshPushJob(job, { pushes }));
+      } else send(200, job);
+      return true;
+    }
     if (req.method === 'POST' && p === '/api/dev/push') {
       if (process.env.CATBOX_STAGING || process.env.CATBOX_TEST === '1' && !buttonJobs) { send(403, { ok: false, error: '试用版不推送' }); return true; }
       if (!buttonJobs) { send(503, { ok: false, error: '平台任务服务未连接' }); return true; }

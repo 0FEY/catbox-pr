@@ -17,7 +17,7 @@ Your computer does the work; the phone is a remote. Set up Tailscale once so the
    node $HOME/CatBox/platform/bin/start.mjs restart
    ```
 
-To check: in CatBox open **CatBox › Settings › Connections › Devices › Pair a new one**. The first link should end in `.ts.net`.
+To check: in CatBox open **CatBox › System › Settings › Connections › Devices › Pair a new one**. The first link should end in `.ts.net`.
 
 Without Tailscale, CatBox still works on the same Wi‑Fi through the computer's local address. That address uses a self-signed certificate: the Android app trusts it on its own, but a browser warns "Your connection is not private". Tap **Advanced**, then **Proceed**.
 
@@ -39,7 +39,7 @@ One phone can use several computers: run the same command on each computer that 
 
 ## 2b. iPhone and iPad: add to home screen
 
-1. In CatBox open **CatBox › Settings › Connections › Devices › Pair a new one**.
+1. In CatBox open **CatBox › System › Settings › Connections › Devices › Pair a new one**.
 2. Open the first link in **Safari** on the phone and type the 6-digit code shown on the computer.
 3. Tap **Share › Add to Home Screen**. Open CatBox from that icon from now on.
 
@@ -47,4 +47,5 @@ One phone can use several computers: run the same command on each computer that 
 
 - Pairing codes last 10 minutes and work once.
 - Pages you have opened stay readable on the phone when the computer is off or out of reach (over Tailscale).
-- To cut a phone off, click **Remove** next to it under Settings › Connections › Devices.
+- Pick how the Android app notifies you under CatBox › System › Settings › General › Notifications: **Only when needed** (a chat is waiting for your answer, finished, or stopped with an error; can be a few minutes late when the phone is saving power), **Never**, or **Always on** (one notification stays in the shade showing what CatBox is doing, and alerts arrive right away).
+- To cut a phone off, click **Remove** next to it under CatBox › System › Settings › Connections › Devices.

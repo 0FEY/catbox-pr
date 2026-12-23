@@ -82,7 +82,10 @@ console.log(`装到手机 ${serial} 上了`);
 const info = await fetch(`http://127.0.0.1:${port}/api/devices/pair`, { method: 'POST', headers: { 'X-Catbox': '1', 'Content-Type': 'application/json' }, body: '{}' }).then(r => r.json()).catch(() => null);
 if (!info) fail(`App 装好了，但猫窝没在跑，配不了对。先起猫窝（node ${path.join(plat, 'bin', 'start.mjs')}），再跑这条。`);
 if (!info.links?.length || !info.pin) fail('App 装好了，但猫窝没拿到能给手机用的地址（证书没生成）。重启一次猫窝再跑这条。');
-const go = await run(adb, ['-s', serial, 'shell', 'am', 'start', '-n', `${APP}/.MainActivity`, '--es', 'links', info.links.join(','), '--es', 'pin', info.pin, '--es', 'name', `'${String(info.name || '').replace(/[^\p{L}\p{N} ._’-]/gu, '').trim().slice(0, 60) || 'CatBox'}'`]);  // adb shell 把参数拼成一行交给手机上的 shell：名字只留字母数字和空格这类，套单引号
+// 新版只从 .Pair 收配对（别的 App 塞不进来）；--apk 给的旧安装包没有它，退回老入口
+const open = entry => run(adb, ['-s', serial, 'shell', 'am', 'start', '-n', `${APP}/${entry}`, '--es', 'links', info.links.join(','), '--es', 'pin', info.pin, '--es', 'name', `'${String(info.name || '').replace(/[^\p{L}\p{N} ._’-]/gu, '').trim().slice(0, 60) || 'CatBox'}'`]);  // adb shell 把参数拼成一行交给手机上的 shell：名字只留字母数字和空格这类，套单引号
+let go = await open('.Pair');
+if (!go.ok || /does not exist|Error/i.test(go.out + go.err)) go = await open('.MainActivity');
 if (!go.ok) fail(`App 装好了，但没能打开它带入配对：${go.err.trim()}`);
 const ts = info.links.some(l => /\.ts\.net:/.test(l));
 console.log(`配好了：手机上的猫窝 App 已经打开并连上这台电脑（手机上原来配过的电脑还留着，顶栏左边点电脑名能换）。\n${ts ? '连着 Tailscale，人在外面也能用。' : '现在只能在同一个 Wi‑Fi 里用；想在外面也能用，照 docs/phone.md 装 Tailscale，装好后重启猫窝、再跑一次这条。'}`);

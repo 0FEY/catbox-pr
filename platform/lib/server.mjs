@@ -11,6 +11,8 @@ import { deviceName, reachHosts } from './devices.mjs';
 import { computerName } from './os.mjs';
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/manifest+json', '.webmanifest': 'application/manifest+json', '.png': 'image/png' };
+// 系统、运行时的原始报错：errno 开头的、JS 自己的英文报错
+export const RAW = /^(?:\w*Error: )?(?:E[A-Z]{3,}\b|SQLITE_|ERR_|Cannot (?:read|set|find|destructure)|Unexpected (?:token|end|non-)|fetch failed|The operation was aborted|[\w.$]+ is not (?:a function|defined|iterable)|Command failed)/;
 const LOCAL = /^(127\.0\.0\.1|localhost)(:\d+)?$/;
 
 // devices：createDevices 造的；term：对话服务的转发；
@@ -24,6 +26,9 @@ body{margin:0;min-height:100vh;display:grid;place-items:center;font:15px/1.6 -ap
 main{padding:24px;text-align:center}h1{font-size:18px;margin:0 0 10px;white-space:nowrap}a{color:var(--mute);white-space:nowrap}</style><link rel="stylesheet" href="/theme.css"></head>
 <body><main><h1>页面不存在</h1><a href="/">回到首页</a></main></body></html>`;
 export function createPlatform({ devices, term, svc = null, handlers = [], files = [], pages = {}, root, pageHeaders = () => ({}), landing = () => '/', tls = null, sitePort = 4322, hosts = () => [], pairPage = '', open = {}, onError = () => {} }) {
+  // 各台设备现在开着的响应（长连接也在里面）：移除一台时当场断掉，不等它自己断
+  const openBy = new Map();
+  const cut = (id, except) => { for (const r of openBy.get(id) || []) if (r !== except) r.destroy(); };
   const handler = remote => async (req, res) => {
     // HEAD 照 GET 走：响应是在改之前按 HEAD 建的，Node 自己不发正文
     if (req.method === 'HEAD') req.method = 'GET';
@@ -39,6 +44,8 @@ export function createPlatform({ devices, term, svc = null, handlers = [], files
       if (status >= 400 && status !== 403 && status !== 404) {
         try { onError(new Error(String(value?.error || `HTTP ${status}`)), { method: req.method, path: url.pathname, status, remote }); } catch { /* logging must not break the response */ }
       }
+      // 系统的原始报错（带本机路径、英文堆栈）只进日志，不发给页面
+      if (status >= 400 && RAW.test(String(value?.error || ''))) value = { ...value, error: '服务出错了' };
       res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify(value));
     };
     // 请求体一律是对象：null、数组、数字这类当空对象，各接口不用自己防「读 null 的属性」；读不懂、太大的带上 400 / 413
@@ -101,6 +108,11 @@ export function createPlatform({ devices, term, svc = null, handlers = [], files
       }
       const device = remote ? await devices.check(/(?:^|;\s*)catbox_dev=([0-9a-f]+)/.exec(req.headers.cookie || '')?.[1]) : null;
       const outside = remote && !device;
+      if (device?.id) {
+        const set = openBy.get(device.id) || openBy.set(device.id, new Set()).get(device.id);
+        set.add(res);
+        res.once('close', () => { set.delete(res); if (!set.size && openBy.get(device.id) === set) openBy.delete(device.id); });
+      }
       if (outside) {
         // 没配对：图标、manifest 这些照给（添加到主屏幕要用）；打开页面给配对页，不露 JSON 报错
         if (req.method === 'GET' && open[url.pathname]) return await serve(open[url.pathname], url.pathname);
@@ -134,7 +146,12 @@ export function createPlatform({ devices, term, svc = null, handlers = [], files
         const pin = tls?.cert ? createHash('sha256').update(new X509Certificate(tls.cert).raw).digest('hex') : '';
         return send(200, { links: tls ? [...new Set([...hosts(), ...reachHosts()])].map(h => `https://${h}:${sitePort}/p/${code}`) : [], pin, digits: devices.pinOf(code), name: computerName() });
       }
-      if (url.pathname === '/api/devices/remove' && req.method === 'POST' && req.headers['x-catbox'] === '1') return send(200, { removed: await devices.remove(String((await body()).id || '')) });
+      if (url.pathname === '/api/devices/remove' && req.method === 'POST' && req.headers['x-catbox'] === '1') {
+        const id = String((await body()).id || ''), removed = await devices.remove(id);
+        send(200, { removed });
+        if (removed) cut(id, res);
+        return;
+      }
       if (req.method !== 'GET' && req.headers.origin) {
         let ok = false;
         try {

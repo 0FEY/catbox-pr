@@ -65,6 +65,41 @@ test('逐文件 Agent 扫描：每个文本文件都问到、报出行号，二�
   } finally { delete process.env.CALLS; delete process.env.BROKEN; await rm(top, { recursive: true, force: true }); }
 });
 
+test('逐文件 Agent 扫描：默认只查 4 类出口红线，加 --bugs 才查第 5 类缺陷且缓存隔离', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-agentscan-mode-'));
+  try {
+    const dir = path.join(top, 'repo'), cache = path.join(top, 'cache.json'), prompts = path.join(top, 'prompts.log'), fake = path.join(top, 'fake.cjs');
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, 'a.js'), 'export const x = 1;\n');
+    await writeFile(fake, `
+const fs = require('fs');
+let s = ''; process.stdin.on('data', d => s += d); process.stdin.on('end', () => {
+  fs.appendFileSync(${JSON.stringify(prompts)}, (s.includes('5. 缺陷') ? 'BUGS' : 'REDLINE') + '\\n');
+  const files = s.split('=== 文件 ').slice(1).map(b => ({ file: b.split(' 第 ')[0], issues: [] }));
+  console.log(JSON.stringify({ files }));
+});`);
+    const cmd = `"${process.execPath}" "${fake}"`;
+    assert.equal(run('agent-scan.mjs', [dir, '--cmd', cmd, '--cache', cache]).status, 0);
+    assert.equal(run('agent-scan.mjs', [dir, '--cmd', cmd, '--cache', cache]).status, 0);
+    assert.equal(run('agent-scan.mjs', [dir, '--bugs', '--cmd', cmd, '--cache', cache]).status, 0);
+    assert.equal(run('agent-scan.mjs', [dir, '--bugs', '--cmd', cmd, '--cache', cache]).status, 0);
+    const seen = (await readFile(prompts, 'utf8')).trim().split('\n');
+    assert.deepEqual(seen, ['REDLINE', 'BUGS'], '默认与 --bugs 提示词和缓存各走各的');
+
+    // 默认 4 类红线模式复用旧版更严格的 agent-scan-2 缓存，并自动过滤掉其中的 [缺陷] 条目
+    const { createHash } = await import('node:crypto');
+    const raw = 'export const y = 2;\n';
+    await writeFile(path.join(dir, 'b.js'), raw);
+    const oldKey = createHash('sha256').update(['agent-scan-2', 'claude', 'sonnet', 'b.js', 0, raw].join('\0')).digest('hex');
+    const c = JSON.parse(await readFile(cache, 'utf8'));
+    c[oldKey] = { file: 'b.js', issues: [{ line: 1, kind: '缺陷', text: 'y', why: '边缘 bug' }] };
+    await writeFile(cache, JSON.stringify(c));
+    const reused = run('agent-scan.mjs', [dir, '--cmd', cmd, '--cache', cache]);
+    assert.equal(reused.status, 0, '旧版缓存里的 [缺陷] 被过滤，b.js 复用缓存不重问且通过');
+    assert.match(reused.stdout, /这次问了 0 段/);
+  } finally { await rm(top, { recursive: true, force: true }); }
+});
+
 test('历史扫描：删掉的文件、提交说明、作者、标签里的私人信息都查得到；短词不在颜色值里乱中；允许的作者放过', async () => {
   const top = await mkdtemp(path.join(tmpdir(), 'catbox-histscan-'));
   try {

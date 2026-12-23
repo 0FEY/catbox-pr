@@ -102,7 +102,7 @@ export function kindByName(id) {
 }
 export function createInventory({ home, tree, codeDir = '', toolsDir = h('CatBox/tools'), trash = h('.Trash'), every = 6 * 3600e3, now = Date.now, onChange = null }) {
   const file = path.join(home, 'inventory.json');
-  let last = null, running = null;
+  let last = null, running = null, failedAt = 0;
   // 服务关掉（close）就停下正在数的：du、brew、各项目的 inventory 命令、问 Hugging Face 一起收，不留残留进程
   const halt = new AbortController(), signal = halt.signal;
   const run = (cmd, args, opts = {}) => runCmd(cmd, args, { ...opts, signal });
@@ -263,14 +263,16 @@ export function createInventory({ home, tree, codeDir = '', toolsDir = h('CatBox
       await writeJson(file, out);
       last = out;
       return out;
-    })().finally(() => { running = null; if (!signal.aborted) onChange?.(); });
+    })().then(v => { failedAt = 0; return v; }, e => { failedAt = now(); console.error(`存储清点没成：${e.message || e}`); throw e; }).finally(() => { running = null; if (!signal.aborted) onChange?.(); });
     return running;
   }
   async function get(id = '') {
     last ||= await readJson(file, null);
     if (last && !last.sections) last = null;
-    if (!last) { if (!running) count().catch(() => {}); return { at: 0, sections: [], scanning: true }; }
-    if (now() - last.at > every && !running) count().catch(() => {});
+    // 刚失败过的歇五分钟再数：页面收到「变了」会再来取，不歇就一遍遍扫全盘
+    const rest = failedAt && now() - failedAt < 5 * 60e3;
+    if (!last) { if (!running && !rest) count().catch(() => {}); return { at: 0, sections: [], scanning: !!running, ...(running ? {} : { failed: true }) }; }
+    if (now() - last.at > every && !running && !rest) count().catch(() => {});
     const base = { ...last, scanning: !!running };
     if (!id || id === 'catbox') return base;
     const nodes = await tree.nodes(), node = nodes.find(n => n.id === id);

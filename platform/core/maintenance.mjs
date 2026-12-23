@@ -1,6 +1,8 @@
 // 平台共用的维护任务，按各自周期执行并公开最近和下次运行时间。
-export function createMaintenance({ tasks, now = Date.now, schedule = setTimeout, cancel = clearTimeout, onChange = () => {} }) {
+export function createMaintenance({ tasks, now = Date.now, schedule = setTimeout, cancel = clearTimeout, onChange = () => {}, streak = () => null }) {
   const rows = tasks.map(task => ({ task, nextAt: 0, startedAt: 0, finishedAt: 0, running: false, error: '', result: null }));
+  // 查版本这类断网就会失败的（offline）不报，别的连着几次不成就报
+  const watch = new Map(tasks.filter(t => !t.offline).map(t => [t.id, streak(t)]));
   let enabled = false, timer;
   const view = () => ({
     enabled,
@@ -19,11 +21,12 @@ export function createMaintenance({ tasks, now = Date.now, schedule = setTimeout
   async function run(row, at) {
     Object.assign(row, { startedAt: at, nextAt: at + row.task.interval, running: true, error: '' });
     onChange();
-    try { row.result = await row.task.run() || null; }
+    try { row.result = await row.task.run() || null; watch.get(row.task.id)?.ok(); }
     catch (e) {
       row.result = null;
       row.error = String(e?.message || e).slice(0, 200);
       console.error(`维护服务 · ${row.task.name}：${row.error}`);
+      watch.get(row.task.id)?.fail(e);
     } finally {
       row.running = false;
       row.finishedAt = now();

@@ -2,7 +2,7 @@
 // 等那台的对话空下来再重启；外壳跟上次真正打包成功的比，变了才重新打包；推送档测过之后接着做
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { PLACES, RESTART, UPDATE, winDeploy } from '../bin/win-deploy.mjs';
 
@@ -13,6 +13,12 @@ test('没配 Windows 实机：跳过，不连', async () => {
 test('导出的四个仓库各装在那台的哪里', () => {
   assert.deepEqual(Object.keys(PLACES).sort(), ['catbox', 'catmoney', 'cupcat', 'travelcat']);
   assert.equal(PLACES.catbox, 'CatBox');
+  // 照安装说明装的机器换得到：说明里 git clone 到哪，这里就有哪（导出后的公开仓库在仓库根目录 INSTALL.md）
+  const guideUrl = existsSync(new URL('../oss/root/INSTALL.md', import.meta.url))
+    ? new URL('../oss/root/INSTALL.md', import.meta.url)
+    : new URL('../../INSTALL.md', import.meta.url);
+  const guide = readFileSync(guideUrl, 'utf8');
+  for (const [, repo, dir] of guide.matchAll(/git clone https:\/\/github\.com\/[\w-]+\/([\w-]+)\.git \$HOME\/([\w/-]+)/g)) assert.equal(PLACES[repo].split(';')[0].replaceAll('\\', '/'), dir, repo);
 });
 
 test('换代码：没装的跳过，有本地改动先存补丁再换，外壳跟上次打包成功的比', () => {

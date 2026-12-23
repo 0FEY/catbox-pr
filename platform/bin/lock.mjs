@@ -3,12 +3,19 @@
 // 平台「开发 › 资源」里看得到谁占着、谁在等。
 //
 //   lock <资源名…> [--what 在干什么] -- <命令…>
+//   lock --release adb:<序列号>      这段对话用完手机了，早点放（对话里敲 adb 自动占，见 bin/adb-lock.mjs）
 //
 // 资源名：chrome（主浏览器）、windows（Windows 实机）、adb:<序列号>（USB 手机、模拟器），多个用空格或逗号隔开。
 // 哪段对话：环境变量 CATBOX_EDIT_ID（CatBox 里的对话自带）；连不上 CatBox 就不排队直接跑。
 import { spawnCommand } from '../lib/os.mjs';
-import { withLock } from '../lib/lock-client.mjs';
+import { holdLock, withLock } from '../lib/lock-client.mjs';
 
+if (process.argv[2] === '--release') {
+  if (!process.argv[3]) { console.error('用法：lock --release adb:<序列号>'); process.exit(2); }
+  const r = await holdLock(process.argv[3], '', { release: true });
+  console.log(r ? '放了' : '连不上 CatBox，没有锁可放');
+  process.exit(0);
+}
 const argv = process.argv.slice(2), cut = argv.indexOf('--');
 const head = cut < 0 ? argv : argv.slice(0, cut), cmd = cut < 0 ? [] : argv.slice(cut + 1);
 const names = [];

@@ -81,3 +81,49 @@ test('这台设备存满了（别段的离线记录占着）：草稿照样存�
     assert.equal(await page.evaluate(() => localStorage.getItem('catbox-items:old0')), null, '腾掉的是最旧的');
   } finally { await ctx.close(); srv.close(); }
 });
+
+test('草稿带附件和技能刷新后放回；提问卡片选了一半遇到重画不丢', { skip: browser ? false : '这台机器没装 Playwright' }, async () => {
+  const items = [
+    { k: 'me', text: '开始', at: 1 },
+    { k: 'ask', id: 'ask-1', kind: 'question', questions: [
+      { q: '第一题', options: [{ label: '选A' }, { label: '选B' }] },
+      { q: '第二题', options: [{ label: '选C' }, { label: '选D' }] },
+    ] },
+  ];
+  let sendSkills = null;
+  const srv = await chatPageServer(async (req, res, p) => {
+    const json = body => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+    if (p === '/api/chat/list') return json({ chats: [{ id: 'k', name: '京都' }] });
+    if (p === '/term/api/open') return json({ kind: 'chat' });
+    if (p === '/term/api/agent/stream') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ op: 'reset', items, phase: 'wait', now: Date.now() })}\n\n`);
+      sendSkills = () => res.write(`data: ${JSON.stringify({ op: 'skills', skills: [{ name: 'demo', desc: '测试技能' }] })}\n\n`);
+      return;
+    }
+  });
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+  try {
+    await page.addInitScript(() => {
+      if (!localStorage.getItem('catbox-draft:k')) {
+        localStorage.setItem('catbox-draft:k', JSON.stringify({
+          text: '',
+          at: Date.now(),
+          files: [{ file: 'uploads/a.txt', kind: 'file', name: 'a.txt' }],
+          skill: 'demo',
+        }));
+      }
+    });
+    await page.goto(`${srv.base}/term/chat?id=k`);
+    await page.waitForSelector('.row.qask .qchip');
+    assert.match(await page.textContent('#pics'), /a\.txt/, '草稿里的附件放回来了');
+    assert.match(await page.textContent('.skillchip'), /\/demo/, '草稿里的技能放回来了');
+    // 选第一题的「选A」，再触发技能列表到达引起重画：第一题仍应保持选中
+    await page.click('.row.qask .qchip:has-text("选A")');
+    assert.equal(await page.getAttribute('.row.qask .qchip:has-text("选A")', 'aria-pressed'), 'true');
+    sendSkills?.();
+    await page.waitForFunction(() => document.querySelector('.row.qask .qchip')?.getAttribute('aria-pressed') === 'true');
+    assert.equal(await page.getAttribute('.row.qask .qchip:has-text("选A")', 'aria-pressed'), 'true', '重画后已选状态不丢');
+  } finally { await ctx.close(); srv.close(); }
+});

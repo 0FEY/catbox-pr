@@ -3,10 +3,10 @@
 // 盯着外壳主进程 PID；正常退出（有 clean-exit.json）时安静退出、不留常驻进程；
 // 非正常退出（崩溃或被强杀）时按 10 分钟内最多 3 次滑动窗口自动重新拉起外壳，第 4 次熔断停手并发系统通知。
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { alive, notify } from '../lib/os.mjs';
+import { sameProc } from '../core/proc-id.mjs';
+import { alive, killTree, notify, openApp, startedAt } from '../lib/os.mjs';
 
 const WINDOW_MS = 10 * 60e3;
 const MAX_RETRIES = 3;
@@ -49,11 +49,7 @@ export function decideWatchdogAction({ userData, now = Date.now, windowMs = WIND
 
 function relaunchApp(launchPath) {
   if (!launchPath) return;
-  if (process.platform === 'darwin' && launchPath.endsWith('.app')) {
-    spawn('/usr/bin/open', ['-a', launchPath], { detached: true, stdio: 'ignore' }).unref();
-    return;
-  }
-  spawn(launchPath, [], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  openApp(launchPath);
 }
 
 function runCli() {
@@ -69,10 +65,9 @@ function runCli() {
 
   // 单实例守护：若已有旧守护进程在跑先停掉，写入本次 watchdog.pid
   const pidFile = path.join(userData, 'watchdog.pid');
-  const oldPid = Number(readJsonSync(pidFile)?.pid || 0);
-  if (oldPid && oldPid !== process.pid && alive(oldPid)) {
-    try { process.kill(oldPid, 'SIGTERM'); } catch { /* ignore */ }
-  }
+  // 进程号会被系统给别的程序：对得上起的时间才停
+  const old = readJsonSync(pidFile);
+  if (Number(old?.pid) !== process.pid && sameProc(old, { alive, startedAt })) killTree(old.pid);
   try {
     mkdirSync(userData, { recursive: true });
     writeFileSync(pidFile, JSON.stringify({ pid: process.pid, watch: pid, at: Date.now() }));

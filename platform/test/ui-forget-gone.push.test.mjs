@@ -28,6 +28,7 @@ test('左栏清单里已经没有的对话：这台设备上存的草稿、离�
     await page.evaluate(() => {
       for (const id of ['trip', 'catbox', 'gone', 'trip.gone']) {
         localStorage.setItem(`catbox-draft:${id}`, JSON.stringify({ text: `${id} 的草稿` }));
+        localStorage.setItem(`catbox-said:${id}`, JSON.stringify([`${id} 发过的`]));
         localStorage.setItem(`catbox-items:${id}`, '[]');
         localStorage.setItem(`catbox.tune.${id}`, '{}');
       }
@@ -36,8 +37,8 @@ test('左栏清单里已经没有的对话：这台设备上存的草稿、离�
     await page.goto(`${base}/`);
     await page.waitForSelector('.node[data-id="trip"]');
     await page.waitForFunction(() => !localStorage.getItem('catbox-draft:gone'));
-    const left = await page.evaluate(() => Object.keys(localStorage).filter(k => /^catbox(-draft:|-items:|\.tune\.)/.test(k)).sort());
-    assert.deepEqual(left, ['catbox-draft:catbox', 'catbox-draft:trip', 'catbox-items:catbox', 'catbox-items:trip', 'catbox.tune.catbox', 'catbox.tune.trip']);
+    const left = await page.evaluate(() => Object.keys(localStorage).filter(k => /^catbox(-draft:|-said:|-items:|\.tune\.)/.test(k)).sort());
+    assert.deepEqual(left, ['catbox-draft:catbox', 'catbox-draft:trip', 'catbox-items:catbox', 'catbox-items:trip', 'catbox-said:catbox', 'catbox-said:trip', 'catbox.tune.catbox', 'catbox.tune.trip']);
     assert.equal(await page.evaluate(() => localStorage.getItem('catbox-other')), 'x', '别的不动');
   } finally {
     await page.close();

@@ -18,16 +18,52 @@
     <button type="button" role="tab" data-tab="data" aria-selected="false">备份</button>
   </nav>
   <div id="pane-general" class="pane">
-    <div class="pref-row">
-      <section class="pref"><h2>皮肤</h2><div id="modes" class="pills" role="radiogroup" aria-label="皮肤"><div class="cb-loading"></div></div></section>
-      <section class="pref"><h2>语言</h2><div id="langs" class="pills" role="radiogroup" aria-label="语言"><div class="cb-loading"></div></div></section>
-      <section class="pref"><h2>存储</h2><div class="storerow"><b id="storage-size" class="storesize" translate="no"></b><button id="storage-open" type="button" class="pickbtn">查看</button></div></section>
+    <div class="gen-group">
+      <section class="gen-row gen-stack">
+        <div class="gen-label"><h2>皮肤</h2></div>
+        <div class="gen-ctrl"><div id="modes" class="pills" role="radiogroup" aria-label="皮肤"><div class="cb-loading"></div></div></div>
+      </section>
+      <section class="gen-row">
+        <div class="gen-label"><h2>语言</h2></div>
+        <div class="gen-ctrl"><div id="langs" class="pills" role="radiogroup" aria-label="语言"><div class="cb-loading"></div></div></div>
+      </section>
     </div>
-    <section id="sec-relaunch" class="storerow" aria-label="重启" hidden>
-      <button id="relaunch" type="button" class="pickbtn" title="让电脑上的猫窝 App 退出再自动打开，服务全部重起">重启猫</button>
-      <button id="relaunch-svc" type="button" class="pickbtn" title="电脑上的猫窝服务全部停掉再起来，App 不动">重启服务</button>
-    </section>
-    <section id="sec-webdebug" hidden><h2>WebView 调试</h2><label class="winauto"><input id="webdebug" type="checkbox"><span>开启</span></label></section>
+
+    <div class="gen-group">
+      <section class="gen-row">
+        <div class="gen-label">
+          <h2>存储</h2>
+          <div class="gen-sub"><b id="storage-size" class="storesize" translate="no"></b></div>
+        </div>
+        <div class="gen-ctrl"><button id="storage-open" type="button" class="pickbtn">查看</button></div>
+      </section>
+      <section class="gen-row">
+        <div class="gen-label"><h2>版本</h2></div>
+        <div class="gen-ctrl"><div id="self-version" class="storerow selfver"><span class="cb-loading inline"></span></div></div>
+      </section>
+      <section id="sec-relaunch" class="gen-row gen-actions" aria-label="重启" hidden>
+        <button id="relaunch" type="button" class="pickbtn" title="让电脑上的猫窝 App 退出再自动打开，服务全部重起">重启猫</button>
+        <button id="relaunch-svc" type="button" class="pickbtn" title="电脑上的猫窝服务全部停掉再起来，App 不动">重启服务</button>
+      </section>
+    </div>
+
+    <div class="gen-group">
+      <section id="sec-app-update" class="gen-row gen-app-row" hidden>
+        <div class="gen-label"><h2>手机应用</h2></div>
+        <div id="app-update" class="app-update"><span class="cb-loading inline"></span></div>
+      </section>
+      <section id="sec-notify" class="gen-row gen-stack" hidden>
+        <div class="gen-label"><h2>通知</h2></div>
+        <div class="gen-ctrl">
+          <div id="notify" class="pills" role="radiogroup" aria-label="通知"></div>
+          <div id="notify-off" class="storerow notify-off" hidden><span>系统没允许猫窝发通知</span><button id="notify-allow" type="button" class="pickbtn">去允许</button></div>
+        </div>
+      </section>
+      <section id="sec-webdebug" class="gen-row" hidden>
+        <div class="gen-label"><h2>WebView 调试</h2></div>
+        <div class="gen-ctrl"><input id="webdebug" type="checkbox" class="toggle" aria-label="WebView 调试"></div>
+      </section>
+    </div>
   </div>
   <div id="pane-agent" class="pane" hidden>
     <section><h2>上下文窗口</h2><div class="winrow"><label class="winauto"><input id="winauto" type="checkbox"><span>默认</span></label><input id="windows" type="range" min="1" max="19" step="1" aria-label="上下文窗口"><output id="winval" translate="no"></output></div></section>

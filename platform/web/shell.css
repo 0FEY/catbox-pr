@@ -79,6 +79,8 @@ body { display: flex; flex-direction: column; height: 100dvh; }
 .staging .left { background: repeating-linear-gradient(135deg, var(--side) 0 14px, color-mix(in oklab, #d9480f 9%, var(--side)) 14px 28px); }
 /* 往上伸 8px、里面补 8px：和「猫窝」之间不留空，第一行选中时猫耳叠进上一行，又不被滚动区裁掉 */
 .tree { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 8px 8px 16px; margin-top: -8px; }
+/* 滚下去以后，伸上去的那 8px 裁掉：不然滚过去的行会露在「猫窝」那一行上面 */
+.tree[data-scrolled] { clip-path: inset(8px 0 0); }
 .tokbar { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 34px; padding: 0 14px; border-top: 1px solid var(--line); color: var(--mute); font-size: 12px; }
 .tokbar .toksum { font-weight: 650; font-variant-numeric: tabular-nums; color: var(--ink); }
 .node .tok { flex: none; margin-right: 4px; font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; color: var(--mute); }
@@ -196,8 +198,9 @@ body { display: flex; flex-direction: column; height: 100dvh; }
 .node .dot { width: 8px; height: 8px; flex: none; margin-right: 6px; border-radius: 50%; }
 .home .dot { display: none; width: 8px; height: 8px; flex: none; margin-left: auto; border-radius: 50%; }
 .home[data-phase="ask"] .dot, .node[data-phase="ask"] .dot,
-.home[data-phase="done"] .dot, .node[data-phase="done"] .dot { display: block; background: var(--honey); }
-.home[data-phase="ask"] .stage, .home[data-phase="done"] .stage { margin-left: 6px; }
+.home[data-phase="done"] .dot, .node[data-phase="done"] .dot,
+.home[data-under] .dot, .node[data-under] .dot { display: block; background: var(--honey); }
+.home[data-phase="ask"] .stage, .home[data-phase="done"] .stage, .home[data-under] .stage { margin-left: 6px; }
 /* 前台在干活的光带：所有行共用这一格 */
 .home, .tree .node[data-depth] { --glow-w: 116px; --glow: linear-gradient(90deg, transparent 0%, color-mix(in oklab, var(--honey) 30%, transparent) 50%, transparent 100%); }
 .home[data-phase="run"], .tree .node[data-depth][data-phase="run"] { position: relative; background: color-mix(in oklab, var(--honey) 8%, var(--wash)); }

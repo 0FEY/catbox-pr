@@ -141,8 +141,8 @@ async function runCommand() {
   if (op === 'backup') {
     ensureRepo();
     unlockStale();
-    await keepCopies({ chatsDir: process.env.CATBOX_CHATS || path.join(root, 'chats'), templatesDir: process.env.CATBOX_TEMPLATES || path.join(root, 'templates') });
-    const paths = snapshotPaths({ root, home: userHome });
+    await keepCopies({ chatsDir: process.env.CATBOX_CHATS || path.join(root, 'chats'), templatesDir: process.env.CATBOX_TEMPLATES || path.join(root, 'templates'), root, dataDir });
+    const paths = snapshotPaths({ root, home: userHome, dataDir });
     const p = r(['backup', '--retry-lock', RETRY, '--host', 'catbox', '--tag', 'catbox', ...excludeArgs(root), ...paths], { json: true });
     const s = lines(p.stdout).find(x => x.message_type === 'summary') || {};
     const summary = `拍了快照 ${String(s.snapshot_id || '').slice(0, 8)}：${s.total_files_processed ?? '?'} 个文件，新的 ${s.files_new ?? 0}、改了 ${s.files_changed ?? 0}，上传 ${mb(s.data_added_packed ?? s.data_added)}`;

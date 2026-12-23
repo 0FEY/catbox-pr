@@ -4,7 +4,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createLocks } from '../core/locks.mjs';
 import { lockResources, parseAdb } from '../core/lock-resources.mjs';
-import { withLock } from '../lib/lock-client.mjs';
+import { holdLock, withLock } from '../lib/lock-client.mjs';
+import { lockName, parse, targets } from '../bin/adb-lock.mjs';
+import { AGENT_PATH } from '../lib/agent/proc.mjs';
+import { execFile } from 'node:child_process';
+import http from 'node:http';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { busyInBackground, waitingOf } from '../core/waiting.mjs';
 
 // 可控的时钟和定时：不真等
@@ -193,4 +200,63 @@ test('withLock 多资源：一次传数组同时申请，全部拿到后执行�
   assert.match(said[0], /等「chrome, windows」：a 在发帖/);
   assert.deepEqual(locks.list(), [], '做完两把锁一起放了');
   locks.close();
+});
+
+test('手机按对话占：接着用不用再拿、自己的脚本照常能拿、别人排队；说完话一分钟没用放、忙着十分钟没用放；能提前放', async () => {
+  const c = fake(), busy = new Set(['a']);
+  const locks = createLocks({ alive: pid => pid !== 99, now: c.now, every: c.every, stop: c.stop, later: c.later, cancel: c.cancel, chatBusy: async id => busy.has(id) });
+  const hold = (chat, x = {}) => locks.take({ name: 'adb:p', chat, what: 'adb shell', pid: 99, hold: true, ...x });
+  const who = () => locks.list()[0]?.holder?.chat;
+  const settle = async () => { c.tick(); await new Promise(r => setImmediate(r)); };
+  assert.equal((await locks.take({ name: 'adb:p', chat: 'a', pid: 1, hold: true })).ok, true);
+  await settle();
+  assert.equal(who(), 'a', '起它的那条命令跑完了也还占着');
+  assert.equal((await hold('a')).ok, true);
+  const b = await locks.take({ name: 'adb:p', chat: 'b', pid: 2 });
+  assert.deepEqual([b.ok, b.holder.chat], [false, 'a']);
+  const own = await locks.take({ name: 'adb:p', chat: 'a', what: '装安卓 App', pid: 3 });
+  assert.equal(own.ok, true, '自己的装机脚本不用等自己');
+  locks.give({ name: 'adb:p', ticket: own.ticket });
+  assert.equal(who(), 'a', '脚本用完还给这段对话，排队的插不进来');
+  c.add(5 * 60e3); await locks.take({ name: 'adb:p', chat: 'b', pid: 2, ticket: b.ticket }); await settle();
+  assert.equal(who(), 'a', '还在忙：五分钟没用不放');
+  c.add(5 * 60e3 + 1); const later = await locks.take({ name: 'adb:p', chat: 'b', pid: 2, ticket: b.ticket }); await settle();
+  assert.equal(who(), 'b', '忙着但十分钟没用：放给排队的');
+  locks.give({ name: 'adb:p', ticket: later.ticket });
+  busy.clear(); await locks.take({ name: 'adb:p', chat: 'a', pid: 4, hold: true });
+  c.add(59e3); await settle(); assert.equal(who(), 'a');
+  c.add(2e3); await settle(); assert.equal(who(), undefined, '说完话一分钟没用：放');
+  await locks.take({ name: 'adb:p', chat: 'a', pid: 4, hold: true });
+  locks.give({ name: 'adb:p', chat: 'b', hold: true }); assert.equal(who(), 'a', '别人放不掉');
+  locks.give({ name: 'adb:p', chat: 'a', hold: true }); assert.equal(who(), undefined, '用完提前放');
+  await locks.take({ name: 'adb:p', chat: 'a', pid: 4, hold: true });
+  await locks.take({ name: 'adb:p', chat: 'a', pid: 3 });
+  locks.give({ name: 'adb:p', force: true }); assert.equal(who(), undefined, '强制放开连底下那层一起');
+  locks.close();
+});
+
+test('对话里敲 adb：自动占住再跑，别的对话占着就不跑、说清是谁；只读的、不在对话里的直接放行', async () => {
+  assert.deepEqual([parse(['-s', 'X', 'shell', 'input', 'tap']), parse(['shell', 'getprop', 'a']).free, parse(['devices']).free, parse(['-e', 'install', 'a.apk']).free], [{ serial: 'X', tid: '', how: '', sub: 'shell input tap', free: false, all: false }, true, true, false]);
+  const two = 'List of devices attached\nP1\tdevice usb:1 transport_id:3\nemulator-5554\tdevice transport_id:4\n', air = `${two}adb-AB12 (2)._adb-tls-connect._tcp device transport_id:5\n10.0.0.2:5555 device transport_id:6\n`;
+  const go = (line, text = two) => { const g = parse(line.split(' ')); return g.free ? '放行' : targets(g, text).join(','); };
+  assert.deepEqual([go('shell ls'), go('-e shell ls'), go('-d shell ls'), go('shell ls', 'List\nP1 device usb:1'), go('-t 4 shell ls'), go('--one-device P1 shell ls')], ['', 'emulator-5554', 'P1', 'P1', 'emulator-5554', 'P1']);
+  assert.deepEqual([go('-s X wait-for-device install a.apk'), go('-s X wait-for-device'), go('-s X shell getprop ro.a'), go('-s X shell getprop a; input tap 1 1'), go('-s X shell getprop a && ls')], ['X', '放行', '放行', 'X', 'X'], '接在后面的命令也要占');
+  assert.deepEqual([go('kill-server', air), go('disconnect', air), go('disconnect 10.0.0.2', air)], ['P1,emulator-5554,adb-AB12 (2)._adb-tls-connect._tcp,10.0.0.2:5555', 'adb-AB12 (2)._adb-tls-connect._tcp,10.0.0.2:5555', '10.0.0.2:5555'], '会断掉别人手机的要先占住那几台');
+  assert.match(lockName('adb-AB12 (2)._adb-tls-connect._tcp'), /^[\w.:@-]{1,80}$/);
+  if (process.platform === 'win32') return;
+  const dir = await mkdtemp(path.join(tmpdir(), 'catbox-adb-')), locks = createLocks({});
+  const srv = http.createServer(async (req, res) => { let b = ''; for await (const x of req) b += x; await locks.handle({ req, url: new URL(req.url, 'http://x'), body: async () => JSON.parse(b), send: (s, j) => { res.writeHead(s); res.end(JSON.stringify(j)); } }); });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  try {
+    await writeFile(path.join(dir, 'adb'), '#!/bin/sh\necho "真 adb $*"\n', { mode: 0o755 });
+    const run = (args, chat) => new Promise(r => execFile('adb', args, { env: { ...process.env, PATH: `${AGENT_PATH}:${dir}:${path.dirname(process.execPath)}:/usr/bin:/bin`, CATBOX_EDIT_ID: chat, CATBOX_API: `http://127.0.0.1:${srv.address().port}`, CATBOX_LOCK_API: '' } }, (e, out, err) => r({ code: e?.code || 0, out: out.trim(), err })));
+    assert.deepEqual(await run(['-s', 'P1', 'shell', 'ls'], ''), { code: 0, out: '真 adb -s P1 shell ls', err: '' });
+    assert.deepEqual(locks.list(), [], '不在对话里：不占');
+    assert.equal((await run(['-s', 'P1', 'shell', 'input', 'tap'], 'a')).out, '真 adb -s P1 shell input tap');
+    assert.deepEqual([locks.list()[0].name, locks.list()[0].holder.chat, locks.list()[0].holder.what], ['adb:P1', 'a', 'adb shell input tap']);
+    assert.equal((await run(['-s', 'P1', 'shell', 'getprop'], 'b')).code, 0, '只读的不用等');
+    const st = await holdLock('adb:P1', 'x', { api: `http://127.0.0.1:${srv.address().port}`, chat: 'b' });
+    assert.deepEqual([st.ok, st.holder.chat, locks.list()[0].queue.length], [false, 'a', 0], '拿不到就从队里出来');
+    assert.match((await holdLock('adb:坏 名', 'x', { api: `http://127.0.0.1:${srv.address().port}`, chat: 'b' })).refused, /资源名不对/, '平台不收的不能当连不上放行');
+  } finally { locks.close(); srv.closeAllConnections(); srv.close(); await rm(dir, { recursive: true, force: true }); }
 });

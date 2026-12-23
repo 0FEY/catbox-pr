@@ -232,6 +232,8 @@ async function refreshChatModels(force = false) {
 }
 function updateEvent(topic, data) {
   if (topic === 'agent-update') void loadUpdates();
+  if (topic === 'self-update') void loadSelf();
+  if (topic === 'android-update') void loadAppUpdate();
   if (topic === 'usage' && data?.agent === 'models') void refreshChatModels();
 }
 if (window.parent !== window && 'BroadcastChannel' in window) {
@@ -239,7 +241,48 @@ if (window.parent !== window && 'BroadcastChannel' in window) {
 } else if (typeof EventSource !== 'undefined') {
   const source = new EventSource('/api/events');
   source.addEventListener('agent-update', () => updateEvent('agent-update'));
+  source.addEventListener('self-update', () => updateEvent('self-update'));
+  source.addEventListener('android-update', () => updateEvent('android-update'));
   source.addEventListener('usage', e => { try { updateEvent('usage', JSON.parse(e.data)); } catch { /* 忽略损坏的事件 */ } });
+}
+// 猫窝自己的版本：有新版显示提醒和更新按钮；代码换好、服务还没换新的给重启按钮
+let selfRequest = 0, selfStarting = false;
+async function loadSelf() {
+  const request = ++selfRequest, v = await read('/api/update');
+  if (request !== selfRequest) return;
+  const box = $('self-version'), plain = text => { const e = el('span', '', text); e.translate = false; return e; };
+  if (!v) { const again = el('button', 'pickbtn', '重试'); again.type = 'button'; again.onclick = () => { box.replaceChildren(el('span', 'cb-loading inline')); void loadSelf(); }; box.replaceChildren(el('span', '', '没连上'), again); return; }
+  if (v.source) { box.replaceChildren(el('span', '', '开发版')); return; }
+  const now = el('b', 'storesize', v.current || '—'); now.translate = false;
+  box.replaceChildren(now);
+  const busy = selfStarting || v.running;
+  if (busy || v.restarting) box.append(el('span', 'cb-loading inline'), el('span', '', busy ? '更新中' : '等对话空下来重启'));
+  else if (v.available) {
+    const go = el('button', 'ag-update', '更新'), tip = el('span'), notes = el('a', '', '更新内容');
+    go.type = 'button'; go.onclick = startSelfUpdate;
+    tip.append(el('span', '', '有新版'), ' ', plain(v.latest));
+    notes.href = v.url; notes.target = '_blank'; notes.rel = 'noopener';
+    box.append(tip, go, notes);
+  } else if (v.error) {
+    // 代码换好了、后面没做完：再点一次接着做
+    const go = el('button', 'pickbtn', '重试'); go.type = 'button'; go.onclick = startSelfUpdate; box.append(go);
+  } else if (v.needsRestart) {
+    const go = el('button', 'pickbtn', '重启服务'); go.type = 'button';
+    go.onclick = () => { try { void window.parent.catboxRelaunch('services'); } catch { /* 不在外壳里 */ } };
+    box.append(el('span', '', '重启后用上新版'), go);
+  } else if (v.latest && !v.stale) box.append(el('span', 'ag-version-status', '已是最新'));
+  if (busy || v.restarting) return;
+  if (v.error) { const bad = el('span', 'bad', '更新失败'); bad.title = T(v.error); box.append(bad); }
+  if (v.stale) box.append(el('span', 'bad', '版本来源暂不可用'));
+}
+async function startSelfUpdate() {
+  if (selfStarting) return;
+  selfStarting = true;
+  void loadSelf();
+  const r = await post('/api/update', { id: updateChat });
+  selfStarting = false;
+  if (!r?.ok) sayFail(r?.error);
+  await loadSelf();
 }
 function updateButton(agent) {
   const button = el('button', 'ag-update');
@@ -456,7 +499,7 @@ function drawIntegrations() {
       btn.disabled = true;
       btn.textContent = '已交给对话';
       const res = await post('/api/dev/integrations/change', { kind: r.kind }).catch(() => ({ ok: false }));
-      if (!res?.ok) { btn.disabled = false; btn.textContent = '更改'; return; }
+      if (!res?.ok) { btn.disabled = false; btn.textContent = '更改'; alert(res?.error || '没连上，稍后再试'); return; }
       setTimeout(() => { btn.disabled = false; btn.textContent = '更改'; }, 4000);
     };
     row.append(info, btn);
@@ -538,7 +581,7 @@ const onDevices = () => { if (activeTab === 'conn') { void drawWebAccess(); void
 // 存储旁边先写 CatBox 一共占了多大（和弹窗里「下面这些占」同一个数），算不出来就不写
 const bytes = n => (n >= 1073741824 ? `${(n / 1073741824).toFixed(1)} GB` : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 // 重新扫描完（inventory 事件）再取一次，数字跟着变
-const loadStorage = () => fetch('/api/inventory?id=catbox').then(r => r.json()).then(j => { const t = (j.sections || []).reduce((s, p) => s + (p.size || 0), 0); if (t > 0) $('storage-size').textContent = bytes(t); }).catch(() => {}).finally(() => { delete $('storage-size').dataset.wait; });
+const loadStorage = () => fetch('/api/inventory?id=catbox').then(r => (r.ok ? r.json() : null)).then(j => { const t = (j?.sections || []).reduce((s, p) => s + (p.size || 0), 0); if (t > 0) $('storage-size').textContent = bytes(t); }).catch(() => {}).finally(() => { delete $('storage-size').dataset.wait; });
 $('storage-size').dataset.wait = '1';
 void loadStorage();
 $('storage-open').onclick = () => window.parent.postMessage({ catbox: 'popup', title: window.catboxT ? window.catboxT('存储') : '存储', url: '/raw/catbox/tabs/inventory/storage.html?id=catbox' }, '*');
@@ -572,19 +615,141 @@ function drawAgentPane() {
 }
 function drawAll() { drawPrefs(); drawIntegrations(); drawConnections(); drawAgentPane(); }
 
+// 安卓 App 专用的桥和钥匙（钥匙在外壳主页面上，同源能读；旧版安卓壳不要钥匙）
+function phoneApp() {
+  try { return window.CatboxAndroid || window.parent?.CatboxAndroid || window.top?.CatboxAndroid || null; } catch { return null; }
+}
+function phoneKey(app) {
+  try { return app.keyed?.() ? (window.__catboxKey || window.top?.__catboxKey || '') : ''; } catch { return ''; }
+}
+// 安卓 App 专用：通知三选一，记在手机上；系统没允许时给个去开的按钮
+const NOTIFY = [{ key: 'events', name: '有事才通知' }, { key: 'off', name: '始终不通知' }, { key: 'always', name: '常驻通知' }];
+function drawNotify() {
+  const app = phoneApp();
+  let now = null;
+  try { now = JSON.parse(app?.notifyState?.() || 'null'); } catch { now = null; }
+  $('sec-notify').hidden = !now;
+  if (!now) return;
+  $('notify').replaceChildren(...NOTIFY.map(m => {
+    const b = el('button', 'pill', m.name); b.type = 'button'; b.setAttribute('role', 'radio'); b.setAttribute('aria-checked', String(now.mode === m.key));
+    b.onclick = () => app.setNotify(m.key, phoneKey(app));   // 存好了 App 发 catbox-notify，照它存下的重画
+    return b;
+  }));
+  $('notify-off').hidden = now.allowed || now.mode === 'off';
+  $('notify-allow').onclick = () => app.allowNotify(phoneKey(app));
+}
+try { window.top.addEventListener('catbox-notify', drawNotify); window.addEventListener('pagehide', () => window.top.removeEventListener('catbox-notify', drawNotify)); } catch { /* 跨域框里没有安卓桥 */ }
+
+// 安卓 App 原地更新：电脑本地在安卓代码更新后生成正式 APK；客户端只读检查现成 APK 是否更新，直接下载校验原地覆盖
+let appUpdateReq = 0, appUpdateData = null;
+const isAndroidClient = () => !!phoneApp() || /Android/i.test(navigator.userAgent || '');
+function startNativeInstall(v) {
+  const app = phoneApp();
+  if (!app?.installUpdate || !v?.ready || !v?.sha256) return;
+  const apkUrl = new URL('/api/android/apk', location.origin).href;
+  app.installUpdate(apkUrl, v.sha256, phoneKey(app));
+}
+function triggerApkDownload() {
+  const a = document.createElement('a');
+  a.href = '/api/android/apk';
+  a.download = 'CatBox.apk';
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+function drawAppUpdate() {
+  const sec = $('sec-app-update'), box = $('app-update');
+  if (!sec || !box) return;
+  if (!isAndroidClient()) { sec.hidden = true; return; }
+  sec.hidden = false;
+  const v = appUpdateData;
+  if (!v) {
+    const again = el('button', 'pickbtn', '重试'); again.type = 'button';
+    again.onclick = () => { box.replaceChildren(el('span', 'cb-loading inline')); void loadAppUpdate(); };
+    box.replaceChildren(el('span', '', '没连上'), again);
+    return;
+  }
+  const app = phoneApp();
+  let info = null, native = null;
+  try { info = app?.appInfo ? JSON.parse(app.appInfo() || 'null') : null; } catch { info = null; }
+  try { native = app?.updateState ? JSON.parse(app.updateState() || 'null') : null; } catch { native = null; }
+  const plain = text => { const e = el('span', '', text); e.translate = false; return e; };
+
+  if (info && info.packageName && info.packageName !== v.packageName) {
+    const meta = el('div', 'app-meta');
+    meta.append(el('span', 'app-ver', info.versionName || '—'), el('span', 'app-stat', '测试版不接受正式包原地升级'));
+    meta.firstChild.translate = false;
+    box.replaceChildren(meta);
+    return;
+  }
+  if (info && native && native.state && native.state !== 'idle' && native.state !== 'need_permission' && native.state !== 'error') {
+    const meta = el('div', 'app-meta');
+    if (native.state === 'downloading') {
+      meta.append(el('span', 'cb-loading inline'), el('span', 'app-stat', '正在下载安装包…'), plain(`${native.progress || 0}%`));
+      box.replaceChildren(meta);
+      return;
+    }
+    if (native.state === 'verifying') { meta.append(el('span', 'cb-loading inline'), el('span', 'app-stat', '正在校验安装包…')); box.replaceChildren(meta); return; }
+    if (native.state === 'installing') { meta.append(el('span', 'cb-loading inline'), el('span', 'app-stat', '正在准备安装…')); box.replaceChildren(meta); return; }
+    if (native.state === 'confirming') { meta.append(el('span', 'app-stat', '请在系统弹窗确认更新')); box.replaceChildren(meta); return; }
+    if (native.state === 'done') { meta.append(el('span', 'app-stat', '已提交系统安装')); box.replaceChildren(meta); return; }
+  }
+  if (info) {
+    const meta = el('div', 'app-meta'), act = el('div', 'app-act');
+    const now = el('span', 'app-ver', info.versionName || '—'); now.translate = false;
+    const hasNew = !!(v.ready && v.versionCode > Number(info.versionCode || 0));
+    meta.append(now);
+    if (hasNew) {
+      meta.append(el('span', 'app-stat has-new', '有新版本'));
+      const go = el('button', 'ag-update', '更新'); go.type = 'button';
+      go.onclick = () => {
+        if (native?.canInstall === false || info.canInstall === false) { app.allowInstall?.(phoneKey(app)); return; }
+        startNativeInstall(v);
+      };
+      act.append(go);
+    } else {
+      meta.append(el('span', 'app-stat', v.ready ? '已是最新' : '电脑上还没有打好安装包'));
+      const check = el('button', 'pickbtn', '检查更新'); check.type = 'button';
+      check.onclick = () => { box.replaceChildren(el('span', 'cb-loading inline')); void loadAppUpdate(); };
+      act.append(check);
+    }
+    if (native?.state === 'error' && native.error) meta.append(el('span', 'app-note', native.error));
+    box.replaceChildren(meta, act);
+    return;
+  }
+  // 旧版安卓壳或安卓手机浏览器：直接下载本地已打好的正式 APK 手动覆盖安装，之后即可应用内一键更新
+  const meta = el('div', 'app-meta'), act = el('div', 'app-act');
+  if (v.ready) {
+    const ver = el('span', 'app-ver', v.versionName || '—'); ver.translate = false;
+    const dl = el('button', 'ag-update', '下载安装包'); dl.type = 'button'; dl.onclick = triggerApkDownload;
+    meta.append(ver);
+    act.append(dl);
+  } else {
+    meta.append(el('span', 'app-stat', '电脑上还没有打好安装包'));
+  }
+  meta.append(el('span', 'app-note', '旧版请先下载后手动覆盖安装，装好后即可在应用内一键更新'));
+  box.replaceChildren(meta, act);
+}
+async function loadAppUpdate() {
+  if (!isAndroidClient()) return;
+  const req = ++appUpdateReq;
+  const v = await read('/api/android/update');
+  if (req !== appUpdateReq) return;
+  appUpdateData = v;
+  drawAppUpdate();
+}
+try { window.top.addEventListener('catbox-update', drawAppUpdate); window.addEventListener('pagehide', () => window.top.removeEventListener('catbox-update', drawAppUpdate)); } catch { /* 跨域框里没有安卓桥 */ }
+
 // 安卓 App 专用：WebView 调试默认关，验收时在设置里打开
 function drawWebDebug() {
   const sec = $('sec-webdebug'), cb = $('webdebug');
   if (!sec || !cb) return;
-  let bridge = null;
-  try { bridge = window.CatboxAndroid || window.parent?.CatboxAndroid || window.top?.CatboxAndroid || null; } catch { bridge = null; }
+  const bridge = phoneApp();
   if (!bridge || typeof bridge.setWebDebug !== 'function') { sec.hidden = true; return; }
   sec.hidden = false;
   try { cb.checked = !!bridge.webDebug?.(); } catch { cb.checked = false; }
   cb.onchange = () => {
-    // 新版安卓壳要带钥匙（在外壳主页面上，同源能读）
-    let key = '';
-    try { key = bridge.keyed?.() ? (window.__catboxKey || window.top?.__catboxKey || '') : ''; } catch { key = ''; }
+    const key = phoneKey(bridge);
     try { if (key) bridge.setWebDebug(cb.checked, key); else bridge.setWebDebug(cb.checked); } catch { cb.checked = !cb.checked; }
   };
 }
@@ -594,7 +759,10 @@ system.addEventListener('change', drawPrefs);
 const waits = ['pane-agent', 'integrations', 'connections'];
 for (const id of waits) $(id).dataset.wait = '1';
 syncTabs();
+drawNotify();
 drawWebDebug();
+void loadAppUpdate();
+void loadSelf();
 await loadTheme();
 drawPrefs();
 await load();

@@ -5,6 +5,7 @@
 // 单独一个进程：和主服务互不拖累（重启主服务不打断对话）。只听 127.0.0.1，要口令（运行目录 term.json，只有本人读得到）。
 // 这个进程要由CatBox应用带起来（scripts/start.sh）：macOS 的“辅助功能”“屏幕录制”权限是按“谁带起来的”算的，
 // 从别的程序里起它，里面的 Agent 操作电脑的权限就算到那个程序头上（实测）。
+import { agentPath, lockEnv } from '../agent/proc.mjs';
 import http from 'node:http';
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -78,7 +79,7 @@ async function defaultTranscribe(bytes, mime = '') {
 }
 
 // 会话里的环境：别把起这个服务的那个 Agent 的会话变量带进去；PATH 补上常见位置（从图形程序里起来时没有 Homebrew）。
-const INSTANCE_ENV = /^CATBOX_(HOME|DATA|CHATS|SKILLS|TEMPLATES|TOOLS|PORT|CHAT_PORT|SITE_PORT|STAGING|PROCS|SITE|START_OUT|API)$/;
+const INSTANCE_ENV = /^CATBOX_(HOME|DATA|CHATS|SKILLS|TEMPLATES|TOOLS|PORT|CHAT_PORT|SITE_PORT|STAGING|PROCS|SITE|START_OUT|API|LOCK_API|FAKE_BIN)$/;
 const apiOf = base => `http://127.0.0.1:${base.CATBOX_PORT || 4500}`;
 export function sessionEnv(base, extra) {
   const env = {};
@@ -86,7 +87,7 @@ export function sessionEnv(base, extra) {
     if (/^(CLAUDE|ANTHROPIC)_/.test(k) || ['CLAUDECODE', 'AI_AGENT', 'BAGGAGE', 'CLAUDE_PID'].includes(k) || INSTANCE_ENV.test(k)) continue;
     env[k] = v;
   }
-  return { ...withPath(env), CATBOX_API: apiOf(base), TERM: 'xterm-256color', LANG: env.LANG || 'zh_CN.UTF-8', LC_CTYPE: env.LC_CTYPE || 'zh_CN.UTF-8', ...extra };
+  return { ...withPath(env, { first: agentPath(base) }), CATBOX_API: apiOf(base), ...lockEnv(base), TERM: 'xterm-256color', LANG: env.LANG || 'zh_CN.UTF-8', LC_CTYPE: env.LC_CTYPE || 'zh_CN.UTF-8', ...extra };
 }
 
 // 用的一方交进来：idOk 认一条的编号；resolve(id) 回这一条在哪个目录、开起来打什么命令；onNative 对话里新开了一段时报一声；uploadDir(cwd) 贴进来的文件存哪（回空存运行目录）

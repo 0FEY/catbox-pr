@@ -494,61 +494,30 @@ function toggleExecMenu(btn, picks) {
   document.addEventListener('pointerdown', off, true);
 }
 
-// swarm it! 弹窗：拉杆选开几段子对话（1 到这台机器扛得住的段数，也不超过选中的条数），开始后照常画成执行中
-async function openSwarm(picks) {
+// swarm it!：外壳弹窗（swarm.html）里拉杆选开几段子对话，点了开始经 BroadcastChannel 回到这里，照常画成执行中
+let swarmBus = null;
+function openSwarm(picks) {
   if (!picks.length || runningDispatch) return;
-  document.querySelector('dialog.swarm')?.remove();
-  const d = el('dialog', 'swarm');
-  const title = el('h3', '', 'swarm it!'); title.translate = false;
-  const hint = el('p', 'swarm-hint', '在待办关联的对话下面新开几段子对话（用它的模型），把选中的待办平均分给它们同时做。');
-  const row = el('div', 'swarm-row');
-  const slider = document.createElement('input');
-  slider.type = 'range'; slider.min = '1'; slider.step = '1'; slider.disabled = true;
-  slider.setAttribute('aria-label', '子对话段数');
-  const count = el('b', 'swarm-n');
-  count.append(el('span', 'cb-loading inline'));
-  row.append(slider, count);
-  const per = el('p', 'swarm-per', '');
-  const err = el('p', 'swarm-err', '');
-  const acts = el('div', 'swarm-acts');
-  const cancel = el('button', 'btn sm', '取消'); cancel.type = 'button';
-  const go = el('button', 'btn main sm', '开始'); go.type = 'button'; go.dataset.act = 'swarm-go'; go.disabled = true;
-  acts.append(cancel, go);
-  d.append(title, hint, row, per, err, acts);
-  document.body.append(d);
-  const close = () => { d.close(); d.remove(); };
-  cancel.onclick = close;
-  d.addEventListener('cancel', e => { e.preventDefault(); close(); });
-  d.addEventListener('click', e => { if (e.target === d) close(); });
-  d.showModal();
-  const show = () => {
-    const n = Number(slider.value), total = picks.length, lo = Math.floor(total / n), hi = Math.ceil(total / n);
-    count.textContent = `${n} 段`;
-    per.textContent = lo === hi ? `每段 ${lo} 条` : `每段 ${lo}–${hi} 条`;
-  };
-  const info = await fetch('/api/dev/swarm').then(r => r.json()).catch(() => null);
-  const max = Math.max(1, Math.min(Number(info?.max) || 1, picks.length));
-  slider.max = String(max);
-  slider.value = String(Math.min(max, Math.max(1, Math.ceil(picks.length / 2))));
-  slider.disabled = max <= 1;
-  go.disabled = false;
-  slider.oninput = show;
-  show();
-  go.onclick = async () => {
-    go.disabled = true; slider.disabled = true;
-    const n = Number(slider.value);
-    close();
+  const key = `${Date.now()}-${Math.random().toString(36).slice(2)}`, url = `/raw/catbox/tabs/dev/swarm.html?n=${picks.length}&key=${key}`;
+  swarmBus?.close();
+  swarmBus = new BroadcastChannel('catbox-swarm');
+  swarmBus.onmessage = async e => {
+    if (e.data?.key !== key) return;
+    swarmBus.close(); swarmBus = null;
+    if (runningDispatch) return;
     runningDispatch = 'run';
     runErr = '';
     const ts = Date.now();
     for (const x of picks) { x.status = 'doing'; x.startedAt = ts; }
     drawTodo(lastData);
-    const r = await post('/api/dev/todos/swarm', { id: scopeId, items: picks.map(x => ({ owner: ownerOf(x), id: x.id })), n }).catch(e => ({ error: e.message }));
+    const r = await post('/api/dev/todos/swarm', { id: scopeId, items: picks.map(x => ({ owner: ownerOf(x), id: x.id })), n: Number(e.data.n) || 1 }).catch(err => ({ error: err.message }));
     if (!r?.error) for (const x of picks) selectedIds.delete(todoKey(x));
     runningDispatch = '';
     runErr = r?.error || '';
     await refreshDevPartial('todos');
   };
+  if (window.parent && window.parent !== window) window.parent.postMessage({ catbox: 'popup', title: 'swarm it!', url }, '*');
+  else window.open(url, '_blank');
 }
 
 // —— 进行中：哪段对话在跑、在做哪件事、到第几步、跑了多久、后台的测试还要多久 ——
@@ -566,7 +535,7 @@ async function tickLive() {
   if (document.hidden || liveBusy) return;
   liveBusy = true;
   try {
-    const j = await fetch(`/api/cluster?id=${encodeURIComponent(scopeId)}&talks=1`, { cache: 'no-store' }).then(r => r.json()).catch(() => null);
+    const j = await fetch(`/api/cluster?id=${encodeURIComponent(scopeId)}&talks=1`, { cache: 'no-store' }).then(r => (r.ok ? r.json() : null)).catch(() => null);
     if (!j) return;
     liveTalks = new Map((j.nodes || []).filter(n => n.kind === 'talk').map(n => [n.id, n]));
     const ids = new Set([...liveTalks.keys(), ...liveDoing.map(runChatOf)]);
@@ -1251,7 +1220,7 @@ const pickTalk = id => { try { window.parent.postMessage({ catbox: 'go', id }, '
 async function tickCluster() {
   if (activeTab !== 'procs') { clearInterval(clusterTimer); clusterTimer = 0; return; }
   if (document.hidden) return;
-  const j = await fetch(`/api/cluster?id=${encodeURIComponent(scopeId)}&talks=1`).then(r => r.json()).catch(() => null);
+  const j = await fetch(`/api/cluster?id=${encodeURIComponent(scopeId)}&talks=1`).then(r => (r.ok ? r.json() : null)).catch(() => null);
   if (!j || activeTab !== 'procs') return;
   const n = (j.nodes || []).filter(x => x.kind !== 'talk' || x.busy).length;
   const left = clusterHead.firstChild; left.replaceChildren(el('span', '', 'Agent'));
@@ -1282,7 +1251,7 @@ function runRow({ title, parts, up, acts, log }) {
   row.append(el('span', 'lamp'), what, box);
   if (log) {
     const pre = el('pre', 'svclog'); pre.translate = false; pre.append(el('span', 'cb-loading inline')); row.append(pre);
-    fetch(log).then(x => x.json()).then(x => { pre.textContent = x.text || ''; pre.scrollTop = pre.scrollHeight; }, () => { pre.textContent = '没连上，稍后再试'; pre.translate = true; });
+    fetch(log).then(x => (x.ok ? x.json() : Promise.reject(new Error()))).then(x => { pre.textContent = x.text || ''; pre.scrollTop = pre.scrollHeight; }, () => { pre.textContent = '没连上，稍后再试'; pre.translate = true; });
   }
   return row;
 }
@@ -1330,8 +1299,8 @@ async function drawProcsOnce() {
   if (!clusterTimer) clusterTimer = setInterval(tickCluster, 2000);
   waitBody('procs');
   const [j, r] = await Promise.all([
-    fetch(`/api/procs?id=${encodeURIComponent(scopeId)}`).then(x => x.json()).catch(() => null),
-    fetch(`/api/runs?id=${encodeURIComponent(scopeId)}`).then(x => x.json()).catch(() => null),
+    fetch(`/api/procs?id=${encodeURIComponent(scopeId)}`).then(x => (x.ok ? x.json() : null)).catch(() => null),
+    fetch(`/api/runs?id=${encodeURIComponent(scopeId)}`).then(x => (x.ok ? x.json() : null)).catch(() => null),
   ]);
   if (activeTab !== 'procs') return;
   const body = $('body');
@@ -1363,7 +1332,7 @@ async function drawResOnce() {
   waitBody('res');
   const [lk, j, tr] = await Promise.all([
     fetch('/api/locks').then(x => (x.ok ? x.json() : null)).catch(() => null),
-    fetch(`/api/procs?id=${encodeURIComponent(scopeId)}`).then(x => x.json()).catch(() => null),
+    fetch(`/api/procs?id=${encodeURIComponent(scopeId)}`).then(x => (x.ok ? x.json() : null)).catch(() => null),
     fetch('/api/tree').then(x => (x.ok ? x.json() : null)).catch(() => null),
   ]);
   if (activeTab !== 'res') return;
@@ -1496,7 +1465,7 @@ function drawServices(body, j) {
         const pre = el('pre', 'svclog'); pre.translate = false; pre.append(el('span', 'cb-loading inline'));
         row.append(pre);
         fetch(`/api/procs/log?owner=${encodeURIComponent(s.owner)}&name=${encodeURIComponent(s.name)}`)
-          .then(r => r.json())
+          .then(r => (r.ok ? r.json() : Promise.reject(new Error())))
           .then(r => { pre.textContent = r.text || ''; pre.scrollTop = pre.scrollHeight; }, () => { pre.textContent = '没连上，稍后再试'; pre.translate = true; });
       }
       grp.append(row);
@@ -1638,7 +1607,7 @@ function draw(j) {
 
 async function load() {
   const url = `/api/dev?id=${encodeURIComponent(scopeId)}`;
-  const j = await fetch(url).then(r => r.json()).catch(() => null);
+  const j = await fetch(url).then(r => (r.ok ? r.json() : null)).catch(() => null);
   // 读不到：画过的留着；还什么都没画就说没连上、能重试，不留白
   if (!j) { if (!lastData) $('body').replaceChildren(offline(() => void load())); return; }
   draw(j);

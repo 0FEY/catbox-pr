@@ -12,7 +12,7 @@ CatBox runs on your own computer. It has no server of its own, no accounts and n
 |---|---|
 | Local service | The main service (`127.0.0.1:4500`) and the chat service (`4501`) listen only on this computer. Requests are checked against DNS rebinding (the `Host` header), cross-site requests (`Origin`, a required `X-Catbox` header on writes) and framing by other sites. |
 | Phones and other computers | The HTTPS port `4502` only answers devices you paired (a one-time code or link from this computer) or browsers that signed in with the web-access password you turned on. It isn't open at all until you pair a device or turn web access on. Pairing codes and the password lock out after repeated wrong guesses. Proxied template services (`/svc/<port>/`) only reach ports a chat declared, never CatBox's own ports. |
-| Agents | Agents act without asking by default: they run commands and change files with the same rights you have in a terminal. You can switch to asking before each step on the welcome card or in Settings. |
+| Agents | Agents act without asking by default: they run commands and change files with the same rights you have in a terminal. You can turn on “Ask before acting” in Settings › Agent › Permissions. |
 | Templates and skills | Installing a template or skill means trusting its code, the same as installing any app. Its pages run with CatBox's origin. Only install ones you trust. |
 | Prompt injection | Web pages, comments, live chat and other outside text can contain instructions aimed at your agent. CatBox can't fully prevent this; keep "ask before each step" on if your agent reads untrusted text. |
 | Data | Chats, files and history stay in folders on your computer. Chats go only to the agent you picked. Keys and sign-ins live in `runtime/` and are never exported or backed up. Backups go only where you choose (Google Drive or your own folder). |
@@ -40,7 +40,7 @@ CatBox runs on your own computer. It has no server of its own, no accounts and n
 
 - **本机服务**：主服务（`127.0.0.1:4500`）和对话服务（`4501`）只听本机。请求会查 `Host`（防 DNS 重绑定）、`Origin` 和写操作必带的 `X-Catbox` 头（防跨站），页面不许被别的网站框起来。
 - **手机和别的电脑**：HTTPS 口 `4502` 只认配过对的设备（电脑上给的一次性码或链接）和输了网页版密码的浏览器；没配过设备、没开网页版时这个口根本不开。配对码和密码连错会锁。模板服务的反代（`/svc/<端口>/`）只通对话声明过的端口，永远不通猫窝自己的端口。
-- **Agent**：默认直接动手，跑命令、改文件，权限和你自己在终端里一样。欢迎卡上或「设置」里能改成每步先问。
+- **Agent**：默认直接动手，跑命令、改文件，权限和你自己在终端里一样。在「设置 › Agent › 执行权限」勾上「每步先问」就改成每步先问。
 - **模板和技能**：装一个就等于信任它的代码，跟装软件一样；它的页面和猫窝同源。只装信得过的。
 - **提示注入**：网页、评论、弹幕这些外来文字里可能藏着冲 Agent 去的指令，猫窝防不全；Agent 要读不可信的文字时，开着「每步先问」。
 - **数据**：对话、文件和记录都在你电脑的文件夹里，对话只发给你选的那家 Agent。钥匙和登录态放在 `runtime/`，不导出、不备份。备份只存到你选的地方（Google Drive 或自己的文件夹）。

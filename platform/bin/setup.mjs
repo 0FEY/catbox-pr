@@ -6,11 +6,11 @@
 //       node platform/bin/setup.mjs --json    结果给 JSON（Agent 自己读）
 //       --lang zh|en                          界面和 Agent 回话用的语言，写进设置（照用户跟 Agent 说话用的语言传）
 // 只查和打印，不替用户装任何东西：要不要装、用哪条命令，由 Agent 看了输出去跑；要密码或要在浏览器里登录的，交给用户自己来。
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { IS_MAC, IS_WIN, findCommand, gitBash, withPath } from '../lib/os.mjs';
+import { IS_MAC, IS_WIN, findCommand, gitBash, openApp, withPath } from '../lib/os.mjs';
 import { ACP_AGENTS } from '../lib/agent/acp-agents.mjs';
 import { homeDir } from '../lib/home.mjs';
 
@@ -95,8 +95,7 @@ if (wantApp) {
   try {
     const out = execFileSync(process.execPath, [path.join(plat, 'scripts', 'build-app.mjs')], { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'inherit'] });
     appPath = out.trim().split('\n').pop();
-    if (IS_WIN) spawn(appPath, [], { detached: true, stdio: 'ignore', windowsHide: false }).unref();
-    else spawn('/usr/bin/open', [appPath], { detached: true, stdio: 'ignore' }).unref();
+    openApp(appPath);
   } catch (e) {
     appPath = '';
     // 退出码 3：外壳正开着换不了（Windows 文件被占）——服务已经起好，接着用开着的那个；要换新外壳先退出再打

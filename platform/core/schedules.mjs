@@ -13,7 +13,7 @@ import path from 'node:path';
 import { readJson, writeJson } from '../lib/agent/jsonfile.mjs';
 import { slug } from './tree.mjs';
 import { createAlerts } from './alerts.mjs';
-import { alive, killTree, notify as osNotify, shellArgv, spawnCommand, startedAt, withPath, openLog } from '../lib/os.mjs';
+import { alive, killTree, notify as osNotify, shellArgv, spawnCommand, startedAt, withPath, openLog, withExitCode } from '../lib/os.mjs';
 import { sameProc } from './proc-id.mjs';
 
 const KEEP_LOGS = 30, KEEP_HISTORY = 20, LATE = 12 * 3600e3, LONGEST = 90 * 60e3, LOG_MAX = 100 * 1024 ** 2;
@@ -239,7 +239,7 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
       // 先在队列里原子占坑 s.run，避免两次并发触发同时通过检查、把同一条定时提示发两遍
       const claimed = await change(st => {
         if (st[key]?.run) return false;
-        (st[key] ||= {}).run = { talk: true, at, mark: said(t, at) };
+        (st[key] ||= {}).run = { talk: true, at, mark: said(t, at), ...(timer ? { timer: true } : {}) };
         return true;
       }, { emit: false });
       if (!claimed) return { running: true };
@@ -266,11 +266,7 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
       const fd = openLog(log);
       let child;
       try {
-        const isCmd = /^cmd(\.exe)?$/i.test(path.basename(shell[0] || ''));
-        const cmdArgs = isCmd
-          ? ['/v:on', ...shell.slice(1), `(${String(t.command || '').replace(/\r?\n/g, ' & ')}) & echo !ERRORLEVEL! > "%CATBOX_CODE%"`]
-          : [...shell.slice(1), `( ${t.command}\n) ; echo $? > "$CATBOX_CODE"`];
-        child = spawnCommand(shell[0], cmdArgs, { cwd: n.dir, detached: true, stdio: ['ignore', fd, fd], env: { ...withPath(process.env), CATBOX_CODE: code, CATBOX_TASK: key } });
+        child = spawnCommand(shell[0], withExitCode(shell, t.command), { cwd: n.dir, detached: true, stdio: ['ignore', fd, fd], env: { ...withPath(process.env), CATBOX_CODE: code, CATBOX_TASK: key } });
       } finally {
         try { closeSync(fd); } catch { /* ignore */ }
       }
@@ -321,7 +317,7 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
           (s.history ||= []).unshift({ at: r.at, end: now(), ...got, talk: true });
           s.history.length = Math.min(s.history.length, KEEP_HISTORY);
           delete s.run;
-          done.push({ key, summary: got.summary, alert: got.ok && /^⚠️/.test(got.summary) });
+          done.push({ key, summary: got.summary, alert: got.ok && /^⚠️/.test(got.summary), failed: !!r.timer && !got.ok && !r.stopped });
           continue;
         }
         const dir = dirOf(key), codeText = await readFile(path.join(dir, `${r.log}.code`), 'utf8').catch(() => null);
@@ -348,7 +344,7 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
     if (done.length) onChange?.();
     for (const d of done.filter(x => x.failed)) {
       const [owner, id] = d.key.split('/'), n = await tree.find(owner).catch(() => null), t = n && (await tasksOf(n)).find(x => x.id === id);
-      await report(n || { id: owner, name: owner }, t || { id }, d.summary, d.failed).catch(e => console.error(`定时任务出错没报出去：${e.message}`));
+      await report(n || { id: owner, name: owner }, t || { id }, d.summary, d.failed === true ? '' : d.failed).catch(e => console.error(`定时任务出错没报出去：${e.message}`));
     }
     for (const d of done.filter(x => x.alert)) {
       const [owner, id] = d.key.split('/'), n = await tree.find(owner).catch(() => null), t = n && (await tasksOf(n)).find(x => x.id === id);
@@ -381,7 +377,12 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
     const sig = JSON.stringify(now_);
     if (seen !== null && sig !== seen) onChange?.();
     seen = sig;
-    for (const [owner, id] of due) await start(owner, id, { timer: true }).catch(e => console.error(`定时任务 ${owner}/${id} 起不来：${e.message}`));
+    for (const [owner, id] of due) await start(owner, id, { timer: true }).catch(async e => {
+      console.error(`定时任务 ${owner}/${id} 起不来：${e.message}`);
+      const n = await tree.find(owner).catch(() => null), t = n && (await tasksOf(n)).find(x => x.id === id);
+      await record(keyOf(owner, id), { at: now(), end: now(), ok: false, summary: '起不来' }).catch(() => {});
+      await report(n || { id: owner, name: owner }, t || { id }, '起不来（原因在平台日志里）').catch(() => {});
+    });
     return due;
   }
 

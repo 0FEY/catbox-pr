@@ -154,9 +154,40 @@ test('全屏：手机竖着进全屏，横过来照样铺满整个屏幕，返�
   } finally { await page.close(); await s.close(); }
 });
 
+test('页面里的视频自己按全屏：外壳不把它退掉，它退了也不带着整页全屏一起退', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
+  const s = await setup(), page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  await page.addInitScript(() => {
+    window.__el = null; window.__exits = 0;
+    Object.defineProperty(Document.prototype, 'fullscreenElement', { configurable: true, get: () => window.__el });
+    Element.prototype.requestFullscreen = function () { window.__el = this; document.dispatchEvent(new Event('fullscreenchange')); return Promise.resolve(); };
+    Document.prototype.exitFullscreen = () => { window.__exits++; return Promise.resolve(); };
+    window.__full = el => { window.__el = el; document.dispatchEvent(new Event('fullscreenchange')); };
+  });
+  try {
+    await page.goto(s.base);
+    await page.click('.node[data-id="game"] button.name');
+    await waitFrame(page);
+    const frame = "[...document.querySelectorAll('#views iframe')].find(x => !x.hasAttribute('data-off'))";
+    await page.evaluate(`window.__full(${frame})`);
+    assert.equal(await page.evaluate(() => window.__exits), 0, '视频的全屏不退');
+    await page.evaluate(() => window.__full(null));
+    // 整页铺满着时视频进出一次全屏：整页还铺满
+    await page.click('#desk-full');
+    await page.evaluate(`window.__full(${frame})`);
+    await page.evaluate(() => window.__full(document.documentElement));
+    assert.equal((await shown(page)).exit, true);
+  } finally { await page.close(); await s.close(); }
+});
+
 test('安卓壳方向：手机平时锁定竖屏、平板不锁，进全屏自由转向、退全屏还原', async () => {
   const src = await readFile(path.join(plat, 'android', 'src', 'local', 'catbox', 'workbench', 'MainActivity.java'), 'utf8');
   assert.match(src, /smallestScreenWidthDp\s*>=\s*600[\s\S]*SCREEN_ORIENTATION_UNSPECIFIED[\s\S]*SCREEN_ORIENTATION_PORTRAIT/);
   assert.match(src, /onCreate\([^)]*\)[\s\S]{0,200}setRequestedOrientation\(defaultOrientation\(\)\)/);
   assert.match(src, /setFull\(boolean on\)[\s\S]{0,200}SCREEN_ORIENTATION_FULL_SENSOR\s*:\s*defaultOrientation\(\)/);
+});
+
+test('安卓壳：页面里的视频能全屏，返回键先退视频全屏', async () => {
+  const src = await readFile(path.join(plat, 'android', 'src', 'local', 'catbox', 'workbench', 'MainActivity.java'), 'utf8');
+  assert.match(src, /void onShowCustomView\(/); assert.match(src, /void onHideCustomView\(/);
+  assert.match(src, /void onBackPressed\(\) \{\s*if \(videoView != null\)/);
 });

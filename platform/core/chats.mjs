@@ -96,7 +96,7 @@ export function createChats({ file, tree, agents, guide = '', chatsDir = '', pro
       guide ? `要在后台一直跑的进程（开发服务、试用版外壳、模拟器、验收用的整套）一律用 node ${path.join(path.dirname(guide), 'bin', 'catbox-run.mjs')} [--name 名字] [--port 端口] -- <命令> 起（已经起好的用 --adopt <进程号> 认领），不要用 nohup 或 & 甩到后台；这段对话闲 15 分钟、或对话没了平台会自动收，用完自己 --stop。` : '',
       `派子 Agent 不用等用户开口，觉得值得就派：跑测试、浏览器验收、起停服务和装机、摸底查找这类边界清楚的机械活交给子 Agent，交代清楚要做什么、交回什么，回来自己核对；要拿着上下文判断、改代码的留给自己。`,
       `需要登录态的普通网页，优先用 Agent 自带的、能操作用户主 Chrome（已登录）的浏览器工具（Claude 是 Claude in Chrome），没有或用不了再用 browser-chrome；应用内置的浏览器面板没有用户的登录态，不算。公开网页与无人值守定时巡检用独立隔离的 browser。平台发布页和后台页面走前台操作，不用上面这些。不要使用会弹远程调试授权框的 chrome-devtools；自己开的标签用完关掉。`,
-      `需要操控本机桌面或前台操作平台发布/后台页面时，Agent 自带 computer use 工具的优先用它，没有再用本机 mac-computer-use 技能。`,
+      `需要操控本机桌面或前台操作平台发布/后台页面时，Agent 自带 computer use 工具的优先用它，没有再用本机 mac-computer-use 技能。用 computer use 打开网址时，地址栏一律复制粘贴完整网址，不逐字敲。`,
       inherited.length ? `上级对话的规矩（开始前先读，命令行已经自动读入的不用再读）：${inherited.join('、')}。` : '',
       skillHints.length ? `本对话挂载的模板说明：${skillHints.join('、')}。` : '',
       node.id === 'catbox' && guide ? `本对话的模板说明（平台的规矩）：${guide}。` : '',

@@ -75,7 +75,7 @@ test('外网口：没配对给配对页和公开文件，输码配对后放行',
     devices, term: () => {}, root: platRoot, tls, sitePort: 4599, pairPage: 'web/pair.html',
     open: { '/pair.js': 'web/pair.js', '/manifest.webmanifest': 'web/manifest.webmanifest', '/icons/apple-touch-icon.png': 'web/icons/apple-touch-icon.png' },
     pages: { '/': 'web/shell.html' },
-    handlers: [ctx => { if (ctx.url.pathname !== '/api/whoami') return false; ctx.send(200, { remote: ctx.remote }); return true; }],
+    handlers: [ctx => { if (ctx.url.pathname !== '/api/live') return false; ctx.res.writeHead(200); ctx.res.write('在'); return true; }, ctx => { if (ctx.url.pathname !== '/api/whoami') return false; ctx.send(200, { remote: ctx.remote }); return true; }],
   });
   await new Promise(r => site.listen(0, '127.0.0.1', r));
   const port = site.address().port;
@@ -104,6 +104,16 @@ test('外网口：没配对给配对页和公开文件，输码配对后放行',
     assert.doesNotMatch(shell.body, /连接猫窝/);
     // 配对过的设备交给各路由时标着是外面来的（权限跟本机一样，只是有的页面据此换说法）
     assert.equal(JSON.parse((await req('/api/whoami', { headers: { Cookie: cookie } })).body).remote, true);
+    // 移除这台：开着的长连接当场断，不等它自己断
+    const live = https.request({ host: '127.0.0.1', port, path: '/api/live', headers: { Cookie: cookie }, rejectUnauthorized: false }); live.on('error', () => {}); live.end();
+    const stream = await new Promise(r => live.once('response', r)); stream.on('error', () => {});
+    await new Promise(r => stream.once('data', r));
+    const cut = new Promise(r => stream.once('close', r));
+    const other = await post({ pin: devices.pinOf(devices.newCode()) }), otherCookie = String(other.headers['set-cookie']?.[0] || '').split(';')[0];
+    const gone = (await devices.check(cookie.split('=')[1])).id;
+    await req('/api/devices/remove', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1', Cookie: otherCookie }, body: JSON.stringify({ id: gone }) });
+    await cut;
+    assert.equal((await req('/api/whoami', { headers: { Cookie: cookie } })).status, 403);
   } finally { await new Promise(r => site.close(r)); await rm(top, { recursive: true, force: true }); }
 });
 

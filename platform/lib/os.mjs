@@ -2,7 +2,7 @@
 // 只收各系统真不一样的几件事：跑一行 shell 命令用谁、找命令、补 PATH、收一整棵进程、谁在听某个端口、看某个进程的命令行、系统通知、软链目录、不让电脑睡、数目录多大。
 // Windows 上跑 shell 命令用 Git 带的 bash（装 Claude Code / Codex 本来就要 Git），这样 catbox.json、定时任务里写的命令两边一样。
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { existsSync, lstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { lstat, readdir, stat, statfs, symlink as fsSymlink } from 'node:fs/promises';
 import { homedir, hostname, tmpdir } from 'node:os';
 import path from 'node:path';
@@ -35,15 +35,28 @@ export function withPath(env = process.env, { home = homedir(), first = [] } = {
 // 按 PATH 找命令，找到给完整路径，没有给 ''（就是 portable.mjs 的 which）
 export const findCommand = which;
 
-// Windows 的 Git bash（不在 PATH 里也找得到）
+// Windows 的 Git bash（不在 PATH 里也找得到）：
+// 优先用 Git\usr\bin\bash.exe 本体，不用转发壳 Git\bin\bash.exe（detached 启动时转发壳会提前退出，导致 PID 失真、提前读不到退出码文件）
 let bashCache;
 export function gitBash(env = process.env) {
   if (!IS_WIN) return '';
   if (bashCache !== undefined) return bashCache;
+  const realBash = f => {
+    if (!f) return '';
+    if (/[\\/]bin[\\/]bash\.exe$/i.test(f) && !/[\\/]usr[\\/]bin[\\/]bash\.exe$/i.test(f)) {
+      const u = path.join(path.dirname(path.dirname(f)), 'usr', 'bin', 'bash.exe');
+      if (existsSync(u)) return u;
+    }
+    return existsSync(f) ? f : '';
+  };
   const pf = [env.ProgramFiles, env['ProgramFiles(x86)'], env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'Programs')].filter(Boolean);
-  const listed = [env.CLAUDE_CODE_GIT_BASH_PATH, ...pf.map(p => path.join(p, 'Git', 'bin', 'bash.exe'))].filter(Boolean);
-  const viaGit = (() => { const g = findCommand('git', env); return g ? path.join(path.dirname(path.dirname(g)), 'bin', 'bash.exe') : ''; })();
-  bashCache = [...listed, viaGit].find(f => f && existsSync(f)) || '';
+  const listed = [
+    env.CLAUDE_CODE_GIT_BASH_PATH,
+    ...pf.map(p => path.join(p, 'Git', 'usr', 'bin', 'bash.exe')),
+    ...pf.map(p => path.join(p, 'Git', 'bin', 'bash.exe')),
+  ].filter(Boolean);
+  const viaGit = (() => { const g = findCommand('git', env); return g ? [path.join(path.dirname(path.dirname(g)), 'usr', 'bin', 'bash.exe'), path.join(path.dirname(path.dirname(g)), 'bin', 'bash.exe')] : []; })();
+  bashCache = [...listed, ...viaGit].map(realBash).find(Boolean) || '';
   return bashCache;
 }
 
@@ -86,6 +99,20 @@ export function openLog(file) {
   while (readSync(fd, buf, 0, buf.length, null) > 0);
   return fd;
 }
+// 用 node 起一个跟本进程完全脱开的脚本（要重启服务的、自己就是服务的）：本进程连同子进程整棵被收掉时它还在。输出记进 log。
+// Windows 上 taskkill /T 按父子关系收，detached 起的也逃不掉，而且没有控制台、它再起的命令行程序都会弹黑窗口；
+// 经 PowerShell 的 Start-Process -WindowStyle Hidden 起：不在本进程的树里，带一个看不见的控制台，下面的进程都继承它；错误输出另记在 <名>.err.log
+export function spawnAway(args, { cwd, env = process.env, log }) {
+  if (IS_WIN) {
+    const q = v => `'${String(v).replace(/'/g, "''")}'`;
+    const line = args.map(a => `"${a}"`).join(' ');
+    const ps = `Start-Process -WindowStyle Hidden -FilePath ${q(process.execPath)} -ArgumentList ${q(line)} -WorkingDirectory ${q(cwd)} -RedirectStandardOutput ${q(log)} -RedirectStandardError ${q(log.replace(/\.log$/, '.err.log'))}`;
+    execFileSync('powershell.exe', psArgs(ps), { env, stdio: 'ignore', windowsHide: true });
+    return;
+  }
+  const fd = openLog(log);
+  try { spawn(process.execPath, args, { cwd, env, detached: true, stdio: ['ignore', fd, fd] }).unref(); } finally { closeSync(fd); }
+}
 // 跑一行 shell 命令（服务、定时任务、测试命令）
 export function spawnShell(command, opts = {}) {
   const [file, ...pre] = shellArgv({ env: opts.env });
@@ -99,6 +126,19 @@ export function execShell(command, opts, cb) {
 
 // 系统自带的服务程序（macOS 的 /System、/usr/libexec、/usr/sbin…，Windows 的 C:\Windows）：工作目录碰巧在临时目录也不是我们起的；/bin、/usr/bin 的 shell 不算（我们甩到后台的命令也从那起）
 export const systemProgram = bin => /^\/(?:System|usr\/(?:libexec|sbin)|Library\/Apple|sbin)\//.test(String(bin || '')) || /^[A-Za-z]:\\Windows\\/i.test(String(bin || ''));
+// 跑一行命令，跑完把退出码写进文件（经环境变量 CATBOX_CODE 给路径），退出码照原样往外带：平台中途重启了也知道它怎么退的
+export function withExitCode(shell, command) {
+  if (/^cmd(\.exe)?$/i.test(path.basename(shell[0] || ''))) return ['/v:on', ...shell.slice(1), `(${String(command || '').replace(/\r?\n/g, ' & ')}) & set CATBOX_RC=!ERRORLEVEL!& (echo !CATBOX_RC!) > "%CATBOX_CODE%" & exit !CATBOX_RC!`];
+  return [...shell.slice(1), `( ${command}\n) ; rc=$? ; echo $rc > "$CATBOX_CODE" ; exit $rc`];
+}
+// 这个退出码是出了错，还是被人叫停的（128 + 1 / 2 / 9 / 15：关终端、Ctrl+C、收工时收的）
+export const badExit = code => Number.isInteger(code) && code !== 0 && ![129, 130, 137, 143].includes(code);
+export const osKey = (p = process.platform) => (p === 'darwin' ? 'mac' : p === 'win32' ? 'win' : 'linux');
+// 打开一个桌面应用（Mac 上的 .app 经 open，别的直接起）
+export function openApp(file) {
+  if (IS_MAC && file.endsWith('.app')) spawn('/usr/bin/open', ['-a', file], { detached: true, stdio: 'ignore' }).unref();
+  else spawn(file, [], { detached: true, stdio: 'ignore', windowsHide: !IS_WIN }).unref();
+}
 export const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 // 连同它开的子进程一起收：mac/Linux 收整个进程组（起的时候要 group: true），Windows 用 taskkill /T
 export function killTree(pid, signal = 'SIGTERM') {
@@ -110,6 +150,9 @@ export function killTree(pid, signal = 'SIGTERM') {
   }
   try { process.kill(-pid, signal); return true; } catch { try { process.kill(pid, signal); return true; } catch { return false; } }
 }
+
+// 这一整棵还有没有活着的（killTree 收的那些）：外层 shell 先走了、里面的还在收尾也算活着
+export const treeAlive = pid => { if (!IS_WIN) { try { process.kill(-pid, 0); return true; } catch (e) { if (e.code === 'EPERM') return true; } } return alive(pid); };
 
 // 在这个端口上听的进程号
 export function portPids(port) {

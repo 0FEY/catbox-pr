@@ -3,7 +3,7 @@
 # 用法：
 #   deploy-and-verify.sh                     打包并装到 USB 真手机，自动配对并做真机验收
 #   deploy-and-verify.sh --verify-only [dev] 仅验收已装好的真机/模拟器，不重打 APK
-#   deploy-and-verify.sh --staging <dev>     打包装到指定设备连试用版 4510 并验收
+#   deploy-and-verify.sh --staging <dev>     打成单独的「猫窝测试」App 装到指定设备，连试用版并验收；正式 App 不动
 set -euo pipefail
 
 here="${0:A:h}"
@@ -11,6 +11,7 @@ catbox_root="${here:h:h:h}"
 plat="$catbox_root/platform"
 mode="${1:-deploy}"
 target_dev="${2:-}"
+app_id=local.catbox.workbench; [[ "$mode" != --staging ]] || app_id=local.catbox.workbench.test
 
 pick_usb_phones() {
   adb devices 2>/dev/null | awk -F'\t' '$2=="device" && $1 !~ /^emulator-/ {print $1}'
@@ -40,7 +41,7 @@ for dev in $devs; do
   model="$(adb -s "$dev" shell getprop ro.product.model 2>/dev/null | tr -d '\r' || echo "$dev")"
   pid=""
   for i in {1..10}; do
-    pid="$(adb -s "$dev" shell pidof local.catbox.workbench 2>/dev/null | tr -d '\r' || true)"
+    pid="$(adb -s "$dev" shell pidof "$app_id" 2>/dev/null | tr -d '\r' || true)"
     [[ -n "$pid" ]] && break
     sleep 0.5
   done

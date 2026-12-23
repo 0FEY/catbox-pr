@@ -123,7 +123,9 @@ export function createButtonJobs({ runs, tree, chat, alerts, onChange = () => {}
     }
   }
 
-  return { start, state, active, resume };
+  // 重启前在跑、还没接回来的（没有 file 的不记）
+  const pending = async key => active(key) || !!(file && (await readJson(file, {}))[key]);
+  return { start, state, active, resume, pending };
 }
 
 export function pushStage(line) {

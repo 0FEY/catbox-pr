@@ -6,7 +6,7 @@
 //   GET  /api/talk/relays                      查看最近跨对话派发记录与状态
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
-import { readJson } from '../lib/agent/jsonfile.mjs';
+import { readJson, writeJson } from '../lib/agent/jsonfile.mjs';
 import { createArchive } from '../lib/agent/archive.mjs';
 import { clearedOf } from './chats.mjs';
 import { notify as osNotify } from '../lib/os.mjs';
@@ -27,6 +27,10 @@ export function createRelay({ home, tree, talks, chat, pollMs = 1000, waitMaxMs 
   const talkArchive = createArchive({ dir: path.join(home, 'relay-history-unused') });   // 只按对话目录读（recent 带 home），不往这里写
   const history = [];
   const timers = new Set();
+  // 派出去、还等着回传的记在盘上：只重启主服务时接着等（resume），不让发起方白等一个不会来的回话
+  const openFile = path.join(home, 'relays-open.json'), openJobs = new Map();
+  let saving = Promise.resolve();
+  const saveOpen = () => (saving = saving.then(() => writeJson(openFile, [...openJobs.values()])).catch(e => console.error(`等回传的没记上：${e.message}`)));
   const waking = new Set();
   let stopped = false;
 
@@ -167,6 +171,7 @@ export function createRelay({ home, tree, talks, chat, pollMs = 1000, waitMaxMs 
 
   function watchBackground({ rec, fromNode, targetNode, tag, mark, startedAt }) {
     rec.callback = true;
+    if (fromNode) { openJobs.set(tag, { tag, from: fromNode.id, to: targetNode.id, mark, startedAt, hops: rec.hops, agent: rec.agent }); void saveOpen(); }
     const job = (async () => {
       try {
         const res = await waitDone(targetNode.id, mark, startedAt, bgMaxMs);
@@ -179,9 +184,24 @@ export function createRelay({ home, tree, talks, chat, pollMs = 1000, waitMaxMs 
         if (res.done) notify(`${targetNode.name} → ${fromNode ? fromNode.name : '完成'}`, rec.firstLine || '跨对话任务已完成');
       } finally {
         timers.delete(job);
+        // 主服务正在退出的留着，起来接着等
+        if (!stopped && openJobs.delete(tag)) void saveOpen();
       }
     })();
     timers.add(job);
+  }
+
+  // 主服务起来时：接着等上次派出去、还没回传的
+  async function resume() {
+    for (const x of (await readJson(openFile, [])) || []) {
+      if (!x?.tag || openJobs.has(x.tag)) continue;
+      const [fromNode, targetNode] = await Promise.all([x.from, x.to].map(id => resolveNode(id).catch(() => null)));
+      if (!fromNode || !targetNode) continue;
+      const rec = { tag: x.tag, from: x.from, to: x.to, toName: targetNode.name, agent: x.agent || '', hops: x.hops || 1, status: 'run', at: x.startedAt, doneAt: 0, firstLine: '', callback: true };
+      remember(rec);
+      watchBackground({ rec, fromNode, targetNode, tag: x.tag, mark: x.mark, startedAt: x.startedAt });
+    }
+    await saveOpen();
   }
 
   async function send({ from = '', to = '', text = '', wait = false, callback, timeoutSec = 180, force = false, hops = 0 } = {}) {
@@ -298,5 +318,5 @@ export function createRelay({ home, tree, talks, chat, pollMs = 1000, waitMaxMs 
     return false;
   }
 
-  return { list, read, send, handle, relays: () => history.slice(), isBusy: id => waking.has(id), stopAll: () => { stopped = true; } };
+  return { list, read, send, resume, handle, relays: () => history.slice(), isBusy: id => waking.has(id), stopAll: () => { stopped = true; } };
 }

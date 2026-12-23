@@ -36,7 +36,15 @@ export function createBgResume({ file, gen, waitingAll, send, now = Date.now }) 
       if (changed) owedAt = saved.at;
       for (const [id, items] of Object.entries({ ...owed, ...(changed ? saved.chats : {}) })) {
         if (!items?.length) continue;
-        if (await send(id, resumeText(items)).catch(() => false)) sent.push(id); else left[id] = items;
+        left[id] = items;
+      }
+      // 先记下「这个对话服务已经处理过、还欠哪几段」，每发成一段划掉一段：半路出错、主服务被重启，都不会从头再发一遍
+      const note = () => save({ gen: g, at: now(), chats: {}, ...(Object.keys(left).length ? { owed: left, owedAt } : {}) });
+      await note();
+      for (const [id, items] of Object.entries({ ...left })) {
+        if (!(await send(id, resumeText(items)).catch(() => false))) continue;
+        sent.push(id); delete left[id];
+        await note();
       }
     }
     const chats = {};

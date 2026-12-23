@@ -10,6 +10,7 @@ import { agentEnv } from './proc.mjs';
 import { createUsage } from './usage.mjs';
 import { HISTORY_CHARS, LEVELS, claudeWork, codexWork, handoffCommand, handoffPrompt, handoffText, itemsWork, latestCodex, transcript, work } from './handoff.mjs';
 import { spawnCommand } from '../os.mjs';
+import { readJson, writeJson } from './jsonfile.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 // 保留厂商已经给出的版本名；只有编号里的版本明确时才补到名称里。
@@ -39,7 +40,7 @@ const LOGIN_CMD = { claude: ['claude', ['auth', 'login']], codex: ['codex', ['lo
 
 // agents：createAgents 造的；chat：{ term(接口, { method, id, body }) 调对话服务, ensure(id) 把这一段开起来, logFor(id) 终端方式的 Claude 记录文件 }；
 // store：每段对话的记录（resolve、find、setHandoff、doneHandoff、parkedOf、ownAgent、ownTunes、setAgent、setTune）；dir：交接稿存哪
-export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait = 1500, holdMs = 30000, usage = null, claudeNames = async () => ({}), onUsageChange = null, localImage = localImageReady, limits = null }) {
+export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait = 1500, holdMs = 30000, usage = null, pendingFile = '', claudeNames = async () => ({}), onUsageChange = null, localImage = localImageReady, limits = null }) {
   usage ||= createUsage({ onFresh: agent => onUsageChange?.(agent) });
   let limitsRef = limits;
   const bindLimits = l => { limitsRef = l; };
@@ -103,14 +104,28 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
   // 正在干活（whenIdle）或后台还等着东西（whenFree）：对话服务不收，等跑完再换过去，绝不终止正在运行的对话。
   const holding = new Map();
   const pendingMoves = new Map();
-  function cancelHold(id, notify = true) {
+  // 每段对话最近一次要换的序号：等着换的时候又改了主意，前一次问完回来发现序号变了就作罢
+  const turns = new Map();
+  const nextTurn = id => { const n = (turns.get(id) || 0) + 1; turns.set(id, n); return n; };
+  // 等着换的落盘：只重启主服务时接着等（resume）
+  let saving = Promise.resolve();
+  const savePending = () => {
+    if (!pendingFile) return saving;
+    const all = Object.fromEntries([...pendingMoves].map(([id, { to, model, effort, label, say }]) => [id, { to, model, effort, label, say }]));
+    return (saving = saving.then(() => writeJson(pendingFile, all)).catch(e => console.error(`等着换的 Agent 没记上：${e.message || e}`)));
+  };
+  function dropHold(id) {
     if (holding.has(id)) { clearTimeout(holding.get(id)); holding.delete(id); }
-    if (pendingMoves.has(id)) { clearTimeout(pendingMoves.get(id).timer); pendingMoves.delete(id); }
+    if (pendingMoves.has(id)) { clearTimeout(pendingMoves.get(id).timer); pendingMoves.delete(id); void savePending(); }
+  }
+  function cancelHold(id, notify = true) {
+    nextTurn(id);
+    dropHold(id);
     if (notify) void chat.term('agent/switching', { method: 'POST', id, body: { clear: true } }).catch(() => {});
   }
-  async function sayAfterLimit(id, label) {
+  const goOn = label => `已换成 ${label}，接着刚才没做完的事继续做。`;
+  async function sayAfterLimit(id, text) {
     await limitsRef?.clear?.(id).catch?.(() => {});
-    const text = `已换成 ${label}，接着刚才没做完的事继续做。`;
     const stepMs = wait ? Math.min(wait, 1500) : 20;
     for (let i = 0; i < 10; i++) {
       await chat.ensure?.(id).catch(() => null);
@@ -120,13 +135,14 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
     }
     return false;
   }
-  async function reopen(id, handed, { bg = false, label = '', onDone = null } = {}) {
+  async function reopen(id, handed, { bg = false, label = '', say = '', turn = nextTurn(id) } = {}) {
     const r = await chat.term('close', { method: 'POST', id, body: { whenFree: true, whenIdle: true, ...(label ? { label } : {}) } }).catch(() => null);
     const res = await r?.json?.().catch(() => null);
     if (res?.held) {
+      if (turns.get(id) !== turn) return { held: false, dropped: true };
       if (holding.has(id)) clearTimeout(holding.get(id));
       const delay = res.reason === 'run' ? Math.min(holdMs, 2000) : holdMs;
-      const t = setTimeout(() => { holding.delete(id); reopen(id, handed, { bg: true, label, onDone }).catch(e => console.error(`换过去没成（${id}）：${e.message || e}`)); }, delay);
+      const t = setTimeout(() => { holding.delete(id); reopen(id, handed, { bg: true, label, say, turn }).catch(e => console.error(`换过去没成（${id}）：${e.message || e}`)); }, delay);
       t.unref?.();
       holding.set(id, t);
       return { held: true, reason: res.reason || 'bg' };
@@ -135,15 +151,17 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
     const ok = await chat.ensure(id, true, { bg });
     if (!ok.ok) throw new Error(ok.error || `开不起来（${ok.status}）`);
     if (handed) await edit.doneHandoff(id);
-    if (onDone) await onDone();
+    const said = say ? await sayAfterLimit(id, say) : false;
     onUsageChange?.('models');
-    return { held: false };
+    return { held: false, said };
   }
   const nameOf = async id => ((await agents.names()).find(a => a.id === id) || {}).name || id;
   // 一段对话现在用的 Agent（这一段自己选的，没选跟默认）
   const shellOf = async id => agents.shell(await edit.ownAgent(id), await edit.ownTunes(id));
   // 只换这一段对话的 Agent：正在干活或后台有任务时不终止，等跑完再读最新对话写交接稿并切过去；回 { agent, moved, held? }
-  async function move(id, to, { model = '', effort = '', label = '', onDone = null } = {}) {
+  // say：换好以后替用户说的那句（额度用完接着做）
+  async function move(id, to, { model = '', effort = '', label = '', say = '' } = {}) {
+    const turn = nextTurn(id);
     const item = await edit.find(id);
     if (!item) throw new Error('清单里没有这一条');
     if (!(await agents.names()).some(a => a.id === to)) throw new Error('没有这个 Agent');
@@ -153,22 +171,23 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
     // 先问对话服务现在能不能收（dry: true）：正在干活或后台在等就不中断、也不提前写残缺交接稿，等跑完再切
     const probe = await chat.term('close', { method: 'POST', id, body: { whenFree: true, whenIdle: true, dry: true, label: targetLabel } }).catch(() => null);
     const probed = await probe?.json?.().catch(() => null);
+    if (turns.get(id) !== turn) return { agent: before.id, moved: false, dropped: true };
     if (probed?.held) {
       if (holding.has(id)) { clearTimeout(holding.get(id)); holding.delete(id); }
       const prev = pendingMoves.get(id);
       if (prev) clearTimeout(prev.timer);
       const delay = probed.reason === 'run' ? Math.min(holdMs, 2000) : holdMs;
-      const entry = { to, model, effort, label: targetLabel, onDone, timer: null };
+      const entry = { to, model, effort, label: targetLabel, say, timer: null };
       entry.timer = setTimeout(() => {
         if (pendingMoves.get(id) !== entry) return;
-        pendingMoves.delete(id);
-        move(id, to, { model, effort, label: targetLabel, onDone }).catch(e => console.error(`换过去没成（${id}）：${e.message || e}`));
+        move(id, to, { model, effort, label: targetLabel, say }).catch(e => console.error(`换过去没成（${id}）：${e.message || e}`));
       }, delay);
       entry.timer.unref?.();
       pendingMoves.set(id, entry);
+      void savePending();
       return { agent: before.id, moved: false, held: true, reason: probed.reason || 'bg', pending: { agent: to, model, effort, label: targetLabel, reason: probed.reason || 'bg' } };
     }
-    cancelHold(id, false);
+    dropHold(id);
     void chat.term('agent/switching', { method: 'POST', id, body: { label: targetLabel, state: 'switching' } }).catch(() => {});
     const s = (await open()).find(x => x.id === id) || { id, kind: 'chat' };
     // 换之前先把对话读出来（读法跟着原来的 Agent）
@@ -176,8 +195,17 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
     await edit.setAgent(id, to);
     if (model) await edit.setTune(id, to, { model, effort });
     await handOver(s, item, w, before, await shellOf(id), await nameOf(before.id), await nameOf(to));
-    const rr = await reopen(id, true, { bg: true, label: targetLabel, onDone });
-    return { agent: to, moved: !rr?.held, ...(rr?.held ? { held: true, reason: rr.reason } : {}) };
+    const rr = await reopen(id, true, { bg: true, label: targetLabel, say, turn });
+    return { agent: to, moved: !rr?.held, ...(rr?.said ? { said: true } : {}), ...(rr?.held ? { held: true, reason: rr.reason } : {}) };
+  }
+  // 主服务起来时：上次还等着换的接着换；换不成的把对话里「等待切换」的提示收掉
+  async function resume() {
+    if (!pendingFile) return;
+    for (const [id, x] of Object.entries((await readJson(pendingFile, {})) || {})) {
+      if (pendingMoves.has(id) || !x?.to) continue;
+      await move(id, x.to, x).catch(e => { console.error(`接着换没成（${id}）：${e.message || e}`); cancelHold(id); });
+    }
+    await savePending();
   }
   // 只换这一段的模型、强度（Agent 不变）：记进库，收掉照原来那段接着开；回 { agent, tune }
   async function retune(id, want) {
@@ -262,7 +290,7 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
     }
     const defaultChanged = await makeDefault(entry.agent, entry.model, effort);
     if (before !== entry.agent) {
-      const moved = await move(id, entry.agent, { model: entry.model, effort, label: fullLabel, onDone: shouldResume ? () => sayAfterLimit(id, fullLabel) : null });
+      const moved = await move(id, entry.agent, { model: entry.model, effort, label: fullLabel, say: shouldResume ? goOn(fullLabel) : '' });
       if (moved.held && defaultChanged) onUsageChange?.('models');
       return { ...moved, model: entry.model, effort, resumed: shouldResume && !moved.held };
     }
@@ -271,11 +299,11 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
     // 同一个 Agent：开着的对话当场换，页面不动（live）；没开着、或者是终端方式的才收掉重开
     const r = await chat.term('agent/retune', { method: 'POST', id, body: { model: entry.model, effort, label: shortLabel } }).catch(() => null);
     if (r?.ok) {
-      if (shouldResume) await sayAfterLimit(id, fullLabel);
+      if (shouldResume) await sayAfterLimit(id, goOn(fullLabel));
       if (defaultChanged) onUsageChange?.('models');
       return { agent: entry.agent, model: entry.model, effort, moved: false, live: true, resumed: shouldResume };
     }
-    const rr = await reopen(id, false, { label: fullLabel, onDone: shouldResume ? () => sayAfterLimit(id, fullLabel) : null });
+    const rr = await reopen(id, false, { label: fullLabel, say: shouldResume ? goOn(fullLabel) : '' });
     if (rr?.held && defaultChanged) onUsageChange?.('models');
     return { agent: entry.agent, model: entry.model, effort, moved: false, ...(rr?.held ? { held: true, reason: rr.reason } : {}), resumed: shouldResume && !rr?.held };
   }
@@ -359,5 +387,5 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
     if (p === '/api/chat/model' && req.method === 'POST') return answer(j => choose(String(j.id || ''), { agent: String(j.agent || ''), model: String(j.model || ''), effort: String(j.effort || '') }));
     return false;
   }
-  return { move, retune, choose, catalog, current, handle, usage, bindLimits };
+  return { move, resume, retune, choose, catalog, current, handle, usage, bindLimits };
 }

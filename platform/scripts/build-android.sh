@@ -2,7 +2,8 @@
 # 把 CatBox 打成安卓 App（android/），并装到 USB 连着的手机上带入配对地址和证书指纹：
 #   scripts/build-android.sh                      打包并装到 USB 真手机（自动配对正式版 4502）
 #   scripts/build-android.sh --apk-only <路径>     只打 APK 不装
-#   scripts/build-android.sh --staging <设备号>    打包装到指定设备/模拟器，经 adb reverse 连试用版 4510
+#   scripts/build-android.sh --staging <设备号>    打成单独的「猫窝测试」App 装到指定设备/模拟器，经 adb reverse 连这份工作树的试用版；正式 App 不动
+#   scripts/build-android.sh --staging-off <设备号> 从那台设备上卸掉「猫窝测试」
 # 不用 Gradle：aapt2 + javac + d8 + zipalign + apksigner，几秒打完。
 set -euo pipefail
 here="${0:A:h}"; repo="${here:h}"; src="$repo/android"
@@ -16,12 +17,52 @@ default_home="$HOME/.catbox"
 [[ -d "$HOME/CatBox/runtime" ]] && default_home="$HOME/CatBox/runtime"
 run="${CATBOX_HOME:-$default_home}"; mkdir -p "$run"
 
+mode="${1:-}"
+force_build=0
+for arg in "$@"; do [[ "$arg" == "--force" ]] && force_build=1; done
+# 「猫窝测试」：包名另起一个，跟正式 App 并排装，各有各的数据和通知
+app_id=local.catbox.workbench; rename=()
+if [[ "$mode" == --staging || "$mode" == --staging-off ]]; then
+  app_id=local.catbox.workbench.test; rename=(--rename-manifest-package "$app_id")
+  dev="${2:?$mode 后面写 adb 设备号}"
+fi
+if [[ "$mode" == --staging-off ]]; then adb -s "$dev" uninstall "$app_id"; exit; fi
+if [[ "$mode" == --staging ]]; then
+  command -v adb >/dev/null || { echo "缺 adb，装不上去：node platform/bin/tools.mjs ensure adb" >&2; exit 1; }
+  port="$(node "$repo/bin/staging.mjs" info 2>/dev/null | node -pe "JSON.parse(require('fs').readFileSync(0,'utf8')).port" 2>/dev/null)" || true
+  [[ -n "$port" ]] || { echo "试用版没在跑，先跑 node platform/bin/staging.mjs" >&2; exit 1; }
+fi
+
+out="$run/CatBox.apk"
+[[ "$mode" == "--staging" ]] && out="$tmp/CatBox-test.apk"
+[[ "$mode" == "--apk-only" ]] && out="${2:?--apk-only 后面写 apk 放哪}"
+
+# 正式包源码指纹没变且本地已有现成 APK 时直接复用（不重复打包、不平白涨 versionCode）；加 --force 才强行重打
+reuse_ok=0
+if [[ "$mode" != "--staging" && "$force_build" == "0" && -f "$out" && -f "${out}.json" ]]; then
+  if node --input-type=module -e '
+    import fs from "node:fs";
+    import { pathToFileURL } from "node:url";
+    const [metaFile, repoDir] = process.argv.slice(1);
+    const { androidSrcStamp } = await import(pathToFileURL(`${repoDir}/core/android-update.mjs`).href);
+    const m = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+    process.exit(m && m.packageName === "local.catbox.workbench" && m.srcStamp && m.srcStamp === androidSrcStamp(repoDir) ? 0 : 1);
+  ' "${out}.json" "$repo" 2>/dev/null; then
+    reuse_ok=1
+    echo "源码未变，复用现成安装包：$out"
+  fi
+fi
+
+if [[ "$reuse_ok" == "0" ]]; then
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 cp -R "$src/res" "$tmp/res"; mkdir -p "$tmp/res/drawable-nodpi"
+[[ "$mode" != --staging ]] || sed -i '' 's#<string name="app">[^<]*</string>#<string name="app">猫窝测试</string>#' "$tmp/res/values/strings.xml"
 swift "$here/icon.swift" "$repo/web/logo.svg" "$tmp/res/drawable-nodpi/icon_front.png" 432 inset=0.63
 "$bt/aapt2" compile --dir "$tmp/res" -o "$tmp/res.zip"
-"$bt/aapt2" link -o "$tmp/base.apk" -I "$jar" --manifest "$src/AndroidManifest.xml" --java "$tmp/gen" "$tmp/res.zip" \
-  --min-sdk-version 29 --target-sdk-version 34 --version-code "$(date +%y%m%d%H)" --version-name "$(date +%Y.%m.%d)"
+ver_code="$(( $(date +%s) / 10 ))"
+ver_name="$(date +%Y.%m.%d)"
+"$bt/aapt2" link -o "$tmp/base.apk" -I "$jar" --manifest "$src/AndroidManifest.xml" ${rename[@]+"${rename[@]}"} --java "$tmp/gen" "$tmp/res.zip" \
+  --min-sdk-version 29 --target-sdk-version 34 --version-code "$ver_code" --version-name "$ver_name"
 mkdir -p "$tmp/classes" "$tmp/dex"
 # 编译出错要停下：只滤掉警告再显示，退出码照 javac 的（以前被 || true 吞了，编译失败也打出一个空壳 APK 说「打好了」）
 javac_ok=0
@@ -34,7 +75,6 @@ class_files=("$tmp/classes"/**/*.class(N))
 (cd "$tmp/dex" && zip -q -j "$tmp/base.apk" classes.dex)
 "$bt/zipalign" -f 4 "$tmp/base.apk" "$tmp/aligned.apk"
 
-mode="${1:-}"
 # 签名钥匙：总仓库根目录 signing/ 里有发布钥匙就用它（发 Release、自己手机升级都是同一把）；没有（开源用户）用这台机器运行目录里的，没有就生成一把
 ks="$run/android.keystore"
 [[ "${repo:t}" == platform && -f "${repo:h}/signing/android.keystore" ]] && ks="${repo:h}/signing/android.keystore"
@@ -60,10 +100,32 @@ elif [[ -z "$ks_pass" ]]; then
   exit 1
 fi
 out="$run/CatBox.apk"
+[[ "$mode" == "--staging" ]] && out="$tmp/CatBox-test.apk"
 [[ "$mode" == "--apk-only" ]] && out="${2:?--apk-only 后面写 apk 放哪}"
 rm -f "$out" "${out}.idsig"
 CATBOX_KS_PASS="$ks_pass" "$bt/apksigner" sign --ks "$ks" --ks-pass env:CATBOX_KS_PASS --key-pass env:CATBOX_KS_PASS --out "$out" "$tmp/aligned.apk"
+if [[ "$mode" != "--staging" ]]; then
+  node --input-type=module -e '
+    import fs from "node:fs";
+    import crypto from "node:crypto";
+    import { pathToFileURL } from "node:url";
+    const [out, pkg, code, name, repoDir] = process.argv.slice(1);
+    const { androidSrcStamp } = await import(pathToFileURL(`${repoDir}/core/android-update.mjs`).href);
+    const buf = fs.readFileSync(out);
+    const meta = {
+      packageName: pkg,
+      versionCode: Number(code),
+      versionName: name,
+      sha256: crypto.createHash("sha256").update(buf).digest("hex"),
+      size: buf.length,
+      builtAt: Date.now(),
+      srcStamp: androidSrcStamp(repoDir),
+    };
+    fs.writeFileSync(`${out}.json`, `${JSON.stringify(meta, null, 2)}\n`);
+  ' "$out" "$app_id" "$ver_code" "$ver_name" "$repo"
+fi
 echo "打好了：$out"
+fi
 
 [[ "$mode" != "--apk-only" ]] || exit 0
 command -v adb >/dev/null || exit 0
@@ -71,11 +133,10 @@ command -v adb >/dev/null || exit 0
 with_phone() { local dev="$1"; shift; node "$repo/bin/lock.mjs" "adb:$dev" --what "装安卓 App" -- "$@"; }
 
 if [[ "$mode" == "--staging" ]]; then
-  dev="${2:?--staging 后面写 adb 设备号}"
-  adb -s "$dev" reverse tcp:4510 tcp:4510 >/dev/null
+  adb -s "$dev" reverse "tcp:$port" "tcp:$port" >/dev/null
   with_phone "$dev" adb -s "$dev" install -r "$out" >/dev/null
-  echo "装到 $dev 上了（试用版 4510）"
-  adb -s "$dev" shell am start -n local.catbox.workbench/.MainActivity --es direct "http://127.0.0.1:4510/" >/dev/null
+  echo "「猫窝测试」装到 $dev 上了（试用版 $port）"
+  adb -s "$dev" shell am start -n "$app_id/local.catbox.workbench.Pair" --es direct "http://127.0.0.1:$port/" >/dev/null
   exit 0
 fi
 
@@ -89,7 +150,7 @@ for phone in $phones; do
   links="$(print -r -- "$info" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log((d.links||[]).join(','));" 2>/dev/null || true)"
   pin="$(print -r -- "$info" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.pin||'');" 2>/dev/null || true)"
   if [[ -n "$links" && -n "$pin" ]]; then
-    adb -s "$phone" shell am start -n local.catbox.workbench/.MainActivity --es links "$links" --es pin "$pin" >/dev/null
+    adb -s "$phone" shell am start -n local.catbox.workbench/.Pair --es links "$links" --es pin "$pin" >/dev/null
     echo "配对地址和证书指纹已带入 $phone"
   else
     echo "正式版服务没开或没配证书，未自动带入地址" >&2

@@ -42,3 +42,22 @@ test('浏览器通道：下发给对话的说明和各技能都写自带的浏�
   assert.ok(told.some(([f]) => f === 'platform/core/chats.mjs'));
   assert.deepEqual(told.filter(([, t]) => !/自带/.test(t)).map(([f]) => f), []);
 });
+
+test('模拟技能里写的额度查询编号，平台都认', async () => {
+  const { createUsage } = await import('../lib/agent/usage.mjs');
+  const skill = path.join(root, 'skills', 'catbox-test-user', 'SKILL.md');
+  if (!existsSync(skill)) return;   // 不随公开版发布
+  const ids = /usage\?agent=<([^>]+)>/.exec(readFileSync(skill, 'utf8'))[1].split('|'), usage = createUsage({});
+  assert.deepEqual(ids.filter(id => !usage.has(id)), []);
+});
+
+test('导出仓库路径守卫：测试里读取 oss/root/ 文件必须带 existsSync 回退或 skip，防止导出到 Windows 仓库 ENOENT', { skip: !existsSync(path.join(root, '.git')) && '不是 Git 仓库' }, () => {
+  const files = execFileSync('git', ['ls-files', '-z', 'platform/test/*.test.mjs'], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
+  const bad = [];
+  for (const f of files) {
+    if (f === 'platform/test/repo-rules.test.mjs') continue;
+    const text = readFileSync(path.join(root, f), 'utf8');
+    if (/(?:readFile|readFileSync|stat|statSync)\([^)]*oss\/root\//.test(text) && !/existsSync|t\.skip\(/.test(text)) bad.push(f);
+  }
+  assert.deepEqual(bad, []);
+});

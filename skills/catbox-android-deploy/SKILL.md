@@ -9,7 +9,7 @@ description: 打包 CatBox 安卓 APK、安装到 USB 真手机或无头模拟�
 
 ## 一键执行
 
-正式包默认关闭 WebView 调试（避免插 USB 暴露配对凭据）；跑 DevTools DOM 验收前，先在手机端「系统 › 设置 › 通用」打开「WebView 调试」开关，验完再关掉。
+正式包默认关闭 WebView 调试（避免插 USB 暴露配对凭据）；跑 DevTools DOM 验收前，先在手机端「猫窝 › 系统 › 设置 › 通用」打开「WebView 调试」，验完再关掉。第一次装的手机：第 1 条装完配好对后会停在「连不上真机 WebView DevTools」，打开那个开关再跑第 2 条。
 
 ```bash
 # 1. 打包 CatBox.apk → 安装到 USB 真手机 → 自动配对 4502 → 真机 WebView DOM 验收
@@ -18,9 +18,14 @@ zsh skills/catbox-android-deploy/scripts/deploy-and-verify.sh
 # 2. 仅对已装好的手机跑真机 WebView 验收（不重打 APK）
 zsh skills/catbox-android-deploy/scripts/deploy-and-verify.sh --verify-only
 
-# 3. 装到指定设备/无头模拟器并连试用版 4510 验收
+# 3. 测试、调试用：先起试用版，再装单独的「猫窝测试」App 到指定真手机或模拟器并验收；正式 App、它的配对和数据都不动
+node platform/bin/staging.mjs
 zsh skills/catbox-android-deploy/scripts/deploy-and-verify.sh --staging <adb设备号>
 ```
+
+测完卸掉：`zsh platform/scripts/build-android.sh --staging-off <adb设备号>`。改动测完合回后才用第 1 条给正式 App 换新。
+
+手机和模拟器整台电脑共用：对话里敲 `adb` 自动占住（退出码 75 = 别的对话在用，过会儿再试）；`which adb` 不是平台的 `agent-path/adb` 时改用 `node platform/bin/adb-lock.mjs <同样的参数>`，用完跑 `node platform/bin/lock.mjs --release adb:<设备号>` 早点放。
 
 ## 模拟器：谁开谁关
 

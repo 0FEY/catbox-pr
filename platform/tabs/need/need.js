@@ -33,7 +33,7 @@ function row(t) {
     else {
       const code = el('code', '', text); code.translate = false;
       const c = el('button', '', '复制'); c.type = 'button';
-      c.onclick = async () => { await navigator.clipboard?.writeText(text).catch(() => {}); c.textContent = T('已复制'); };
+      c.onclick = async () => { const ok = await (async () => navigator.clipboard.writeText(text))().then(() => true, () => false); c.textContent = T(ok ? '已复制' : '没复制上'); };
       cmd.append(code, c);
     }
     li.append(el('div', 'use', '要在终端里跑'), cmd);
@@ -47,7 +47,7 @@ async function check() {
   if (busy) { again = true; return; }
   busy = true;
   try {
-    const r = await fetch(`/api/tools/missing?id=${encodeURIComponent(chat)}`, { cache: 'no-store' }).then(x => x.json()).catch(() => null);
+    const r = await fetch(`/api/tools/missing?id=${encodeURIComponent(chat)}`, { cache: 'no-store' }).then(x => (x.ok ? x.json() : null)).catch(() => null);
     const missing = r?.missing || [];
     if (r && !missing.length && target) {
       // 本机服务的页：交给等待页，服务没起来它先叫醒，起来了自己换过去

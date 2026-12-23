@@ -24,3 +24,13 @@ test('系统页的请求函数连不上时换成「没连上」', () => {
   }
   assert.deepEqual(bad, []);
 });
+
+test('系统页读接口都先看 r.ok 再 .json()，不把错误 JSON 当成正常数据', () => {
+  const bad = [];
+  for (const f of walk(path.join(plat, 'tabs')).filter(f => /\.(js|html)$/.test(f))) {
+    readFileSync(f, 'utf8').split('\n').forEach((line, i) => {
+      if (/\.then\(\s*\(?([a-zA-Z_$][\w$]*)\)?\s*=>\s*\1\.json\(\)\s*\)/.test(line)) bad.push(`${path.relative(plat, f)}:${i + 1}`);
+    });
+  }
+  assert.deepEqual(bad, []);
+});

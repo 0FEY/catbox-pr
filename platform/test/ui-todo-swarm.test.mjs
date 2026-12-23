@@ -30,23 +30,22 @@ test('swarm it!：下拉 → 拉杆选段数 → 开始，发出去的段数和�
     assert.ok(await page.locator('button[data-act="run-more"]').isDisabled(), '没选的时候下拉也不能点');
     for (const t of ['做甲', '做乙', '做丙']) await page.locator('.todo-row.selectable', { hasText: t }).click();
     await page.click('button[data-act="run-more"]');
-    await page.click('.exec-menu button[data-act="swarm"]');
-    const slider = page.locator('dialog.swarm input[type=range]');
-    await page.waitForFunction(() => !document.querySelector('dialog.swarm button[data-act="swarm-go"]')?.disabled);
+    const [dlg] = await Promise.all([page.waitForEvent('popup'), page.click('.exec-menu button[data-act="swarm"]')]);   // 不在外壳里时开成新页；在外壳里是外壳的弹窗
+    const slider = dlg.locator('input[type=range]');
+    await dlg.waitForFunction(() => document.querySelector('button[data-act="swarm-go"]')?.disabled === false);
     assert.equal(await slider.getAttribute('max'), '3', '上限不超过选中的条数');
     assert.equal(await slider.getAttribute('min'), '1');
     await slider.fill('3');
-    assert.equal(await page.locator('dialog.swarm .swarm-n').textContent(), '3 段');
-    assert.equal(await page.locator('dialog.swarm .swarm-per').textContent(), '每段 1 条');
+    assert.equal(await dlg.locator('.swarm-n').textContent(), '3 段');
+    assert.equal(await dlg.locator('.swarm-per').textContent(), '每段 1 条');
     await slider.fill('2');
-    assert.equal(await page.locator('dialog.swarm .swarm-per').textContent(), '每段 1–2 条');
-    await page.click('dialog.swarm button[data-act="swarm-go"]');
+    assert.equal(await dlg.locator('.swarm-per').textContent(), '每段 1–2 条');
+    await Promise.all([dlg.waitForEvent('close'), dlg.click('button[data-act="swarm-go"]')]);
     await page.locator('.todo-row.doing', { hasText: '做甲' }).waitFor({ timeout: 3000 });
     assert.equal(await page.locator('.todo-row.doing').count(), 3, '选中的三条当场变成执行中');
     assert.equal(await page.locator('.todo-row.selectable', { hasText: '做丁' }).count(), 1, '没选的照旧');
     assert.equal(sent?.n, 2);
     assert.deepEqual(sent?.items.map(x => x.id).sort(), ['t_0', 't_1', 't_2']);
-    assert.equal(await page.locator('dialog.swarm').count(), 0, '弹窗关掉了');
   } finally {
     release();
     await page.close(); box.server.close();

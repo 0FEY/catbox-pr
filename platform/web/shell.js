@@ -34,10 +34,14 @@ const keep = { get: (k, d) => { try { return JSON.parse(localStorage.getItem(`ca
 const eventBus = 'BroadcastChannel' in window ? new BroadcastChannel('catbox-events') : null;
 if (typeof EventSource !== 'undefined') {
   const es = new EventSource('/api/events');
-  // 连接断过又连上：中间漏掉的事件不会补发，左栏马上对一次
+  // 连接断过又连上：中间漏掉的事件不会补发，左栏马上对一次，每种事件给各页面补一个，让它们重取
   let esOpened = false;
-  es.addEventListener('open', () => { if (esOpened && booted) void loadTree(); esOpened = true; });
-  for (const topic of ['schedules', 'procs', 'devices', 'skills', 'usage', 'agent-update', 'maintenance', 'tree', 'todos', 'tests', 'commits', 'inventory', 'logs', 'connections', 'context', 'tools', 'theme', 'relaunch']) {
+  const TOPICS = ['schedules', 'procs', 'devices', 'skills', 'usage', 'agent-update', 'self-update', 'android-update', 'maintenance', 'tree', 'todos', 'tests', 'commits', 'inventory', 'logs', 'connections', 'context', 'tools', 'theme', 'relaunch'];
+  es.addEventListener('open', () => {
+    if (esOpened) { if (booted) void loadTree(); void checkTriage(); for (const topic of TOPICS) if (topic !== 'relaunch') eventBus?.postMessage({ topic, data: { again: true } }); }
+    esOpened = true;
+  });
+  for (const topic of TOPICS) {
     es.addEventListener(topic, e => {
       let d = {};
       try { d = JSON.parse(e.data || '{}'); } catch { /* 忽略 */ }
@@ -218,6 +222,8 @@ const updateKidCount = (cnt, id, count) => {
   if (busy.length) cnt.dataset.kids = busy.join(' '); else delete cnt.dataset.kids;
 };
 const kidsOf = id => nodes.filter(n => n.parent === id);
+// 列表滚下去了：伸到「猫窝」那一行里的 8px 裁掉（shell.css），回到顶上再露出第一行的猫耳
+$('tree').addEventListener('scroll', e => e.currentTarget.toggleAttribute('data-scrolled', e.currentTarget.scrollTop > 0), { passive: true });
 
 // 左栏搜索列出名字匹配的对话和上级，搜索时展开折叠的分支，不分大小写和全角半角。
 let treeQ = '';
@@ -243,6 +249,8 @@ function markLabel(label, name) {
 }
 
 // —— 左栏：树 ——
+// 收起的对话：下面有在等回答、干完没看的，这一行替它亮黄点（data-under）。跟自己的状态分开记：自己在忙、点开自己，都不该把下级的点弄没
+const kidsWait = id => nodes.some(k => k.id !== pick && k.id.startsWith(`${id}.`) && ['ask', 'done'].includes(phaseOf(k)));
 function drawTree() {
   const box = $('tree'), at = box.scrollTop;
   box.textContent = '';
@@ -265,11 +273,6 @@ function drawTree() {
     let cnt = top.querySelector('.count');
     if (homeKids && homeShut) { if (!cnt) { cnt = el('span', 'count'); top.querySelector('.hname').after(cnt); } updateKidCount(cnt, 'catbox', homeKids); } else cnt?.remove();
     if (homeKids) top.setAttribute('aria-expanded', String(!homeShut)); else top.removeAttribute('aria-expanded');
-    if (!nextPhase && homeShut) {
-      const under = nodes.filter(k => k.id.startsWith('catbox.')).map(phaseOf);
-      const p = under.includes('ask') ? 'ask' : under.includes('done') ? 'done' : '';
-      if (p) top.dataset.phase = p;
-    }
     top.onclick = () => {
       // 手机上选中了就直接切到对话（先顺滑切栏，动画落定再加载/唤醒对话，随后错峰预加载右栏）
       if (pick !== 'catbox') {
@@ -290,12 +293,7 @@ function drawTree() {
     if (hidden(n) || n.id === 'catbox') continue;
     const row = el('div', 'node');
     row.style.setProperty('--d', n.depth); row.dataset.depth = n.depth; row.dataset.id = n.id;
-    let p = phaseOf(n);
-    // 收起的父项目：下面有子项目在等回答或刚干完没看，父项目这一行替它亮黄点
-    if (!p && closed.has(n.id)) {
-      const under = nodes.filter(k => k.id.startsWith(`${n.id}.`)).map(phaseOf);
-      p = under.includes('ask') ? 'ask' : under.includes('done') ? 'done' : '';
-    }
+    const p = phaseOf(n);
     if (p) row.dataset.phase = p;
     if (n.bg) row.dataset.bg = '1';
     if (n.missing) row.dataset.missing = '1';
@@ -615,14 +613,14 @@ function loadTree() {
   })();
   return treeJob;
 }
-// 这台设备上按对话存的草稿、离线记录、模型选择：对话已经不在了（归档、删掉）就清掉——
+// 这台设备上按对话存的草稿、发过的话、离线记录、模型选择：对话已经不在了（归档、删掉）就清掉——
 // 不然以后在同一个地方建个同名的（编号一样），打开就冒出旧对话没发的话和聊天记录；没取到完整清单时不动
 function forgetGone() {
   if (!nodes.some(n => n.id === 'catbox')) return;
   const ids = new Set(nodes.map(n => n.id));
   try {
     for (const k of Object.keys(localStorage)) {
-      const m = k.match(/^(?:catbox-draft:|catbox-items:|catbox\.tune\.)(.+)$/);
+      const m = k.match(/^(?:catbox-draft:|catbox-said:|catbox-items:|catbox\.tune\.)(.+)$/);
       if (m && !ids.has(m[1])) localStorage.removeItem(k);
     }
   } catch { /* 存储用不了就算了 */ }
@@ -649,6 +647,8 @@ async function loadTreeOnce() {
     else if (!treeRetry) treeRetry = setTimeout(() => { treeRetry = 0; if (!document.hidden) void loadTree(); }, 5000);
     return;
   }
+  // 连不上电脑时拿到的是这台设备上存着的旧清单：手上有的更新就不换；头一次打开照画，但不当成「对话没了」去清东西
+  if (j.kept && nodes.length) return;
   clearTimeout(treeRetry); treeRetry = 0;
   if (j.stamp && built && j.stamp !== built) markUpdateReady(true);
   if (j.stamp && !built) built = j.stamp;
@@ -658,7 +658,7 @@ async function loadTreeOnce() {
   const before = JSON.stringify(nodes), tabsBefore = JSON.stringify(byId(pick)?.tabs || byId(pick)?.ui || []);
   nodes = j.nodes; home = j.home || ''; chatsDir = j.chats || '';
   void countArchived();
-  forgetGone();
+  if (!j.kept) forgetGone();
   if (booted && takeWantPick()) { drawTree(); revealPick(); return; }
   // 试用版：「平台」旁边挂上「试用版」、左栏打斜纹，和正式版一眼分得开
   if (j.computer && j.computer !== computerName) { computerName = j.computer; try { window.CatboxAndroid?.hostName?.(computerName); } catch { /* 旧安卓壳没有 */ } try { window.catbox?.hosts?.rename?.(computerName); } catch { /* 非桌面壳忽略 */ } drawHost(); }
@@ -880,12 +880,14 @@ const talks = new Map();
 let tuneNow = null, usageAt = 0;
 const maxTalks = () => (narrow.matches ? 3 : 6);
 const pendingDraft = new Map();
+// 这段对话页现在收掉或重载会不会打断人（在录音、传附件、有话正在发）
+const talkFree = f => { try { return f.contentWindow?.catboxCanReload?.() !== false; } catch { return true; } };
 function talkFrame(id) {
   let f = talks.get(id);
   if (!f) {
     // 先把多出来的旧框收掉，再开新的（同时只留当前可见的那一个连着 SSE，不占满同源连接；手机端上限更紧省内存）
     const limit = maxTalks();
-    for (const [k, x] of [...talks].filter(([k]) => k !== id).sort((a, b) => a[1].at - b[1].at)) { if (talks.size < limit) break; x.remove(); talks.delete(k); }
+    for (const [k, x] of [...talks].filter(([k, x]) => k !== id && talkFree(x)).sort((a, b) => a[1].at - b[1].at)) { if (talks.size < limit) break; x.remove(); talks.delete(k); }
     f = el('iframe'); f.setAttribute('aria-label', '对话'); f.allow = 'microphone *; clipboard-read *; clipboard-write *';
     f.src = `/term/chat?${new URLSearchParams({ id, tone: tone(), lang: curLang(), ...(narrow.matches ? { phone: '1' } : {}) })}`;   // 跟外壳同一种语言（外壳地址带 ?lang= 时也一样）
     f.dataset.loading = '1';
@@ -1653,6 +1655,8 @@ for (const id of ['desk-full', 'mtop-full']) $(id).onclick = () => setFull(true)
 try { window.CatboxAndroid?.fullscreen?.(false); } catch { /* 页面重载时安卓壳还停在全屏：还原 */ }
 $('full-exit').onclick = () => setFull(false);
 document.addEventListener('fullscreenchange', () => {
+  // 全屏的是某个框：页面里的视频自己按的，不归这里管（进来不退它，它退了也不跟着动）
+  if (document.fullscreenElement && document.fullscreenElement !== document.documentElement) return;
   if (document.fullscreenElement) { fsGen = fullGen; if (!fullView) document.exitFullscreen?.()?.catch?.(() => {}); return; }
   // 用户自己退了浏览器全屏（不是我们退的）：跟着退
   if (fullView && fsGen === fullGen) setFull(false);
@@ -1706,6 +1710,13 @@ window.catboxGo = (id, tabName) => {
   if (t) { tab = t.key; keep.set(`tab.${id}`, tab); rightPending = false; drawTabs(); }
   else if (sub) { tab = 'settings'; keep.set(`tab.${id}`, tab); keep.set(`set.${id}`, sub.key); rightPending = false; drawTabs(); views.get(`${id}|settings`)?.open?.(sub.key); }
   if (narrow.matches) slide('right');
+  return true;
+};
+// 安卓 App：点通知进来，打开那段对话；列表还没读到、没有这段时回 false（App 隔一会儿再试）
+window.catboxOpenChat = id => {
+  if (!byId(id)) return false;
+  choose(id, true); revealPick();
+  if (narrow.matches) slide('mid');
   return true;
 };
 // 桌面外壳菜单「管理与连接远端电脑…」：打开猫窝「设置 › 连接」
@@ -1802,7 +1813,7 @@ async function handleManualRefresh(btn) {
     if (f) {
       let draft = '';
       try { draft = f.contentDocument?.getElementById('text')?.value?.trim() || ''; } catch { /* 跨域忽略 */ }
-      if (draft) {
+      if (draft || !talkFree(f)) {
         f.contentWindow?.postMessage({ catbox: 'active', on: true }, '*');
       } else {
         f.src = verUrl(f.src, Date.now(), '_cb');
@@ -1888,6 +1899,8 @@ function syncDots() {
   const badge = $('navbadge');
   // 「列表」页签的黄点只跟列表里的黄点一致：有在等你回答或干完没看的才亮，在跑的不算
   if (badge) badge.hidden = !nodes.some(n => n.id !== pick && ['ask', 'done'].includes(phaseOf(n)));
+  // 收起的上级替下级亮的那个点一起算，两处才一致
+  for (const row of [$('home'), ...$('tree').querySelectorAll('.node')]) { const id = row.id === 'home' ? 'catbox' : row.dataset.id; row.toggleAttribute('data-under', closed.has(id) && kidsWait(id)); }
 }
 // 仅原地切换左栏选中态，不重建整棵树 DOM（找不到目标行时再兜底 drawTree）
 function markPick(id) {

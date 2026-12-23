@@ -80,11 +80,11 @@ export function createSession({ id, agent, options = {}, drivers = DRIVERS, cach
   // inFlight：本轮刚送给底层驱动、还没收到任何回复的原始用户文本；recoverTried：防发话期会话丢失死循环（每轮最多自动新开重发一次）
   let inFlight = '', recoverTried = 0;
 
-  const persist = (now = false) => {
+  const persist = (now = false, as = phase) => {
     if (!onItems || warming) return;
     if (now) {
       clearTimeout(saveTimer); saveTimer = null;
-      Promise.resolve(onItems(items.slice(), { native: driver?.id?.() || options.resume || '', phase })).catch(() => {});
+      Promise.resolve(onItems(items.slice(), { native: driver?.id?.() || options.resume || '', phase: as })).catch(() => {});
       return;
     }
     if (saveTimer) return;
@@ -141,7 +141,8 @@ export function createSession({ id, agent, options = {}, drivers = DRIVERS, cach
     close();
   }
   function close({ persist: wantPersist = true } = {}) {
-    if (wantPersist && ready && items.length) persist(true);
+    // 收掉就不会再变了：按已经停下存，最后一条（说到一半的回复、刚发还没回的话）也进档案
+    if (wantPersist && ready && items.length) persist(true, 'gone');
     clearTimeout(saveTimer); saveTimer = null;
     clearTimeout(holdTimer); holdTimer = null; held = null;
     if (phase !== 'gone') { clearInterval(ticker); clearTimeout(stopTimer); warming = false; phase = 'gone'; broadcast({ op: 'phase', phase, error: '', closed: true }); onChange(); }
@@ -236,7 +237,7 @@ export function createSession({ id, agent, options = {}, drivers = DRIVERS, cach
     const lastAi = history.findLastIndex(x => x?.k === 'ai' && String(x.text || '').trim());
     const heard = own.filter(x => x?.k === 'me').map(x => String(x.text || ''));
     const skip = new Set(skipTexts.map(t => String(t || '').trim()).filter(Boolean));
-    const missed = history.slice(lastAi + 1).filter(x => x?.k === 'me' && String(x.text || '').trim()).map(x => String(x.text).trim()).filter(t => !skip.has(t) && !heard.some(h => h.includes(t)));
+    const missed = history.slice(lastAi + 1).filter(x => x?.k === 'me' && String(x.text || '').trim()).map(x => String(x.text).trim()).filter(t => !skip.has(t) && !heard.some(h => h.includes(t)) && !String(options.prompt || '').includes(t));
     const parts = [];
     if (options.handoff) parts.push(options.handoff);
     // 新开的一段（原来那段接不上、没记下编号）又没有交接稿，或发话期会话失效被迫从零新开：把本地记录最近的往来附上，不然它会当成一段新对话
@@ -466,14 +467,17 @@ export function createSession({ id, agent, options = {}, drivers = DRIVERS, cach
       }
       if (queue.length && !swapping) flush();
     },
-    send(text) {
+    // by：'platform' 是平台代发的（执行待办、报错、跨对话），不是用户打的
+    send(text, { by = '' } = {}) {
       text = String(text || '').trim();
       if (!text || phase === 'gone') return false;
       recoverTried = 0;
-      const msg = { k: 'me', text, at: Date.now() };
+      const msg = { k: 'me', text, at: Date.now(), ...(by ? { by } : {}) };
       talked = true;
       if (limitAt) { limitAt = 0; tellLimit(); }
       push(msg);
+      // 平台代发的（定时、报错、执行待办……）不是用户在回答：排着，等用户答完、这一轮完了再送
+      if (by === 'platform' && phase === 'ask') { waiting.push(text); queue.push(text); return true; }
       // 在等你回答时直接打字：驱动能拿它当回答的（Claude），就当回答，不另排一条（排着的要等提问答完才送得到）
       if (phase === 'ask' && !swapping && !warming && driver?.answerText?.(text)) return true;
       if (phase === 'run' || phase === 'ask') waiting.push(text);

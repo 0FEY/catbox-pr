@@ -78,6 +78,10 @@ export function createAgentHost({ runtimeDir, archiveDir = '', drivers = DRIVERS
     cacheOps.set(id, next);
     return next;
   };
+  // 还没写完的存档：服务退出前等它们落盘（flush）
+  const writes = new Set();
+  const track = p => { writes.add(p); p.finally(() => writes.delete(p)).catch(() => {}); return p; };
+  const flush = (ms = 2000) => Promise.race([Promise.allSettled([...writes]), new Promise(r => setTimeout(r, ms))]);
   const readCache = async (id, spec) => {
     if (!spec || spec.prompt) return [];
     await (cacheOps.get(id) || Promise.resolve()).catch(() => {});
@@ -199,8 +203,8 @@ export function createAgentHost({ runtimeDir, archiveDir = '', drivers = DRIVERS
         bgBusy: () => stillWaiting(id),
         onNative: native => Promise.resolve(onNative(id, spec.agent, native, where.cwd || '')).catch(() => {}),
         onItems: (list, info) => {
-          archive?.append(id, list, { agent: spec.agent, native: info?.native || spec.resume || '', running: info?.phase === 'run', home: where.cwd || '' }).catch(e => console.error(`对话档案：${e.message}`));
-          return writeCache(id, spec.agent, info?.native || spec.resume || '', list, gen);
+          if (archive) void track(archive.append(id, list, { agent: spec.agent, native: info?.native || spec.resume || '', running: info?.phase === 'run', home: where.cwd || '' }).catch(e => console.error(`对话档案：${e.message}`)));
+          return track(writeCache(id, spec.agent, info?.native || spec.resume || '', list, gen));
         },
         ...tune,
       });
@@ -307,7 +311,7 @@ export function createAgentHost({ runtimeDir, archiveDir = '', drivers = DRIVERS
     let j;
     try { j = raw ? JSON.parse(raw) : {}; } catch { send(400, { error: '请求格式不正确' }); return true; }
     if (!j || typeof j !== 'object' || Array.isArray(j)) j = {};
-    if (p === '/api/agent/send') { send(s.send(j.text) ? 200 : 409, {}); return true; }
+    if (p === '/api/agent/send') { send(s.send(j.text, { by: j.by === 'platform' ? 'platform' : '' }) ? 200 : 409, {}); return true; }
     // 同一个 Agent 里换模型强度：这一段接着，不关
     if (p === '/api/agent/retune') { send(s.retune({ model: String(j.model || ''), effort: String(j.effort || ''), label: String(j.label || '') }) ? 200 : 409, {}); return true; }
     // 跨 Agent 切换状态（等待本轮/后台结束、正在切换、或取消）
@@ -413,5 +417,5 @@ export function createAgentHost({ runtimeDir, archiveDir = '', drivers = DRIVERS
     for (const id of [...sessions.keys()]) close(id);
     return interrupted;
   }
-  return { modeOf, setMode, sweep, canChat, open, close, clearCache, reload, reloadAll, holdForBackground, shutdown, pendingInterrupted, list, get, handle, platformNote, closeAll: () => { for (const id of [...sessions.keys()]) close(id); } };
+  return { modeOf, setMode, sweep, canChat, open, close, clearCache, reload, reloadAll, holdForBackground, shutdown, flush, pendingInterrupted, list, get, handle, platformNote, closeAll: () => { for (const id of [...sessions.keys()]) close(id); } };
 }

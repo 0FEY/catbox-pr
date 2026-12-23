@@ -1,4 +1,4 @@
-import { md, slug } from '../context/md.js';
+import { md, resolveRel, slug } from '../context/md.js';
 
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -25,25 +25,6 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => sync
 const params = new URLSearchParams(location.search);
 let curPath = params.get('path') || '';
 
-function resolveRel(baseDir, href) {
-  if (!href) return '';
-  if (/^file:\/\//i.test(href)) {
-    const clean = href.replace(/^file:\/\//i, '').replace(/^\/([a-zA-Z]:\/)/, '$1');
-    try { return decodeURIComponent(clean); } catch { return clean; }
-  }
-  if (href.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(href)) return href;
-  const [rel, hash] = href.split('#');
-  const normBase = String(baseDir || '').replace(/\\/g, '/');
-  const winDrive = /^([a-zA-Z]:)\/?(.*)$/.exec(normBase);
-  const prefix = winDrive ? `${winDrive[1]}/` : '/';
-  const parts = (winDrive ? winDrive[2] : normBase).split('/').filter(Boolean);
-  for (const seg of rel.replace(/\\/g, '/').split('/')) {
-    if (!seg || seg === '.') continue;
-    if (seg === '..') parts.pop();
-    else parts.push(seg);
-  }
-  return prefix + parts.join('/') + (hash ? `#${hash}` : '');
-}
 
 function renderCode(text, ext, lines) {
   let shown = text;
@@ -81,7 +62,7 @@ async function openFile(filePath) {
   // 换文件：先转圈，不留着上一份或空白
   box.replaceChildren(el('div', 'cb-loading'));
   const j = await fetch(`/api/file/read?path=${encodeURIComponent(filePath)}`, { cache: 'no-store' })
-    .then(r => r.json())
+    .then(r => (r.ok ? r.json() : null))
     .catch(() => null);
   if (curPath !== filePath) return;
   // 没读到（连不上）不算「没有这个文件」

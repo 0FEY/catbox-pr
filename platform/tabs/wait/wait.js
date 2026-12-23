@@ -20,14 +20,14 @@ async function up() {
 let svc = null, woke = false, leaving = false;
 async function check() {
   if (target && await up()) { leaving = true; location.replace(target); return; }
-  const list = id ? (await fetch(`/api/procs?id=${encodeURIComponent(id)}`).then(r => r.json()).catch(() => null))?.services || [] : [];
+  const list = id ? (await fetch(`/api/procs?id=${encodeURIComponent(id)}`).then(r => (r.ok ? r.json() : null)).catch(() => null))?.services || [] : [];
   svc = list.find(s => String(s.port) === port) || null;
   $('svc').textContent = svc ? svc.name : (port ? `127.0.0.1:${port}` : '');
   $('go').hidden = !svc?.managed;
   // 服务是按需起停、睡着了的：自动叫醒一次，听上就换回真页面
   if (svc?.asleep && !woke) {
     woke = true;
-    const r = await fetch('/api/procs/wake', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify({ port: svc.port, wait: 15000 }) }).then(x => x.json()).catch(() => null);
+    const r = await fetch('/api/procs/wake', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify({ port: svc.port, wait: 15000 }) }).then(async x => { const j = await x.json().catch(() => null); return x.ok ? j : (j && typeof j === 'object' ? { ...j, ok: false } : null); }).catch(() => null);
     if (r?.up) await check();
   }
 }
@@ -36,7 +36,7 @@ const why = text => { $('why').textContent = text || ''; $('why').hidden = !text
 const pollMs = Math.max(10, Math.min(2000, Number(q.get('pollMs')) || 800));
 $('go').onclick = async () => {
   $('go').disabled = true; why('');
-  const r = await fetch('/api/procs/start', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify({ owner: svc.owner, name: svc.name }) }).then(x => x.json()).catch(() => null);
+  const r = await fetch('/api/procs/start', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify({ owner: svc.owner, name: svc.name }) }).then(async x => { const j = await x.json().catch(() => null); return x.ok ? j : (j && typeof j === 'object' ? { ...j, ok: false } : null); }).catch(() => null);
   let ok = !r?.error;
   if (ok) { ok = false; for (let i = 0; i < 10 && !(ok = await up()); i++) await new Promise(res => setTimeout(res, pollMs)); }
   $('go').disabled = false;

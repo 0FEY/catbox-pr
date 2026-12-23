@@ -1,0 +1,30 @@
+#!/bin/zsh
+# 前台像人一样操作鼠标键盘（按源码哈希自动编译并缓存，无常驻进程）；用法跑 human 不带参数看
+set -euo pipefail
+
+script_dir="${0:A:h}"
+src="$script_dir/human.swift"
+cache_dir="${CATBOX_MAC_AX_CACHE:-$HOME/.cache/catbox-mac-ax}"
+mkdir -p "$cache_dir"
+
+hash="$(/usr/bin/shasum -a 256 "$src" | /usr/bin/awk '{print substr($1,1,12)}')"
+bin="$cache_dir/human-$hash"
+
+if [[ ! -x "$bin" ]]; then
+  if ! command -v swiftc >/dev/null 2>&1; then
+    echo "error: swiftc not found; install Xcode Command Line Tools (xcode-select --install)" >&2
+    exit 1
+  fi
+  tmp="$cache_dir/.human-$hash.$$"
+  trap 'rm -f "$tmp"' EXIT
+  swiftc -O -framework AppKit -framework CoreGraphics "$src" -o "$tmp" 2>&1 | grep -v "^$" >&2 || true
+  [[ -x "$tmp" ]] || { echo "error: 编译失败" >&2; exit 1; }
+  chmod +x "$tmp"
+  mv -f "$tmp" "$bin"
+  trap - EXIT
+  for old in "$cache_dir"/human-*(N); do
+    [[ "$old" != "$bin" ]] && rm -f "$old"
+  done
+fi
+
+exec "$bin" "$@"

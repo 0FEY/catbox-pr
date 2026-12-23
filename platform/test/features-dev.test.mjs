@@ -1060,6 +1060,65 @@ test('测试四类：每类都有自己的技能；优化、模拟点开「测�
   } finally { await rm(top, { recursive: true, force: true }); }
 });
 
+test('开发 › 推送状态：命令行手动 git push 成功后，不再继续显示早于该推送的按钮失败红条', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-stale-push-'));
+  const remote = path.join(top, 'remote.git');
+  const repo = path.join(top, 'repo');
+  const home = path.join(top, 'home');
+  await mkdir(home, { recursive: true });
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, stdio: 'pipe', encoding: 'utf8' });
+  try {
+    git(top, 'init', '--bare', remote);
+    await mkdir(repo, { recursive: true });
+    git(repo, 'init', '-b', 'main');
+    git(repo, 'config', 'user.email', 'test@example.com');
+    git(repo, 'config', 'user.name', 'Test');
+    git(repo, 'remote', 'add', 'origin', remote);
+    await writeFile(path.join(repo, 'a.txt'), 'v1\n');
+    git(repo, 'add', 'a.txt');
+    git(repo, 'commit', '-m', 'init');
+    git(repo, 'push', '-u', 'origin', 'main');
+
+    // 模拟一次早于后续命令行推送的按钮失败记录
+    const oldFailAt = Date.now() - 60_000;
+    const staleFail = { running: false, ok: false, at: oldFailAt, error: '旧的推送失败', logId: 'old1' };
+    const dev = createDev({
+      home,
+      selfDir: repo,
+      tree: { nodes: async () => [{ id: 'catbox', name: '猫窝', dir: repo }] },
+      buttonJobs: { state: () => staleFail },
+      todoFile: path.join(home, 'todos.json'),
+    });
+    const get = async p => {
+      let out;
+      await dev.handle({ req: { method: 'GET' }, res: {}, url: new URL(`http://127.0.0.1${p}`), send: (s, b) => { out = { s, b }; }, body: async () => ({}) });
+      return out;
+    };
+
+    // 在失败记录之后，命令行成功推送了一次新提交
+    await writeFile(path.join(repo, 'a.txt'), 'v2\n');
+    git(repo, 'add', 'a.txt');
+    git(repo, 'commit', '-m', 'fix');
+    git(repo, 'push');
+
+    // 即使后面又产生了新的未推送提交，也不应把旧失败红条复活
+    await writeFile(path.join(repo, 'a.txt'), 'v3\n');
+    git(repo, 'add', 'a.txt');
+    git(repo, 'commit', '-m', 'next');
+
+    const ov = await get('/api/dev');
+    assert.equal(ov.s, 200);
+    assert.equal(ov.b.push.ok, null, 'overview 不再展示已过期的按钮推送失败');
+    assert.ok(!ov.b.push.error);
+
+    const st = await get('/api/dev/push');
+    assert.equal(st.s, 200);
+    assert.equal(st.b.ok, null, 'GET /api/dev/push 不再展示已过期的按钮推送失败');
+  } finally {
+    await rm(top, { recursive: true, force: true });
+  }
+});
+
 test('待议选项 key 归一化：传入多字符英文词（如 zh / browser）统一归成 A、B 单字母序号，不撑爆方块', async () => {
   const { normalizeOptions, matchDirectPick } = await import('../tabs/dev/triage.js');
   const opts = normalizeOptions([

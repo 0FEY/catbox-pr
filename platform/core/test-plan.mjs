@@ -4,7 +4,7 @@
 //   推送档每个文件碰过哪些源文件记在 test-touch.json（推送档跑的时候记），提交时拿改动的文件去对，对上的推送档测试一起跑、不计时。
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +22,22 @@ export function calmMedian(runs, cpus = availableParallelism()) {
 export const isPushTest = f => f.endsWith('.push.test.mjs');
 
 // 当前分支相对 main（含工作区未提交改动）在 dir 目录下的补丁指纹：无冲突 rebase main 后指纹不变，免重跑提交档；改了代码或解冲突改了内容指纹就变
+// 这个目录的测试管到哪些代码：平台的测试还守着共用技能、总规范和钩子（改了技能也得重跑），模板只管自己。
+// top 是仓库根，rel 是目录相对它的路径；回相对仓库根的路径，指纹、改动补丁、要不要跑测试都用这一份
+export const PLATFORM_COVER = ['platform', 'skills', 'AGENTS.md', 'DESIGN.md', '.githooks'];
+export const coverOf = (top, rel) => (rel === 'platform' ? PLATFORM_COVER.filter(p => existsSync(path.join(top, p))) : [rel || '.']);
+export const platformTouched = files => files.some(f => PLATFORM_COVER.some(p => f === p || f.startsWith(`${p}/`)));
+
+// 一批步骤跑完：各多少、算不算过、退出码（跳过的不算没过）
+export function tally(results) {
+  const bad = results.filter(r => !r.ok && !r.skipped);
+  return { pass: results.filter(r => r.ok).length, fail: bad.length, skipped: results.filter(r => r.skipped).length, ok: !bad.length, failed: bad.map(r => r.name), code: bad.length ? 1 : 0 };
+}
+// 推送档测完能不能给 Windows 实机换装：整档跑的、本机几步都没挂
+export const mayDeploy = ({ only = [], results = [] }) => !only.length && tally(results).ok;
+// 导出测试的红线几步（文件、凭据、私人词、密钥、逐文件）有没过的：后面费时间的自测不跑
+export const redLine = results => results.some(r => ['files', 'content', 'words', 'secrets', 'ai'].includes(r.id) && !r.ok && !r.skipped);
+
 export function patchStamp(dir) {
   const git = (...a) => {
     try { return execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, maxBuffer: 64 << 20 }); }
@@ -29,16 +45,17 @@ export function patchStamp(dir) {
   };
   const top = git('rev-parse', '--show-toplevel').trim();
   if (!top) return '';
-  const realDir = (() => { try { return realpathSync(dir); } catch { return path.resolve(dir); } })();
+  const cover = coverOf(top, git('rev-parse', '--show-prefix').trim().replace(/\/+$/, ''));
   const branch = git('rev-parse', '--abbrev-ref', 'HEAD').trim();
   const base = (branch && branch !== 'main' ? git('merge-base', 'HEAD', 'main').trim() : '') || 'HEAD';
-  const diff = git('diff', '--no-color', '--no-ext-diff', base, '--', '.');
-  const untracked = git('ls-files', '--others', '--exclude-standard', '--', '.').split('\n').filter(Boolean).sort();
+  const whole = (...a) => git('-C', top, ...a);
+  const diff = whole('diff', '--no-color', '--no-ext-diff', base, '--', ...cover);
+  const untracked = whole('ls-files', '--others', '--exclude-standard', '--', ...cover).split('\n').filter(Boolean).sort();
   if (!diff && !untracked.length) return '';
   const h = createHash('sha256').update(diff);
   for (const f of untracked) {
     h.update(`\0${f}\0`);
-    try { h.update(readFileSync(path.join(realDir, f))); } catch { /* 忽略不可读文件 */ }
+    try { h.update(readFileSync(path.join(top, f))); } catch { /* 忽略不可读文件 */ }
   }
   return h.digest('hex').slice(0, 16);
 }
@@ -104,7 +121,7 @@ export const EXPORT_REVIEW = [
   { id: 'content', name: '本机路径与凭据', desc: '本机用户目录、个人邮箱、私钥、常见令牌和凭据字段' },
   { id: 'words', name: '私人词', desc: '私人词表逐字查，和私人资料对照列出可疑词组' },
   { id: 'secrets', name: '密钥扫描', desc: 'gitleaks 和 trufflehog 查各种密钥格式' },
-  { id: 'ai', name: '逐文件审查', desc: 'Agent 把每个文件读一遍，找真人名字、地点、账号、私人链接、安全漏洞和确定的 bug（没改的文件不再问）' },
+  { id: 'ai', name: '逐文件审查', desc: 'Agent 把每个文件读一遍，找真人名字、地点、账号、私人链接、安全漏洞（没改的文件不再问）' },
   { id: 'tests', name: '导出仓库自测', desc: '导出的每个仓库自己的测试全过' },
   { id: 'windows', name: 'Windows 实机自测', desc: '导出的每个仓库原样搬到配好 SSH 的 Windows 电脑上，照新用户签出的样子把自己的测试再跑一遍（没配就跳过）' },
   { id: 'history', name: '上线仓库历史', desc: '本机要推的公开仓库全部分支、标签、作者、提交说明里没有私人词和密钥' },

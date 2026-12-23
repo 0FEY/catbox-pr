@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { readJson, writeJson } from '../lib/agent/jsonfile.mjs';
-import { alive as aliveDefault, ancestors, cwdMap, descendants, etimeMs as etimeOs, listeners as listenersDefault, processRows, shellArgv, spawnCommand, startedAt, systemProgram, withPath, openLog } from '../lib/os.mjs';
+import { alive as aliveDefault, ancestors, badExit, cwdMap, descendants, etimeMs as etimeOs, listeners as listenersDefault, processRows, shellArgv, spawnCommand, startedAt, systemProgram, withExitCode, withPath, openLog } from '../lib/os.mjs';
 import { sameProc } from './proc-id.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -105,6 +105,11 @@ export function createRuns({
   const idleSince = new Map(), emuSeen = new Map(), stopping = new Set();
   const changed = () => onChange?.();
   const logOf = id => path.join(logs, `run-${id}.log`), exitOf = id => path.join(logs, `run-${id}.exit`);
+  // 这个主服务自己起的：退出当场就知道；上一个主服务起的没了，sweep 照退出码补报
+  const mine = new Set();
+  const crashed = (r, code) => alerts?.report({ to: r.from || 'catbox', title: `后台进程「${r.name}」出错退出`, text: [
+    `⚠️【后台进程「${r.name}」自己出错退出了（退出码 ${code}）】`, `日志：${logOf(r.id)}`, `命令（在 ${r.cwd} 里跑）：${r.command}`, '',
+    '平台发来的：这是这段对话用 catbox-run 起的后台进程。看日志查清为什么退出；还需要它就修好再起，不需要了就回一句说明，第一行以 ⚠️ 开头。'].join('\n') }).catch(() => {});
   // 登记的进程号还是不是当初那个（进程号会被系统复用）：不是的不收、只划掉；登记时间用真钟（reg），以前的登记看 at
   const same = r => sameProc({ pid: r.pid, at: r.reg || r.at }, { alive, startedAt: born });
   // 读改写 runs.json 排队：起、认领、停、清扫一次只走一个，免得互相覆盖
@@ -131,11 +136,11 @@ export function createRuns({
     const fd = openLog(logOf(id));
     const observed = typeof onExit === 'function';
     // keepExit：退出码另写进文件，主服务重启后照样问得到（result）
-    const line = observed && Array.isArray(argv) ? argv : [...shell, command];
+    const line = observed && Array.isArray(argv) ? argv : keepExit || observed ? [...shell, command] : [shell[0], ...withExitCode(shell, command)];
     const [bin, ...args] = keepExit ? [process.execPath, RUN_EXIT, exitOf(id), ...line] : line;
     let child;
     try {
-      child = spawnCommand(bin, args, { cwd: cwd || undefined, detached: true, stdio: ['ignore', fd, fd], env: { ...withPath(process.env), ...(port ? { PORT: String(port) } : {}), ...env } });
+      child = spawnCommand(bin, args, { cwd: cwd || undefined, detached: true, stdio: ['ignore', fd, fd], env: { ...withPath(process.env), ...(keepExit || observed ? {} : { CATBOX_CODE: exitOf(id) }), ...(port ? { PORT: String(port) } : {}), ...env } });
     } finally {
       try { closeSync(fd); } catch { /* ignore */ }
     }
@@ -149,13 +154,12 @@ export function createRuns({
     }
     // 自己出错退出的（不是我们收的、不是被信号杀的）：报给起它的对话；一秒内就退的 catbox-run 当场已经说了，不再报
     const bornAt = Date.now();
+    mine.add(id);
     child.once('exit', code => {
       changed();
+      if (!observed && !keepExit) void rm(exitOf(id), { force: true }).catch(() => {});
       if (observed || stopping.delete(child.pid) || !(code > 0) || !alerts || Date.now() - bornAt < 1000) return;
-      const r = { name: String(name || command.slice(0, 40)), from: String(from) };
-      alerts.report({ to: r.from || 'catbox', title: `后台进程「${r.name}」出错退出`, text: [
-        `⚠️【后台进程「${r.name}」自己出错退出了（退出码 ${code}）】`, `日志：${logOf(id)}`, `命令（在 ${cwd || process.cwd()} 里跑）：${command}`, '',
-        '平台发来的：这是这段对话用 catbox-run 起的后台进程。看日志查清为什么退出；还需要它就修好再起，不需要了就回一句说明，第一行以 ⚠️ 开头。'].join('\n') }).catch(() => {});
+      void crashed({ id, name: String(name || command.slice(0, 40)), from: String(from), command, cwd: cwd || process.cwd() }, code);
     });
     const runs = await readJson(book, {});
     runs[id] = { id, from: String(from), name: String(name || command.slice(0, 40)), command, cwd: cwd || process.cwd(), port, pid: child.pid, idle: Math.max(0, Number(idle ?? IDLE_MIN)), at: now(), reg: Date.now(), ...(keepExit ? { keepExit: true } : {}) };
@@ -239,7 +243,13 @@ export function createRuns({
     const runs = await readJson(book, {}), nodes = await owners(), busyNow = await busy();
     let dirty = false;
     for (const r of Object.values(runs)) {
-      if (!same(r) && !(r.port && (await listeners()).has(r.port))) { delete runs[r.id]; idleSince.delete(r.id); dirty = true; continue; }
+      if (!same(r) && !(r.port && (await listeners()).has(r.port))) {
+        if (!mine.has(r.id) && !r.adopted && !r.keepExit) {
+          const code = Number((await readFile(exitOf(r.id), 'utf8').catch(() => '')).trim() || NaN);
+          if (badExit(code)) void crashed(r, code);
+        }
+        if (!r.keepExit) await rm(exitOf(r.id), { force: true }).catch(() => {});
+        delete runs[r.id]; idleSince.delete(r.id); dirty = true; continue; }
       let why = '';
       if (r.from && !nodes.has(r.from)) why = '起它的对话没了';
       else if (r.cwd && !exists(r.cwd)) why = '工作目录没了';

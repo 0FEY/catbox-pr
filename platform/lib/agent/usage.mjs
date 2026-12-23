@@ -243,11 +243,11 @@ export function createUsage({ run = runCmd, codex = codexLimits, ttl = TTL, now 
     cache.set(agent, { at: had?.at || 0, data: had?.data, job });
     return job;
   }
-  // 缓存里有窗口的重置时间已经过了：那份数据作废，要马上重新拉
-  const overdue = data => { let hit = false; JSON.stringify(data || {}, (k, v) => { if (k === 'resetAt' && v > 0 && v <= now()) hit = true; return v; }); return hit; };
+  // 取到以后有窗口过了重置时间：那份数据作废，要马上重新拉。取的时候就已经过了的不算（记录旧、还没再用过），不然每次都当过期、取个没完
+  const overdue = (data, at) => { let hit = false; JSON.stringify(data || {}, (k, v) => { if (k === 'resetAt' && v > at && v <= now()) hit = true; return v; }); return hit; };
   async function raw(agent) {
     const had = cache.get(agent);
-    if (had?.data && (now() - had.at < ttl || (had.data.holdUntil || 0) > now()) && !overdue(had.data)) return had.data;
+    if (had?.data && (now() - had.at < ttl || (had.data.holdUntil || 0) > now()) && !overdue(had.data, had.at)) return had.data;
     // 已有旧缓存：立即先返回旧缓存，同时后台静默刷新（SWR），绝不让界面变空
     if (had?.data) {
       if (!had.job) void refresh(agent, had).catch(() => {});

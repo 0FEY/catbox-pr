@@ -10,7 +10,7 @@ const mjs = d => readdirSync(path.join(plat, d)).filter(f => f.endsWith('.mjs'))
 
 test('服务端报错都有英文', () => {
   const words = readFileSync(path.join(plat, 'web/i18n.js'), 'utf8');
-  const files = [...mjs('core'), ...mjs('lib/agent'), 'server.mjs', 'lib/server.mjs'];
+  const files = [...mjs('core'), ...mjs('lib/agent'), ...mjs('lib/term'), 'server.mjs', 'lib/server.mjs'];
   const missing = [];
   for (const f of files) {
     const src = readFileSync(path.join(plat, f), 'utf8');
@@ -61,4 +61,16 @@ test('英文词典里一个中文只有一条（重复的后一条悄悄盖掉�
   }
   assert.ok(seen.size > 100, '读到了词典');
   assert.deepEqual(dup, []);
+});
+
+test('一行里带条件的报错、发给界面的结论也都有英文', () => {
+  const words = readFileSync(path.join(plat, 'web/i18n.js'), 'utf8'), missing = [];
+  for (const f of [...mjs('core'), ...mjs('lib/agent'), ...mjs('lib/term'), 'server.mjs', 'lib/server.mjs']) {
+    if (f.endsWith('phone-notify.mjs')) continue;   // 自带中英两套
+    for (const line of readFileSync(path.join(plat, f), 'utf8').split('\n')) {
+      if (!/new Error\(|\berror: |errs\.push\(|userMessage|summary: /.test(line) || line.trim().startsWith('//')) continue;
+      for (const [, s] of line.matchAll(/'([^'`$]*[一-鿿]{2}[^'`$]*)'/g)) if (!words.includes(`'${s}'`) && !words.includes(`"${s}"`)) missing.push(`${f}：${s}`);
+    }
+  }
+  assert.deepEqual(missing, [], '这几句在 web/i18n.js 里没有英文');
 });

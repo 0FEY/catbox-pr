@@ -107,6 +107,7 @@ export function createLimits({ chat, agents, switcher, store, file = '', every =
       if (!entry || !(await hasQuota(entry.agent, entry.model))) continue;
       const from = list.find(m => `${m.agent}:${m.model}` === curKey);
       const label = `${entry.group} ${entry.name}`;
+      const text = `${from ? `${from.group} ${from.name}` : '刚才的模型'}额度用完了，换成 ${label} 接着做刚才没做完的事。`;
       log(`额度：${id} 换给 ${key}`);
       try {
         const effort = entry.efforts?.includes(want) ? want : '';
@@ -114,9 +115,13 @@ export function createLimits({ chat, agents, switcher, store, file = '', every =
         if (cur?.agent === entry.agent) {
           const r = await chat.term('agent/retune', { method: 'POST', id, body: { model: entry.model, effort, label } }).catch(() => null);
           if (!r?.ok) await switcher.retune(id, { model: entry.model, effort });
-        } else await switcher.move(id, entry.agent);
+        } else {
+          // 后台还有任务在跑：等它跑完才换得过去，这句也等换好了由那边说；这会儿发只会又撞上旧 Agent 的额度
+          const r = await switcher.move(id, entry.agent, { model: entry.model, effort, label, say: text });
+          if (r?.held) return;
+          if (r?.said) return;
+        }
       } catch (e) { log(`额度：${id} 换 ${key} 没换成：${e.message || e}`); continue; }
-      const text = `${from ? `${from.group} ${from.name}` : '刚才的模型'}额度用完了，换成 ${label} 接着做刚才没做完的事。`;
       if (!(await say(id, text))) await again(id, at, text);
       return;
     }

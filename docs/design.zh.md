@@ -41,5 +41,5 @@
 
 ## 6. 开发
 
-- 改代码在 Git 工作树里改，在试用版（4510/4511）里验，测完再合回 `main`。
+- 改代码在 Git 工作树里改，在试用版（`platform/bin/staging.mjs`）里验，测完再合回 `main`。
 - 后台进程一律经 `platform/bin/catbox-run.mjs` 起，记在对话名下，用完就收。

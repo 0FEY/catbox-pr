@@ -2,12 +2,13 @@
 // 编号是项目编号（core/tree.mjs），一段在哪个目录、用哪个 Agent、接哪段去问主服务（/api/talk/resolve），底下新开了一段报给主服务记下。
 // 单独一个进程（4501，只听本机）：重启主服务不打断对话。Agent 操作电脑的权限按“谁带起来的”算，所以它要由平常用的那个程序带起来（scripts/start.sh）。
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { realpathSync } from 'node:fs';
 import { createTerm as createService } from './lib/term/service.mjs';
 import { idOk } from './core/tree.mjs';
 import { holdsBack } from './lib/start-plan.mjs';
-import { homeDir, personalDir } from './server.mjs';
+import { defaultChats, homeDir, personalDir } from './server.mjs';
+import { assertIsolated, prodDirs } from './lib/isolate.mjs';
 import { HISTORY } from './core/personal.mjs';
 
 // 收闲着的对话之前问主服务：后台还等着东西（后台命令、Monitor、回来时间）的不收，只等别的对话回话的照收；问不到当它在等
@@ -31,6 +32,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   { const { pathKey, withPath } = await import('./lib/os.mjs'); process.env[pathKey()] = withPath(process.env)[pathKey()]; }
   const { killAll, reapStale, usePidBook } = await import('./lib/agent/proc.mjs');
   (await import('./lib/stamp.mjs')).stampConsole();
+  if (process.env.CATBOX_STAGING) assertIsolated({ prod: prodDirs(path.dirname(fileURLToPath(import.meta.url))), home: homeDir(), dataDir: personalDir(), chatsDir: defaultChats() });
   const run = path.join(homeDir(), 'run');
   // 上次意外退出留下的 Agent 进程先收掉；这次起的都记一笔，退出时连子进程一起收
   const pids = path.join(run, 'agent-pids.json');
@@ -39,10 +41,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   usePidBook(pids);
   let chat = null, shuttingDown = false;
   process.on('exit', killAll);
-  const bye = () => {
+  const bye = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    try { chat?.agents?.shutdown(); } catch {}
+    // 收掉各段时存的最后几句写完再退（最多等 2 秒）
+    try { chat?.agents?.shutdown(); await chat?.agents?.flush(); } catch {}
     killAll();
     process.exit(0);
   };

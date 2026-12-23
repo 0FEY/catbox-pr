@@ -77,7 +77,8 @@ self.addEventListener('message', e => { if (e.data?.catbox === 'keep' && Array.i
 
 async function save(key, res) {
   const now = Date.now();
-  if (/\/api\//.test(new URL(key).pathname) && now - (lastPut.get(key) || 0) < NOISY_MS) return;
+  // 左栏清单一有变就存（新建的对话马上断网也在里面），别的接口太频繁的隔一阵存一次
+  if (/\/api\//.test(new URL(key).pathname) && new URL(key).pathname !== '/api/tree' && now - (lastPut.get(key) || 0) < NOISY_MS) return;
   lastPut.set(key, now);
   const cache = await caches.open(CACHE);
   await cache.put(key, res);
@@ -107,6 +108,15 @@ function notSaved(url) {
   return new Response(html, { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
 }
 
+// 存着的左栏清单打上记号：外壳不拿旧清单判断哪些对话没了
+async function stale(url, res) {
+  if (url.pathname !== '/api/tree') return res;
+  const j = await res.clone().json().catch(() => null);
+  if (!j || typeof j !== 'object') return res;
+  const headers = new Headers(res.headers); headers.delete('Content-Length'); headers.delete('Content-Encoding');
+  return new Response(JSON.stringify({ ...j, kept: true }), { status: 200, headers });
+}
+
 self.addEventListener('fetch', e => {
   const req = e.request, url = new URL(req.url);
   // ?probe=1：外壳「重试」要真问电脑，不拿存着的
@@ -116,8 +126,9 @@ self.addEventListener('fetch', e => {
     if (req.mode === 'navigate' && url.searchParams.get('boot') === '1') doubt = true;
     const rawNet = fetch(req);
     const net = rawNet.then(async res => {
-      // 服务端重启等瞬时 5xx 不当作成功响应覆盖缓存，有存货时优先用存货
-      if (res.status >= 500) return null;
+      // 页面和静态文件：服务端重启等瞬时 5xx 不覆盖缓存，有存货时优先用存货。
+      // 接口：电脑明明回了出错，照实给页面（页面自己说没读到），不拿旧数据冒充现在的
+      if (res.status >= 500) return /\/api\//.test(url.pathname) ? res : null;
       doubt = false; down = false;
       if (cacheable(res)) {
         // 存和顺带存整页文件夹都放后台，不拖慢这次回应（回应先拿了存着的那份时事件已经结束，就不再延寿）
@@ -135,13 +146,13 @@ self.addEventListener('fetch', e => {
       // 后台仍继续刷新缓存；如果这次不是冷启动而是明确离线/失败，提醒外壳查心跳
       try { e.waitUntil(net.catch(() => null)); } catch { /* 忽略 */ }
       if (!doubt) void hint();
-      return kept;
+      return stale(url, await kept);
     }
     const wait = doubt && has ? BOOT_WAIT_MS : /\/api\//.test(url.pathname) ? API_WAIT_MS : WAIT_MS;
     const late = new Promise(r => setTimeout(() => r(null), wait));
     const got = await Promise.race([net.catch(() => null), late]);
     if (got) return got;
-    if (has) { down = true; void hint(); return kept; }
+    if (has) { down = true; void hint(); return stale(url, await kept); }
     // 打开页面（含右栏框里的）连不上又没存过：给一张说明页，不露浏览器自己的错误页
     return req.mode === 'navigate' ? rawNet.catch(() => notSaved(url)) : rawNet;
   })());

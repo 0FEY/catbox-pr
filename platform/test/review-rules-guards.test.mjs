@@ -229,7 +229,7 @@ test('2/9/11 服务端接口守卫：Origin: null 403、/api/talk/* 旧名兼容
     const extraReads = [
       '/api/chat/icon?id=x', '/api/chat/resolve?id=x',
       '/api/chat/read?id=x&limit=5', '/api/chat/older?id=x',
-      '/api/compat', '/api/context?id=x', '/api/dev/test-tier', '/api/dev/push-history', '/api/dev/todos?id=x',
+      '/api/compat', '/api/context?id=x', '/api/android/update', '/api/dev/test-tier', '/api/dev/push-history', '/api/dev/todos?id=x',
       '/api/dev/dbs?id=x', '/api/dev/logs?id=x',
       '/api/files?id=x',
       '/api/trash', '/api/skills', '/api/skills/slash?id=x',
@@ -250,10 +250,10 @@ test('2/9/11 服务端接口守卫：Origin: null 403、/api/talk/* 旧名兼容
 
 // 4. worktree-done 停试用版 / 收进程 / 删分支 / 冲突不合
 test('4. worktree-done：冲突不合不删、正常合回并收工作树进程与删分支、含停试用版守卫', async () => {
-  // 源码守卫：确认停试用版（4510/4511 + staging.sh stop）逻辑存在
+  // 源码守卫：停的是这份工作树自己的试用版（端口各套不同，问它自己），不按写死的端口找
   const wdSrc = await readFile(path.join(plat, 'bin', 'worktree-done.mjs'), 'utf8');
-  assert.match(wdSrc, /\[4510,\s*4511\]/, 'worktree-done 应检查 4510/4511 试用版监听端口');
-  assert.match(wdSrc, /staging\.sh.*stop/, 'worktree-done 应调用 staging.sh stop 停试用版');
+  assert.match(wdSrc, /\[staging, 'info'\][\s\S]{0,400}staging\.sh[\s\S]{0,60}'stop'/);
+  assert.doesNotMatch(wdSrc, /451[01]/);
 
   const top = await mkdtemp(path.join(tmpdir(), 'catbox-wt-guard-'));
   const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -558,8 +558,10 @@ test('13. 模板页守卫：自包含模板页全量具备 .cb-loading + loading
     assert.doesNotMatch(text, /4500\/api\/theme/, `${rel} 严禁硬编码轮询 4500/api/theme`);
   }
 
-  // 已接入外壳双语协议的模板文件守卫（kidstudy / life/tasks / vibecut/engine 待 fix-todo-i18n 合并后纳入）
+  // 已接入外壳双语协议的模板文件守卫
   const i18nFiles = [
+    'templates/kidstudy/web/lang.js',
+    'templates/life/tasks/web/lang.js',
     'templates/media/media/web/lang.js',
     'templates/trip-planner/app/src/i18n.ts',
     'templates/vibecut/web/recorder/app.js',

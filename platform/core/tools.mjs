@@ -7,14 +7,13 @@ import { mkdir, readdir, rm, writeFile, open } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { findCommand, spawnShell, withPath } from '../lib/os.mjs';
+import { findCommand, osKey, spawnShell, withPath } from '../lib/os.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const REGISTRY = path.join(here, '..', 'tools.json');
 // 几百兆以上的：Agent 用 ensure 装之前先问用户
 export const ASK_MB = 300;
 const ID_OK = /^[a-z0-9][a-z0-9-]{0,40}$/;
-const osKey = (p = process.platform) => (p === 'darwin' ? 'mac' : p === 'win32' ? 'win' : 'linux');
 const HOMEBREW = '/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"';
 
 export function loadRegistry(file = REGISTRY) {
@@ -27,8 +26,9 @@ export function normRequires(list) {
 // Playwright 放浏览器的地方：PLAYWRIGHT_BROWSERS_PATH，不给按系统
 export function playwrightCache({ env = process.env, home = homedir(), platform = process.platform } = {}) {
   if (env.PLAYWRIGHT_BROWSERS_PATH) return env.PLAYWRIGHT_BROWSERS_PATH;
-  if (platform === 'darwin') return path.join(home, 'Library/Caches/ms-playwright');
-  if (platform === 'win32') return path.join(env.LOCALAPPDATA || path.join(home, 'AppData/Local'), 'ms-playwright');
+  const os = osKey(platform);
+  if (os === 'mac') return path.join(home, 'Library/Caches/ms-playwright');
+  if (os === 'win') return path.join(env.LOCALAPPDATA || path.join(home, 'AppData/Local'), 'ms-playwright');
   return path.join(home, '.cache/ms-playwright');
 }
 

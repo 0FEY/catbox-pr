@@ -197,3 +197,11 @@ test('简介展示 GitHub 同款 README：猫窝与带 oss/root 或根目录 REA
     await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test('resolveRel：Markdown 里百分比编码的中文和空格相对路径解开再拼，保留 #hash 和 ..', async () => {
+  const { resolveRel } = await import('../tabs/context/md.js');
+  assert.equal(resolveRel('/a/b/docs', '%E8%AF%B4%E6%98%8E%201.md#sec'), '/a/b/docs/说明 1.md#sec');
+  assert.equal(resolveRel('/a/b/docs', '../%E9%85%8D%E5%9B%BE/a%20b.png'), '/a/b/配图/a b.png');
+  assert.equal(resolveRel('/a/b', 'bad%ZZ.md'), '/a/b/bad%ZZ.md', '解不开的照原样');
+  assert.equal(resolveRel('/a/b', 'file:///tmp/%E6%B5%8B%E8%AF%95.md'), '/tmp/测试.md');
+});

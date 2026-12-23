@@ -64,8 +64,9 @@ function draw(c) {
   const copyBtn = el('button', 'cm-copy', T('复制'));
   copyBtn.type = 'button';
   copyBtn.onclick = async () => {
-    try { await navigator.clipboard.writeText(c.fullHash || c.hash); } catch { /* 无剪贴板权限时忽略 */ }
-    copyBtn.textContent = T('已复制');
+    let ok = true;
+    try { await navigator.clipboard.writeText(c.fullHash || c.hash); } catch { ok = false; }
+    copyBtn.textContent = T(ok ? '已复制' : '没复制上');
     setTimeout(() => { if (copyBtn.isConnected) copyBtn.textContent = T('复制'); }, 1500);
   };
   hwrap.append(hashEl, copyBtn);

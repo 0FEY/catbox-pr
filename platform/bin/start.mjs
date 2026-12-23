@@ -9,13 +9,14 @@
 //       node platform/bin/start.mjs down            收工：连试用版和没人认领的残留全部收掉（bin/down.mjs；桌面外壳退出时调）
 //       node platform/bin/start.mjs boot            先收工再全新起两个（桌面外壳打开时调）
 // 起停只有这一份做法：桌面外壳（Mac、Windows）直接调它，macOS 命令行的 scripts/start.sh 补好 PATH 转给它（start.sh restart = boot）。
-import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, openSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { IS_WIN, killTree, portPids, processRows, psArgs, withPath } from '../lib/os.mjs';
+import { IS_WIN, killTree, portPids, processRows, spawnAway, withPath } from '../lib/os.mjs';
 import { homeTag } from '../lib/home-tag.mjs';
+import { foreign } from '../lib/own-port.mjs';
 import { busySessions, downRunning, markRestartBy, mustLeaveTree, serviceEnv, stale, staleHolders, underAny } from '../lib/start-plan.mjs';
 import { homeDir } from '../lib/home.mjs';
 
@@ -31,18 +32,13 @@ function run(script, log) {
   mkdirSync(path.join(home, 'run'), { recursive: true });
   writeFileSync(path.join(home, 'run', `${log}.started`), '');
   const env = withPath({ ...serviceEnv(process.env), CATBOX_HOME: home });
-  if (IS_WIN) {
-    // Windows：detached 起的进程没有控制台，它跑的每个命令行程序都会弹一个黑窗口。经 PowerShell 的 Start-Process -WindowStyle Hidden 起，
-    // 服务带一个看不见的控制台，下面所有进程都继承它；它是 PowerShell 起的（不在本进程的作业里），本脚本退出也不带走它。错误输出另记在 <名>.err.log
-    const q = v => `'${String(v).replace(/'/g, "''")}'`;
-    const ps = `Start-Process -WindowStyle Hidden -FilePath ${q(process.execPath)} -ArgumentList ${q(`"${path.join(plat, script)}"`)} -WorkingDirectory ${q(plat)} -RedirectStandardOutput ${q(path.join(home, 'logs', `${log}.log`))} -RedirectStandardError ${q(path.join(home, 'logs', `${log}.err.log`))}`;
-    execFileSync('powershell.exe', psArgs(ps), { env, stdio: 'ignore', windowsHide: true });
-    return;
-  }
-  const fd = openSync(path.join(home, 'logs', `${log}.log`), 'a');
-  spawn(process.execPath, [path.join(plat, script)], { cwd: plat, detached: true, stdio: ['ignore', fd, fd], env }).unref();
+  spawnAway([path.join(plat, script)], { cwd: plat, env, log: path.join(home, 'logs', `${log}.log`) });
 }
-async function stop(p) { for (const pid of await portPids(p)) killTree(pid, 'SIGTERM'); for (let i = 0; i < 30 && await up(p); i++) await sleep(200); }
+async function stop(p) {
+  // 端口后来给了另一套猫窝或别的程序：不是自己的不收
+  if (await foreign(p, { home, plat, kind: p === port ? 'main' : 'chat' })) { console.error(`端口 ${p} 上的不是这一套，没动它`); return; }
+  for (const pid of await portPids(p)) killTree(pid, 'SIGTERM'); for (let i = 0; i < 30 && await up(p); i++) await sleep(200);
+}
 
 // 在对话里调、又要收对话服务（Windows）：先把自己挪到进程树外面接着做（经 PowerShell 起，同 run），这一份说一声就退出。结果记在 logs/start.log
 async function leaveTree() {
@@ -51,11 +47,8 @@ async function leaveTree() {
   const hosting = await portPids(cport).catch(() => []);
   if (!hosting.length || !underAny(await processRows().catch(() => []), process.pid, hosting)) return;
   mkdirSync(path.join(home, 'logs'), { recursive: true });
-  const q = v => `'${String(v).replace(/'/g, "''")}'`;
   const out = path.join(home, 'logs', 'start.log');
-  const args = [path.join(plat, 'bin', 'start.mjs'), ...process.argv.slice(2)].map(a => `"${a}"`).join(' ');
-  const ps = `Start-Process -WindowStyle Hidden -FilePath ${q(process.execPath)} -ArgumentList ${q(args)} -WorkingDirectory ${q(plat)} -RedirectStandardOutput ${q(out)} -RedirectStandardError ${q(path.join(home, 'logs', 'start.err.log'))}`;
-  execFileSync('powershell.exe', psArgs(ps), { env: withPath({ ...process.env, CATBOX_HOME: home, CATBOX_START_OUT: '1' }), stdio: 'ignore', windowsHide: true });
+  spawnAway([path.join(plat, 'bin', 'start.mjs'), ...process.argv.slice(2)], { cwd: plat, env: withPath({ ...process.env, CATBOX_HOME: home, CATBOX_START_OUT: '1' }), log: out });
   console.log(`对话服务要停，这条命令会跟着被收掉：已挪到后台接着做，结果看 ${out}`);
   process.exit(0);
 }

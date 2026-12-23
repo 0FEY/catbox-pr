@@ -299,21 +299,22 @@ test('移动端与安卓外壳契约：矢量顶栏图标、底栏弹层、大�
   assert.match(androidJava, /onReceivedError[\s\S]{0,400}checkServed\(view, failedHost, offlineTry, 0\)/);
   assert.match(androidJava, /SERVED_JS = [^;]*getElementById\('cols'\)/);
   // 存过离线版的：一打开先开存着的那份（?boot=1），不再整屏「正在连电脑」，试连在后台
-  assert.match(androidJava, /if \(!kept\.isEmpty\(\)\) \{ offlineTry = true; openWeb\(kept \+ "\?boot=1"\); \}\s*else showStatus\("正在连「" \+ curName\(\) \+ "」…", false\);/);
+  assert.match(androidJava, /if \(!kept\.isEmpty\(\)\) \{ offlineTry = true; openWeb\(kept \+ "\?boot=1"\); \}\s*else showStatus\(Saver\.t\("正在连「" \+ curName\(\) \+ "」…"[^\n]*, false\);/);
   // 多对多：一台手机记几台电脑，每台各自的地址、指纹、配对、离线版；旧版只记一台的第一次打开搬过来；配新电脑加进来不覆盖；页面经桥列出、换、加、移除
   assert.match(androidJava, /private void migrate\(\) \{\s*if \(prefs\.contains\("hosts"\)\) return;/);
   assert.match(androidJava, /savePair\(links, normPin, keepPaired, name\);/);
   assert.doesNotMatch(androidJava, /换成连这台电脑/, '配新电脑不再问要不要换掉旧的');
   for (const m of ['hostList', 'useHost', 'addHost', 'removeHost', 'hostName', 'webDebug', 'setWebDebug']) assert.match(androidJava, new RegExp(`@JavascriptInterface public \\w+ ${m}\\(`));
   assert.doesNotMatch(androidJava, /setWebContentsDebuggingEnabled\(true\)/, '安卓正式包不能无条件打开 WebView 调试');
-  assert.match(androidJava, /setWebContentsDebuggingEnabled\(prefs\.getBoolean\("webview_debug", false\)\)/, '安卓 WebView 调试默认关闭，按设置开关控制');
+  assert.match(androidJava, /setWebContentsDebuggingEnabled\(webDebugOn\(\)\)/, '安卓 WebView 调试按设置开关控制');
+  assert.match(androidJava, /getBoolean\("webview_debug", getPackageName\(\)\.endsWith\("\.test"\)\)/, '正式 App 默认关闭，只有「猫窝测试」默认开');
   const buildAndroidSh = await readFile(path.join(platRoot, 'scripts/build-android.sh'), 'utf8');
   assert.doesNotMatch(buildAndroidSh, /catboxapp/, 'build-android.sh 不写死签名口令');
   assert.doesNotMatch(buildAndroidSh, /^javac[^\n]*\|\| true$/m, 'javac 出错不能被 || true 吞掉、照样打出空壳 APK');
   assert.doesNotMatch(buildAndroidSh, /--ks-pass\s+pass:|-storepass\s+[^:]/, '签名口令不经命令行明文传参');
   assert.match(buildAndroidSh, /CATBOX_ANDROID_KEYSTORE_PASS/, '支持环境变量传签名口令');
   assert.match(buildAndroidSh, /android-keystore\.pass/, '支持运行目录口令文件');
-  assert.match(androidJava, /makeBtn\("换电脑", false\);\s*reset\.setOnClickListener\(v -> chooseHost\(\)\);/, '连不上时能换到别的电脑');
+  assert.match(androidJava, /makeBtn\(Saver\.t\("换电脑"[^\n]*, false\);\s*reset\.setOnClickListener\(v -> chooseHost\(\)\);/, '连不上时能换到别的电脑');
   assert.match(shellHtml, /id="cols"/);
   assert.match(shellHtml, /interactive-widget=resizes-content/);
   assert.match(shellHtml, /id="toleft"[^>]*><svg/);
@@ -329,7 +330,7 @@ test('移动端与安卓外壳契约：矢量顶栏图标、底栏弹层、大�
   assert.match(androidJava, /window\.catboxBack/);
   assert.match(androidStrings, /<string name="app">CatBox<\/string>/);
   assert.match(appPkg, /"productName":\s*"CatBox"/);
-  assert.match(startMjs, /detached: true/);
+  assert.match(startMjs, /spawnAway\(\[path\.join\(plat, script\)\]/, '起服务要脱离启动它的进程（lib/os.mjs 的 spawnAway）');
   assert.match(startMjs, /staleHolders/, '端口上目录挪走前的旧进程收掉再起');
 });
 
@@ -545,6 +546,13 @@ test('对话页样式表没加载成功：重试几次，每次的地址都是�
     for (let i = 0; i < 3; i++) { ctx.window.catboxCss(n); n = link(hrefs.at(-1)); }
     for (const h of hrefs) assert.match(h, start.includes('?') ? /^http:\/\/x\/chat\.css\?v=2&_r=\d+$/ : /^http:\/\/x\/chat\.css\?_r=\d+$/, h);
   }
+});
+
+test('安卓壳存文件、收通知的证书校验带主机名：网络安全配置分了域名时，不带的会把正规证书也拒掉', async () => {
+  const src = await readFile(path.join(platRoot, 'android/src/local/catbox/workbench/Saver.java'), 'utf8');
+  assert.match(src, /X509TrustManagerExtensions\(sys\)/);
+  assert.match(src, /byHost\.checkServerTrusted\(chain, auth, host\)/);
+  assert.doesNotMatch(src, /base\.checkServerTrusted/);
 });
 
 // 本机有 JDK 才跑（安卓壳打包也要它）

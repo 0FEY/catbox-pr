@@ -6,12 +6,13 @@
 //   用它的对话在跑、项目的 busy 地址说在忙。都没有满 idle 分钟（默认 15，0 = 不睡）就收掉；手动停的直到手动起或打开页面才再起。
 // 只有 port、没有 command 的不归平台起，只看它在不在（别的程序带起来的）。
 // 一个项目的「服务」页列它自己的、一路上级的（它靠着它们）和下面所有子项目的。
+import { createHash } from 'node:crypto';
 import { closeSync } from 'node:fs';
-import { mkdir, open, stat } from 'node:fs/promises';
+import { mkdir, open, readFile, rm, stat } from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 import { readJson, writeJson } from '../lib/agent/jsonfile.mjs';
-import { alive, killTree, listeners as listenersDefault, portPids, processRows, shellArgv, spawnCommand, startedAt, tcpLinks, withPath, openLog } from '../lib/os.mjs';
+import { alive, badExit, cwdMap, killTree, listeners as listenersDefault, portPids, processRows, shellArgv, spawnCommand, startedAt, tcpLinks, treeAlive, withExitCode, withPath, openLog } from '../lib/os.mjs';
 import { sameProc as isSameProc } from './proc-id.mjs';
 
 const listening = port => new Promise(resolve => { const s = net.connect({ host: '127.0.0.1', port }); const done = ok => { s.destroy(); resolve(ok); }; s.setTimeout(800, () => done(false)); s.once('connect', () => done(true)); s.once('error', () => done(false)); });
@@ -31,10 +32,14 @@ export async function busyAtUrl(url, get = fetch) {
 }
 
 export function createProcs({ home, tree, shell = shellArgv(), onChange = null, onCrash = null, now = Date.now, busy = async () => new Set(), fetchImpl = fetch,
-  listeners = listenersDefault, links = tcpLinks, rows = processRows, isUp = listening, born = startedAt, canStart = true }) {
+  listeners = listenersDefault, links = tcpLinks, rows = processRows, isUp = listening, born = startedAt, cwds = cwdMap, canStart = true }) {
   const book = path.join(home, 'procs.json'), logs = path.join(home, 'logs');
   const keyOf = (owner, name) => `${owner}/${name}`;
   const logOf = key => path.join(logs, `${key.replace(/[^\p{L}\p{N}_.-]+/gu, '_')}.log`);
+  // 退出码文件名用纯 ASCII（服务名常带中文，Windows shell 经环境变量重定向中文路径在非 UTF-8 代码页下会写歪）
+  const codeOf = key => path.join(logs, `svc-${createHash('sha1').update(String(key)).digest('hex').slice(0, 16)}.code`);
+  // 这个主服务自己起的：退出当场就知道；别的（上一个主服务起的）没了，靠退出码文件补报（tick）
+  const mine = new Set();
   // 主动停掉（手动停、闲置休眠、重启）时放进集合，退出回调里不当作异常崩溃
   const expectStop = new Set();
   // 平台自己停掉的进程编号：退出的消息常常比 stop 做完晚到，按编号认，不当成异常退出
@@ -53,6 +58,18 @@ export function createProcs({ home, tree, shell = shellArgv(), onChange = null, 
   };
   // 核对旧 PID 是否还是当初启动的进程（防止 PID 被操作系统复用到别的程序）
   const sameProc = entry => isSameProc(entry, { alive, startedAt: born });
+  // 端口上在听的进程是不是这个服务：登记的那一次起来以后才起的（命令把服务甩到后台、自己先退了），或工作目录、命令指着服务自己的目录。
+  // 都对不上的是碰巧占着同一个端口的别的程序，不算它在跑，更不去停
+  async function listenersOf(s, entry, pids, table) {
+    const at = Number(entry?.at) || 0, norm = p => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase(), dir = norm(s.cwd);
+    const where = await cwds(pids).catch(() => new Map()), cmd = new Map((table || await rows()).map(r => [r.pid, norm(r.cmd)]));
+    return pids.filter(p => {
+      const b = born(p);
+      if (at && b && b >= at - 60e3) return true;
+      const w = norm(where.get(p));
+      return !!dir && dir !== '/' && (w === dir || w.startsWith(`${dir}/`) || (cmd.get(p) || '').includes(`${dir}/`));
+    });
+  }
   // 这个项目看得到的服务：自己的、一路上级的、下面各个子项目的
   async function list(id) {
     const pids = await readJson(book, {}), out = [];
@@ -83,16 +100,18 @@ export function createProcs({ home, tree, shell = shellArgv(), onChange = null, 
     const started = await withBook(async pids => {
       if (sameProc(pids[key])) return false;
       await mkdir(logs, { recursive: true });
+      await rm(codeOf(key), { force: true });
       const fd = openLog(logOf(key));
       let child;
       try {
-        child = spawnCommand(shell[0], [...shell.slice(1), s.command], { cwd: s.cwd, detached: true, stdio: ['ignore', fd, fd], env: { ...withPath(process.env), ...(s.port ? { PORT: String(s.port) } : {}) } });
+        child = spawnCommand(shell[0], withExitCode(shell, s.command), { cwd: s.cwd, detached: true, stdio: ['ignore', fd, fd], env: { ...withPath(process.env), CATBOX_CODE: codeOf(key), ...(s.port ? { PORT: String(s.port) } : {}) } });
       } finally {
         try { closeSync(fd); } catch { /* ignore */ }
       }
       child.on('error', () => onChange?.({ owner, name }));
       child.unref();
       stopped.delete(child.pid);
+      mine.add(child.pid);
       child.once('exit', (code, signal) => {
         onChange?.({ owner, name });
         if (onCrash && !stopped.delete(child.pid) && !expectStop.has(key) && !held.has(key) && (code !== 0 || signal)) {
@@ -166,9 +185,25 @@ export function createProcs({ home, tree, shell = shellArgv(), onChange = null, 
     for (const n of nodes) if (n.busy && await busyAt(n.busy)) work.push({ id: n.id, name: n.name });
     return { chats, work };
   }
+  // 上一个主服务起的、这会儿没了的：照退出码补报出错退出（自己起的当场就报过）
+  async function missed() {
+    if (!onCrash) return;
+    const gone = await withBook(async pids => {
+      const out = [];
+      for (const [key, e] of Object.entries(pids)) {
+        if (mine.has(e?.pid) || e?.seen || expectStop.has(key) || sameProc(e)) continue;
+        e.seen = true;
+        const code = Number((await readFile(codeOf(key), 'utf8').catch(() => '')).trim() || NaN);
+        if (badExit(code) && !held.has(key)) out.push({ key, code, port: Number(e.port) || 0 });
+      }
+      return out;
+    });
+    for (const g of gone) { const i = g.key.indexOf('/'); await Promise.resolve(onCrash({ owner: g.key.slice(0, i), name: g.key.slice(i + 1), port: g.port, code: g.code, signal: null })).catch(() => {}); }
+  }
   // 每半分钟一次：用它的对话在跑就叫醒；醒着的看有没有人在用，闲够了就收
   let lastUp = '';
   async function tick() {
+    if (canStart) await missed();
     const ms = await managed();
     if (!ms.size) return;
     const busyTalks = await busy(), listen = await listeners(), linkList = await links(), table = await rows();
@@ -189,6 +224,9 @@ export function createProcs({ home, tree, shell = shellArgv(), onChange = null, 
       const inUse = talkBusy || now() - (seen.get(m.s.port) || 0) < 90e3 || connected(m, listen, linkList, ignore) || await busyAt(m.node.busy);
       if (inUse) { lastUsed.set(m.key, now()); continue; }
       if (now() - lastUsed.get(m.key) < idle * 60e3) continue;
+      // 端口上的不是这个服务（用户别的程序）：不归平台收
+      const entry = (await readJson(book, {}))[m.key];
+      if (!sameProc(entry) && !(await listenersOf(m.s, entry, listen.get(m.s.port) || [], table)).length) continue;
       console.log(`服务「${m.s.name}」（${m.node.name}）闲了 ${idle} 分钟，先睡了`);
       await stop(m.owner, m.s.name, { hold: false });
       lastUsed.delete(m.key);
@@ -207,18 +245,23 @@ export function createProcs({ home, tree, shell = shellArgv(), onChange = null, 
     const kill = async p => {
       stopped.add(p);
       killTree(p, 'SIGTERM');
-      for (let i = 0; i < 20 && alive(p); i++) await sleep(150);
-      if (!alive(p)) return;
+      for (let i = 0; i < 20 && treeAlive(p); i++) await sleep(150);
+      if (!treeAlive(p)) return;
       killTree(p, 'SIGKILL');
       // 等它真没了、端口放开再往下走（重启紧接着就要起新的）
-      for (let i = 0; i < 20 && alive(p); i++) await sleep(50);
+      for (let i = 0; i < 20 && treeAlive(p); i++) await sleep(50);
     };
     try {
       await withBook(async pids => {
         const entry = pids[key], pid = Number(entry?.pid) || 0;
         if (sameProc(entry)) await kill(pid);
-        else { const s = await spec(owner, name); if (s?.port) for (const p of await portPids(s.port)) await kill(p); }
+        else {
+          const s = await spec(owner, name), on = s?.port ? await portPids(s.port) : [], ours = on.length ? await listenersOf(s, entry, on) : [];
+          if (on.length && !ours.length) throw new Error(`端口 ${s.port} 上是别的程序，不是这个服务，没动它`);
+          for (const p of ours) await kill(p);
+        }
         delete pids[key];
+        await rm(codeOf(key), { force: true });
       });
     } finally {
       expectStop.delete(key);

@@ -82,7 +82,7 @@ function draw(j) {
   }
   const again = $('again'); again.disabled = !!j.scanning; scanning(again, !!j.scanning);
   const box = $('body'); box.textContent = '';
-  if (!parts.length) { box.append(j.scanning ? el('div', 'cb-loading') : el('p', 'wait', '还没有占空间的文件')); return; }
+  if (!parts.length) { box.append(j.scanning ? el('div', 'cb-loading') : el('p', 'wait', j.failed ? '没数成，点「重新统计」再试' : '还没有占空间的文件')); return; }
   for (const p of parts) {
     const h = el('h2', 'owner');
     const ownSpan = el('span', '', p.owner);

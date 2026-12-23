@@ -2,11 +2,17 @@
 // 驱动只管协议里的意思，进程、拆行、请求编号、对方发来的请求都在这里。
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { commandOf, killTree, spawnCommand, startedAt, withPath } from '../os.mjs';
 
 // 子进程的环境：别把起这个服务的那个 Agent 的会话变量，以及当前 CatBox 实例变量（CATBOX_HOME、CATBOX_PORT…）带进去，
 // 免得 Agent 另起干净试装实例或跑脚本时误覆盖正式版运行目录；PATH 补上常见位置（从图形程序里起来时没有 Homebrew）
-const INSTANCE_ENV = /^CATBOX_(HOME|DATA|CHATS|SKILLS|TEMPLATES|TOOLS|PORT|CHAT_PORT|SITE_PORT|STAGING|PROCS|SITE|START_OUT|API)$/;
+const INSTANCE_ENV = /^CATBOX_(HOME|DATA|CHATS|SKILLS|TEMPLATES|TOOLS|PORT|CHAT_PORT|SITE_PORT|STAGING|PROCS|SITE|START_OUT|API|LOCK_API|FAKE_BIN)$/;
+// 对话里敲 adb 先走平台自己的那个，自动替这段对话占住手机（bin/adb-lock.mjs）；手机整台电脑共用，试用版里的也去正式版拿锁
+export const lockEnv = base => (base.CATBOX_STAGING ? { CATBOX_LOCK_API: base.CATBOX_LOCK_API || 'http://127.0.0.1:4500' } : {});
+// 试用版给了假 Agent 的（bin/staging.mjs）排最前
+export const agentPath = base => [...(base.CATBOX_STAGING && base.CATBOX_FAKE_BIN ? [base.CATBOX_FAKE_BIN] : []), AGENT_PATH];
+export const AGENT_PATH = fileURLToPath(new URL('../../bin/agent-path', import.meta.url));
 // 这一套主服务的地址：实例的端口变量不往下传，Agent 跑的脚本（catbox-run、装模板、加待办）靠它找回自己这一套，不打到正式版
 export const apiOf = base => `http://127.0.0.1:${base.CATBOX_PORT || 4500}`;
 export function agentEnv(base = process.env, extra = {}) {
@@ -15,7 +21,7 @@ export function agentEnv(base = process.env, extra = {}) {
     if (/^(CLAUDE|ANTHROPIC)_/.test(k) || ['CLAUDECODE', 'AI_AGENT', 'BAGGAGE', 'CLAUDE_PID'].includes(k) || INSTANCE_ENV.test(k)) continue;
     env[k] = v;
   }
-  return { ...withPath(env), CATBOX_API: apiOf(base), LANG: env.LANG || 'zh_CN.UTF-8', ...extra };
+  return { ...withPath(env, { first: agentPath(base) }), CATBOX_API: apiOf(base), ...lockEnv(base), LANG: env.LANG || 'zh_CN.UTF-8', ...extra };
 }
 
 const MAX_LINE = 32 << 20;

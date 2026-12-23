@@ -135,7 +135,7 @@ $('ok').onclick = async () => {
 };
 await Promise.all([...new Set(models.map(m => m.agent))].map(async a => {
   const ms = models.filter(m => m.agent === a).map(m => m.model);
-  const u = await fetch(`/api/chat/usage?agent=${encodeURIComponent(a)}&model=${encodeURIComponent(ms[0] || '')}&models=${encodeURIComponent(ms.join(','))}`).then(r => r.json()).catch(() => null);
+  const u = await fetch(`/api/chat/usage?agent=${encodeURIComponent(a)}&model=${encodeURIComponent(ms[0] || '')}&models=${encodeURIComponent(ms.join(','))}`).then(r => (r.ok ? r.json() : null)).catch(() => null);
   if (u && Array.isArray(u.windows)) { book[a] = { windows: u.windows, byModel: u.byModel || {}, authNeeded: !!u.authNeeded }; draw(); }
 }));
 loaded = true; draw();

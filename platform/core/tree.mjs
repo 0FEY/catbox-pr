@@ -67,10 +67,12 @@ const dirStem = name => {
   return /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i.test(s) || backupSkipsName(s) ? `${s}-` : s;
 };
 
-export function createTree({ home, rootsFile = path.join(home, 'roots.json'), self, rootDir = '', chatsDir = '', skills = null, trash = path.join(homedir(), '.Trash'), listMs = 30000, onBroken = null, onNoTemplate = null }) {
+export function createTree({ home, rootsFile = path.join(home, 'roots.json'), self, rootDir = '', chatsDir = '', skills = null, trash = path.join(homedir(), '.Trash'), listMs = 30000, onBroken = null, onNoTemplate = null, deny = null }) {
   const baseRoot = rootDir ? path.resolve(untilde(rootDir)) : '';
   const resolveRoot = d => { const u = untilde(String(d || '')); return path.isAbsolute(u) || !baseRoot ? path.resolve(u) : path.resolve(baseRoot, u); };
   const storeRoot = real => (baseRoot && (real === baseRoot || real.startsWith(baseRoot + path.sep)) ? path.relative(baseRoot, real).split(path.sep).join('/') : real);
+  // 哪些目录不许挂（试用版不碰正式版的）：对真正要用的那个目录判断，不看用户写的样子（~、相对路径）
+  const allowed = dir => { const why = deny?.(dir); if (why) throw new Error(why); };
   const lists = new Map();
   const dropList = dir => {
     for (const [key, entry] of lists) {
@@ -396,6 +398,7 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
       let real = dir ? resolveRoot(dir) : path.join(chatsDir, dirStem(name) || part);
       // 没给目录时，那里已经有目录（别的对话、或删掉的对话没收走的残留）就往后编号，新对话不接上别人的记录
       if (!dir) for (let i = 2; all.some(n => n.dir && path.resolve(n.dir) === real) || await stat(real).then(() => true, () => false); i++) real = path.join(chatsDir, `${dirStem(name) || part} ${i}`);
+      allowed(real);
       await fixedOf(rootsFile, [], { check: Array.isArray });
       const rs = await roots();
       if (all.some(n => n.dir && path.resolve(n.dir) === real)) throw new Error('这个目录已经是一段对话了，换个名字或目录');
@@ -427,6 +430,7 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
       for (let i = 2; await chatOf(real); i++) real = path.join(under, `${stem} ${i}`);
     } else if (real !== p.dir && all.some(n => n.dir && path.resolve(n.dir) === real)) throw new Error('这个目录已经是一段对话了');
     const isNew = !(await stat(real).catch(() => null));
+    allowed(real);
     await mkdir(real, { recursive: true });
     if (real === p.dir) throw new Error('下级对话要有自己的目录');
     const rel = real.startsWith(p.dir + path.sep) ? path.relative(p.dir, real) : real;
@@ -502,6 +506,7 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
         if (count >= Number(cfg.limit)) throw new Error(`这里最多只能有 ${cfg.limit} 个「${cfg.name || tplId}」，先把现在那个归档再恢复这一个`);
       }
     }
+    for (const d of [from, undo?.kind === 'root' && undo.item?.dir ? resolveRoot(undo.item.dir) : '']) if (d) allowed(d);
     // 清单先读懂、改好，目录放回去以后再写；写不上就把目录挪回归档，能再试
     let relist = async () => {};
     if (undo?.kind === 'root' && undo.item) {

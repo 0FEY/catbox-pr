@@ -7,6 +7,7 @@
 //     --no-ai           不让 Agent 逐文件读（花额度；没改的文件本来就不再问）
 //     --no-tests        不跑导出仓库自己的测试（Mac 上和 Windows 实机上都不跑）
 //     --no-windows      不到 Windows 实机上跑（没配 runtime/release/windows.json 的本来就跳过）
+//     --all-tests       无改动仓库也强制重跑自测（默认只测有改动的仓库，静态扫描仍全仓跑）
 // 退出码：全过 0，有一步没过 1。
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
@@ -14,8 +15,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { codeStamp, recordTestRun } from '../core/dev.mjs';
-import { badFiles, ownRepo, publishFiles, realLeaks } from '../core/export-review.mjs';
-import { EXPORT_REVIEW, setLive } from '../core/test-plan.mjs';
+import { badFiles, ownRepo, publishFiles, realLeaks, selectTestRepos } from '../core/export-review.mjs';
+import { EXPORT_REVIEW, setLive, redLine, tally } from '../core/test-plan.mjs';
 import { exportPack, findManifests, scan } from './export-oss.mjs';
 import { historyScan, ignoreArgs, ignoreFile, mainRoot, missing, scripts, words } from '../test/release/_export.mjs';
 import { releaseHome } from '../test/release/_remote.mjs';
@@ -100,9 +101,17 @@ const run = {
   async ai() {
     if (flag('--no-ai')) return { skip: '这次没让 Agent 读（--no-ai）' };
     if (!existsSync(path.join(scripts, 'agent-scan.mjs'))) return { skip: '没有导出技能的 agent-scan.mjs' };
-    const bad = [];
+    const bad = [], cachePath = path.join(mainRoot, 'runtime', 'release', 'scan-cache.json');
+    let useCodex = false;
+    const QUOTA_RE = /weekly limit|rate limit|usage limit|hit your|quota/i;
     for (const repo of repos) {
-      const r = await sh(process.execPath, [path.join(scripts, 'agent-scan.mjs'), dirOf(repo), '--model', 'sonnet', '--cache', path.join(mainRoot, 'runtime', 'release', 'scan-cache.json'), ...ignoreArgs()]);
+      const scanArgs = codex => [path.join(scripts, 'agent-scan.mjs'), dirOf(repo), ...(codex ? ['--agent', 'codex', '--model', 'gpt-6-luna'] : ['--model', 'sonnet']), '--cache', cachePath, ...ignoreArgs()];
+      let r = await sh(process.execPath, scanArgs(useCodex));
+      if (!useCodex && r.code === 2 && QUOTA_RE.test(r.text)) {
+        useCodex = true;
+        console.log(`Claude 额度用尽，改用 Codex（gpt-6-luna）补扫 ${repo}…`);
+        r = await sh(process.execPath, scanArgs(true));
+      }
       if (r.code === 1) bad.push(`${repo} 有要处理的`);
       else if (r.code !== 0) bad.push(`${repo} 有文件没读成`);
     }
@@ -111,22 +120,28 @@ const run = {
   async tests() {
     if (flag('--no-tests')) return { skip: '这次没跑（--no-tests）' };
     if (!existsSync(path.join(scripts, 'test-export.mjs'))) return { skip: '没有导出技能的 test-export.mjs' };
+    const { changed, skipped } = selectTestRepos(repos, dirOf, { all: flag('--all-tests') });
+    if (!changed.length) return { skip: '所有仓库均无改动，跳过' };
     const bad = [];
     // Git 不许往导出目录外面找，测的跟别人克隆下来的一样
     const env = { ...process.env, GIT_CEILING_DIRECTORIES: target };
-    for (const repo of repos) if ((await sh(process.execPath, [path.join(scripts, 'test-export.mjs'), dirOf(repo)], { env })).code !== 0) bad.push(repo);
-    return { ok: !bad.length, note: bad.length ? `${bad.join('、')} 自己的测试没全过` : '' };
+    for (const repo of changed) if ((await sh(process.execPath, [path.join(scripts, 'test-export.mjs'), dirOf(repo)], { env })).code !== 0) bad.push(repo);
+    const scope = skipped.length ? `仅测有改动：${changed.join('、')}` : '';
+    return { ok: !bad.length, note: bad.length ? `${bad.join('、')} 自己的测试没全过` : scope };
   },
   // 测的是 Git 签出的样子（换行照那台 Windows 的 Git 设置）：导出目录要是 Git 仓库
-  async windows() {
+  async windows(log = console.log) {
     if (flag('--no-tests')) return { skip: '这次没跑（--no-tests）' };
     if (flag('--no-windows')) return { skip: '这次没跑（--no-windows）' };
-    const dirs = repos.map(dirOf).filter(d => existsSync(path.join(d, '.git')));
+    const { changed, skipped } = selectTestRepos(repos, dirOf, { all: flag('--all-tests') });
+    if (!changed.length) return { skip: '所有仓库均无改动，跳过' };
+    const dirs = changed.map(dirOf).filter(d => existsSync(path.join(d, '.git')));
     if (!dirs.length) return { skip: '导出目录不是 Git 仓库' };
-    const r = await winCheck(dirs);
+    const r = await winCheck(dirs, { log });
     if (r.skipped) return { skip: r.skipped };
     const bad = r.results.filter(x => !x.ok).map(x => `${x.name}（${x.note}）`);
-    return { ok: r.ok, note: bad.length ? `${bad.join('、')} 在 Windows 上没全过` : '' };
+    const scope = skipped.length ? `仅测有改动：${changed.join('、')}` : '';
+    return { ok: r.ok, note: bad.length ? `${bad.join('、')} 在 Windows 上没全过` : scope };
   },
   async history() {
     if (missing()) return { skip: missing() };
@@ -141,19 +156,41 @@ const results = [];
 const unlive = () => setLive(home, 'export', null);
 process.once('exit', unlive);
 for (const sig of ['SIGINT', 'SIGTERM']) process.once(sig, () => process.exit(130));
-for (const c of EXPORT_REVIEW) {
-  console.log(`\n=== ${c.name} ===`);
-  setLive(home, 'export', c.name, { steps: results });
+const execStep = async (c, ...args) => {
   const t0 = Date.now();
   let r;
-  try { r = await run[c.id](); } catch (e) { r = { ok: false, note: e.message }; }
-  results.push({ id: c.id, name: c.name, ok: !r.skip && !!r.ok, skipped: !!r.skip, note: r.skip || r.note || '', durationMs: Date.now() - t0 });
+  try { r = await run[c.id](...args); } catch (e) { r = { ok: false, note: e.message }; }
+  return { id: c.id, name: c.name, ok: !r.skip && !!r.ok, skipped: !!r.skip, note: r.skip || r.note || '', durationMs: Date.now() - t0 };
+};
+for (let i = 0; i < EXPORT_REVIEW.length; i++) {
+  const c = EXPORT_REVIEW[i];
+  // 本机导出自测与 Windows 实机自测在两台独立机器上并行跑，缩短总耗时；前面红线检查没过则直接跳过（fail-fast）
+  if (c.id === 'tests' && EXPORT_REVIEW[i + 1]?.id === 'windows') {
+    const w = EXPORT_REVIEW[++i];
+    if (redLine(results)) {
+      results.push({ id: c.id, name: c.name, ok: false, skipped: true, note: '前面检查未过，跳过', durationMs: 0 });
+      results.push({ id: w.id, name: w.name, ok: false, skipped: true, note: '前面检查未过，跳过', durationMs: 0 });
+      continue;
+    }
+    console.log(`\n=== ${c.name}（与 ${w.name} 并行） ===`);
+    setLive(home, 'export', `${c.name}、${w.name}`, { steps: results });
+    const winLogs = [];
+    const [tr, wr] = await Promise.all([execStep(c), execStep(w, line => winLogs.push(line))]);
+    console.log(`\n=== ${w.name} ===`);
+    if (winLogs.length) console.log(winLogs.join('\n'));
+    results.push(tr, wr);
+    continue;
+  }
+  console.log(`\n=== ${c.name} ===`);
+  setLive(home, 'export', c.name, { steps: results });
+  const res = await execStep(c);
+  results.push(res);
   // 导出都没成，后面审不了
-  if (c.id === 'export' && !results.at(-1).ok) break;
+  if (c.id === 'export' && !res.ok) break;
 }
 unlive();
-const pass = results.filter(r => r.ok).length, fail = results.filter(r => !r.ok && !r.skipped).length, skipped = results.filter(r => r.skipped).length;
-const entry = { at: started, stamp, commit, durationMs: Date.now() - started, ok: fail === 0, pass, fail, skipped, ...(repoArg.length || flag('--no-ai') || flag('--no-tests') || flag('--no-windows') ? { partial: true } : {}), repos, target, steps: results, failed: results.filter(r => !r.ok && !r.skipped).map(r => r.name), platform: process.platform };
+const { pass, fail, skipped, ok, failed, code } = tally(results);
+const entry = { at: started, stamp, commit, durationMs: Date.now() - started, ok, pass, fail, skipped, ...(repoArg.length || flag('--no-ai') || flag('--no-tests') || flag('--no-windows') ? { partial: true } : {}), repos, target, steps: results, failed, platform: process.platform };
 await recordTestRun(path.join(home, 'export-tests.json'), entry);
 console.log(`\n导出测试：${results.map(r => `${r.ok ? '✔' : r.skipped ? '﹣' : '✖'} ${r.name}${r.note ? `（${r.note}）` : ''}`).join('\n          ')}\n过了 ${pass}，没过 ${fail}，跳过 ${skipped}，用了 ${Math.round(entry.durationMs / 60000)} 分钟；导出在 ${target}`);
-process.exit(fail ? 1 : 0);
+process.exit(code);

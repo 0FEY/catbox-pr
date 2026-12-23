@@ -14,8 +14,8 @@ import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { codeStamp, recordTestRun, TEST_TIERS } from '../core/dev.mjs';
-import { setLive, templateTests } from '../core/test-plan.mjs';
+import { codeStamp, commitStamp, recordTestRun, TEST_TIERS } from '../core/dev.mjs';
+import { mayDeploy, setLive, tally, templateTests } from '../core/test-plan.mjs';
 import { releaseHome } from '../test/release/_remote.mjs';
 import { IS_WIN } from '../lib/os.mjs';
 import { readConfig, winCheck } from './win-check.mjs';
@@ -33,8 +33,7 @@ const gitRev = (cwd, ref) => {
   catch { return ''; }
 };
 const head = gitRev(plat, 'HEAD');
-const testedHead = head && stamp && gitRev(plat, `${head}:./`).slice(0, 12) === stamp
-  && gitRev(path.join(path.dirname(plat), 'templates'), `${head}:./`).slice(0, 12) === tplStamp ? head : '';
+const testedHead = head && stamp && commitStamp(plat, head) === stamp && commitStamp(path.join(path.dirname(plat), 'templates'), head) === tplStamp ? head : '';
 
 // 跑一条命令（quiet 时攒着结束整段打出来，避免并行输出交错），回 { code, text }
 const sh = (cmd, args, opts = {}) => new Promise(resolve => {
@@ -164,8 +163,7 @@ const localPromise = (async () => {
     localStep ? (console.log(`\n=== ${localStep.name} ===`), execStep(localStep)) : null,
     tplSteps.length ? runTemplates() : [],
   ]);
-  const ok = !only.length && unitOk && (!lr || lr.ok || lr.skipped) && trs.every(x => x.ok || x.skipped);
-  localAllOkResolve(ok);
+  localAllOkResolve(unitOk && mayDeploy({ only, results: [lr, ...trs].filter(Boolean) }));
 })();
 
 const winPromise = winStep ? (console.log(`\n=== ${winStep.name}（与本机并行） ===`), execStep(winStep)) : Promise.resolve();
@@ -179,9 +177,9 @@ if (codeStamp(plat) !== stamp || codeStamp(path.join(path.dirname(plat), 'templa
   stepDefs.push({ id: 'changed' });
 }
 const results = orderedResults();
-const pass = results.filter(r => r.ok).length, fail = results.filter(r => !r.ok && !r.skipped).length, skipped = results.filter(r => r.skipped).length;
+const { pass, fail, skipped, ok, failed, code } = tally(results);
 // 只跑了其中几步的记成 partial：测试页不拿它算「测的就是这份代码」
-const entry = { at: started, stamp, tplStamp, durationMs: Date.now() - started, ok: fail === 0, pass, fail, skipped, ...(only.length ? { partial: true } : {}), ...(testedHead ? { head: testedHead } : {}), steps: results, failed: results.filter(r => !r.ok && !r.skipped).map(r => r.name), platform: process.platform };
+const entry = { at: started, stamp, tplStamp, durationMs: Date.now() - started, ok, pass, fail, skipped, ...(only.length ? { partial: true } : {}), ...(testedHead ? { head: testedHead } : {}), steps: results, failed, platform: process.platform };
 await recordTestRun(path.join(home, 'push-tests.json'), entry, { keep: Infinity });
 console.log(`\n推送档测试：${results.map(r => `${r.ok ? '✔' : r.skipped ? '﹣' : '✖'} ${r.name}${r.note ? `（${r.note}）` : ''}`).join('\n            ')}\n过了 ${pass}，没过 ${fail}，跳过 ${skipped}，用了 ${Math.round(entry.durationMs / 60000)} 分钟`);
-process.exit(fail ? 1 : 0);
+process.exit(code);

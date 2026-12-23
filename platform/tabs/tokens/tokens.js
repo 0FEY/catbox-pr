@@ -100,6 +100,7 @@ function donutChart(title, slices, centerTotal) {
   return card;
 }
 
+const readOk = r => { if (!r.ok) throw new Error('没读到'); return r.json(); };
 async function load(force = false) {
   const btn = $('refresh');
   btn.disabled = true;
@@ -109,13 +110,15 @@ async function load(force = false) {
     if (force) q.set('force', '1');
     const qs = q.toString();
     const [tok, tr] = await Promise.all([
-      fetch(`/api/tokens${qs ? `?${qs}` : ''}`).then(r => r.json()),
-      fetch('/api/tree').then(r => r.json()),
+      fetch(`/api/tokens${qs ? `?${qs}` : ''}`).then(readOk),
+      fetch('/api/tree').then(readOk),
     ]);
     lastTok = tok;
     lastNodes = tr.nodes || [];
     render(lastTok, lastNodes);
   } catch (e) {
+    // 后台刷新失败时画过的留着；首次加载或用户主动点刷新失败才说没连上
+    if (lastTok && !force) return;
     $('body').textContent = '';
     $('body').append(el('div', 'empty', '没连上，稍后再试'));
   } finally {

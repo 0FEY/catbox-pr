@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { movePersonal } from '../core/personal.mjs';
-import { excludeArgs, keepCopies, restoreKeeps } from '../core/snapshot-plan.mjs';
+import { excludeArgs, keepCopies, restoreKeeps, snapshotPaths } from '../core/snapshot-plan.mjs';
 
 const put = (f, text = 'x') => { mkdirSync(path.dirname(f), { recursive: true }); writeFileSync(f, text); };
 
@@ -119,4 +119,29 @@ test('恢复快照后 .catbox/keep 里的拷回原处：local 回到 .local，�
     assert.equal(readFileSync(path.join(c, 'local', 'y.txt'), 'utf8'), 'snap');
     assert.equal(existsSync(path.join(c, '.local')), false);
   } finally { rmSync(base, { recursive: true, force: true }); }
+});
+
+test('根外对话（roots.json 里落在 CatBox 根目录外的）一并进快照、一并拷 backup.keep；已在根目录里的不重复', async () => {
+  const top = mkdtempSync(path.join(tmpdir(), 'tiers-ext-'));
+  try {
+    const root = path.join(top, 'CatBox'), chats = path.join(root, 'chats'), data = path.join(chats, '.catbox'), templates = path.join(root, 'templates');
+    const inside = path.join(chats, 'in'), ext = path.join(top, 'outside-proj'), extChild = path.join(ext, 'sub'), missing = path.join(top, 'gone');
+    put(path.join(inside, '.catbox', 'chat.json'), JSON.stringify({ id: 'in' }));
+    put(path.join(ext, '.catbox', 'chat.json'), JSON.stringify({ id: 'ext', backup: { keep: ['.local/state.json'] } }));
+    put(path.join(ext, '.local', 'state.json'), '{"ok":1}');
+    put(path.join(extChild, '.catbox', 'chat.json'), JSON.stringify({ id: 'sub', backup: { keep: ['.local/c.json'] } }));
+    put(path.join(extChild, '.local', 'c.json'), '{"c":2}');
+    put(path.join(data, 'roots.json'), JSON.stringify([
+      { id: 'in', dir: 'chats/in' },
+      { id: 'ext', dir: ext },
+      { id: 'ext-sub', dir: extChild },
+      { id: 'missing', dir: missing },
+    ]));
+    const paths = snapshotPaths({ root, home: path.join(top, 'no-home'), dataDir: data });
+    assert.deepEqual(paths, [path.resolve(root), path.resolve(ext)], '只带根目录和根外顶层目录（子目录、根目录里的、不存在的都不重复）');
+    const done = await keepCopies({ chatsDir: chats, templatesDir: templates, root, dataDir: data });
+    assert.deepEqual(done.map(x => `${path.basename(x.dir)}:${x.rel}`).sort(), ['outside-proj:.local/state.json', 'sub:.local/c.json']);
+    assert.equal(readFileSync(path.join(ext, '.catbox', 'keep', 'local', 'state.json'), 'utf8'), '{"ok":1}');
+    assert.equal(readFileSync(path.join(extChild, '.catbox', 'keep', 'local', 'c.json'), 'utf8'), '{"c":2}');
+  } finally { rmSync(top, { recursive: true, force: true }); }
 });

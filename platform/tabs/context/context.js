@@ -3,7 +3,7 @@
 // 文件一变外壳转发 context / tree 事件，原地重画（记住展开状态和正在看的文件）。
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
-import { md, slug } from './md.js';
+import { md, resolveRel, slug } from './md.js';
 const id = new URLSearchParams(location.search).get('id') || 'catbox';
 const isDark = () => {
   const cs = getComputedStyle(document.documentElement).colorScheme || '';
@@ -103,22 +103,11 @@ const icon = src => { const i = el('img', 'ic'); i.alt = ''; if (src) i.src = sr
 // 系统页签每段对话都有，介绍里也列上
 const SYSTEM = { name: '系统', description: '设置、任务、Token、开发、文档' };
 // 上面：有 GitHub 同款 README（猫窝、自媒体、旅游等）时直接按 GitHub 排版渲染（含深浅色切换配图），否则显示精简模板头
-function resolveRel(baseDir, href) {
-  const [rel, hash] = String(href || '').split('#');
-  const normBase = String(baseDir || '').replace(/\\/g, '/');
-  const winDrive = /^([a-zA-Z]:)\/?(.*)$/.exec(normBase);
-  const prefix = winDrive ? `${winDrive[1]}/` : '/';
-  const parts = (winDrive ? winDrive[2] : normBase).split('/').filter(Boolean);
-  for (const seg of rel.replace(/\\/g, '/').split('/')) {
-    if (!seg || seg === '.') continue;
-    if (seg === '..') parts.pop();
-    else parts.push(seg);
-  }
-  return prefix + parts.join('/') + (hash ? `#${hash}` : '');
-}
 function drawReadme() {
   const wrap = $('readme-wrap'), box = $('readme'), editBox = $('readme-edit');
   const r = view.readme;
+  // 正在改：别的事件引起的重画、这次没读到，都不动编辑框
+  if (editingReadme && !editBox.hidden) return;
   if (!r?.text) {
     editingReadme = false;
     wrap.hidden = true;
@@ -135,8 +124,8 @@ function drawReadme() {
   enBtn.hidden = !dual;
   zhBtn.classList.toggle('active', r.lang === 'zh');
   enBtn.classList.toggle('active', r.lang === 'en');
-  zhBtn.onclick = () => { if (r.lang !== 'zh') { editingReadme = false; readmeLang = 'zh'; void load(); } };
-  enBtn.onclick = () => { if (r.lang !== 'en') { editingReadme = false; readmeLang = 'en'; void load(); } };
+  zhBtn.onclick = () => { if (r.lang !== 'zh') { showEdit(false); readmeLang = 'zh'; void load(); } };
+  enBtn.onclick = () => { if (r.lang !== 'en') { showEdit(false); readmeLang = 'en'; void load(); } };
 
   const showEdit = on => {
     editingReadme = on;
@@ -151,7 +140,7 @@ function drawReadme() {
     }
   };
   editBtn.onclick = () => showEdit(true);
-  $('readme-cancel').onclick = () => showEdit(false);
+  $('readme-cancel').onclick = () => { showEdit(false); drawReadme(); };
   const doSave = async () => {
     const saveBtn = $('readme-save'), errEl = $('readme-err'), ta = $('readme-ta');
     const text = ta.value;
@@ -167,7 +156,7 @@ function drawReadme() {
       const j = await res.json().catch(() => ({}));
       if (!res.ok || !j?.ok) throw new Error(j?.error || '没存上，稍后再试');
       view.readme = j.readme;
-      editingReadme = false;
+      showEdit(false);
       drawReadme();
     } catch (e) {
       errEl.textContent = e?.message || '没存上，稍后再试';
@@ -201,7 +190,7 @@ function drawReadme() {
     }
     if (clean === 'README.md' && r.hasEn) { editingReadme = false; readmeLang = 'en'; void load(); return; }
     if (clean === 'README.zh.md' && r.hasZh) { editingReadme = false; readmeLang = 'zh'; void load(); return; }
-    if (r.dir && clean) openFilePopup(a.textContent?.trim() || clean, resolveRel(r.dir, href));
+    if (r.dir && clean) openFilePopup(a.textContent?.trim() || clean, resolveRel(r.dir, String(href).replace(/^\/+/, '')));
   };
 }
 function drawHead() {
@@ -269,7 +258,7 @@ async function showDoc(level, rel) {
     $('list').hidden = true; $('doc').hidden = false;
     scrollTo(0, 0);
   }
-  const j = await fetch(`/api/context/doc?${new URLSearchParams({ id, level: String(level), path: rel })}`).then(r => r.json()).catch(() => null);
+  const j = await fetch(`/api/context/doc?${new URLSearchParams({ id, level: String(level), path: rel })}`).then(r => (r.ok ? r.json() : null)).catch(() => null);
   if (openDoc?.level !== level || openDoc?.rel !== rel) return;
   if (!j || j.error) { closeDoc(); return; }
   showText(j.rel, j.text);
@@ -461,11 +450,18 @@ async function load() {
   try {
     const wantLang = readmeLang || (window.catboxLang === 'en' ? 'en' : 'zh');
     const [c, k, cp, fs] = await Promise.all([
-      fetch(`/api/context?id=${encodeURIComponent(id)}`).then(r => r.json()).catch(() => null),
-      fetch(`/api/skills/about?id=${encodeURIComponent(id)}&lang=${wantLang}`).then(r => r.json()).catch(() => null),
-      fetch('/api/compat').then(r => r.json()).catch(() => null),
+      fetch(`/api/context?id=${encodeURIComponent(id)}`).then(r => (r.ok ? r.json() : null)).catch(() => null),
+      fetch(`/api/skills/about?id=${encodeURIComponent(id)}&lang=${wantLang}`).then(r => (r.ok ? r.json() : null)).catch(() => null),
+      fetch('/api/compat').then(r => (r.ok ? r.json() : null)).catch(() => null),
       fetch(`/api/files/scopes?id=${encodeURIComponent(id)}`).then(r => (r.ok ? r.json() : null)).catch(() => null),
     ]);
+    // 没读到（服务出错、断了一下）：画过的留着；头一次就说没连上、能重试，不画成空对话
+    if (!k || !c) {
+      if (view?.template) return;
+      const again = el('button', 'btn sm', '重试'); again.type = 'button'; again.onclick = () => void load();
+      $('head').hidden = false; $('head').replaceChildren(el('p', 'empty', '没连上，稍后再试'), again);
+      return;
+    }
     compat = cp;
     levels = Array.isArray(c?.levels) ? c.levels : [];
     view = k && k.template ? k : EMPTY;

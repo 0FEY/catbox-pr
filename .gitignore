@@ -13,6 +13,7 @@
 !/skills/catbox-connections/
 !/skills/catbox-android-deploy/
 !/skills/catbox-export/
+!/skills/mac-computer-use/
 .worktrees/
 node_modules/
 .DS_Store

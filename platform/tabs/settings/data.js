@@ -184,7 +184,7 @@ export async function drawData() {
 async function drawDataOnce() {
     const [b, d] = await Promise.all([
       fetch('/api/dev/backup-stats').then(r => (r.ok ? r.json() : null)).catch(() => null),
-      fetch('/api/dev/backup-local').then(r => r.json()).catch(() => null),
+      fetch('/api/dev/backup-local').then(r => (r.ok ? r.json() : null)).catch(() => null),
     ]);
     // 没读到：画过的留着，头一次就说没连上，不当成「还没选」
     if (!b) {

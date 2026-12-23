@@ -13,15 +13,16 @@ import { REMOTE_DIR, readConfig, remote, snapshotBundle } from './win-check.mjs'
 import { ps1File } from '../lib/os.mjs';
 import { withLock } from '../lib/lock-client.mjs';
 
-// 导出的仓库装在那台电脑的哪里（相对用户目录）
-export const PLACES = { catbox: 'CatBox', travelcat: 'CatBox\\templates\\trip-planner', catmoney: 'CatBox\\skills\\catmoney', cupcat: 'CupCat' };
+// 导出的仓库装在那台电脑的哪里（相对用户目录，照 INSTALL.md；以前换过目录名的用分号隔开，哪个在就换哪个）
+export const PLACES = { catbox: 'CatBox', travelcat: 'CatBox\\templates\\trip-planner', catmoney: 'CatBox\\skills\\play-money;CatBox\\skills\\catmoney', cupcat: 'CupCat' };
 
 // 换代码（写成文件时用 ps1File：UTF-8 带 BOM）。输出 UPDATED / NOT INSTALLED / SAVED LOCAL CHANGES / APP CHANGED
 export const UPDATE = `param([string]$Name, [string]$Dir)
 $ErrorActionPreference = 'Continue'
 $base = Join-Path $HOME '${REMOTE_DIR}'
 $bundle = Join-Path $base "$Name.bundle"
-$Dir = Join-Path $HOME $Dir
+$places = @($Dir -split ';' | ForEach-Object { Join-Path $HOME $_ })
+$Dir = @($places | Where-Object { Test-Path (Join-Path $_ '.git') }) + $places | Select-Object -First 1
 if (-not (Test-Path (Join-Path $Dir '.git'))) { Write-Output "NOT INSTALLED $Dir"; Remove-Item -Force $bundle -ErrorAction SilentlyContinue; exit 0 }
 # Local edits are kept as a patch before they are replaced
 if (git -C $Dir status --porcelain --untracked-files=no) {

@@ -5,7 +5,8 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
-import { badFiles, ownRepo, publishFiles, realLeaks } from '../core/export-review.mjs';
+import { badFiles, hasRepoChanges, ownRepo, publishFiles, realLeaks, selectTestRepos } from '../core/export-review.mjs';
+import { verifyCloneFiles } from '../core/release.mjs';
 import { findManifests, scan } from '../bin/export-oss.mjs';
 
 const put = (dir, rel, text = 'x') => { mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true }); writeFileSync(path.join(dir, rel), text); };
@@ -87,6 +88,51 @@ test('每个公开仓库的 .gitignore 都拦着数据库、视频原片、大�
         try { execFileSync('git', ['check-ignore', '-q', '--no-index', f], { cwd: dir }); } catch { ignored = false; }
         assert.ok(ignored, `${repo} 的 .gitignore（${from}）该拦着 ${f}`);
       }
+      // 同一清单里导出的 skills/<名> 不能被根 .gitignore 的 /skills/* 误拦
+      const manifest = findManifests().find(m => m.repo === repo);
+      for (const inc of manifest?.include || []) {
+        if (!/^skills\/[^/]+$/.test(inc.to || '')) continue;
+        let ignored = true;
+        try { execFileSync('git', ['check-ignore', '-q', '--no-index', `${inc.to}/SKILL.md`], { cwd: dir }); } catch { ignored = false; }
+        assert.equal(ignored, false, `${repo} 的 .gitignore（${from}）拦住了导出的技能 ${inc.to}，补一行 !/${inc.to}/`);
+      }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
+});
+
+test('导出自测只测有改动的仓库：无改动跳过，有改动或首次导出必测，--all-tests 强制全测', () => {
+  const top = mkdtempSync(path.join(tmpdir(), 'export-select-'));
+  const env = { ...process.env, GIT_AUTHOR_NAME: 'dev', GIT_AUTHOR_EMAIL: 'dev@users.noreply.github.com', GIT_COMMITTER_NAME: 'dev', GIT_COMMITTER_EMAIL: 'dev@users.noreply.github.com' };
+  const g = (cwd, ...a) => execFileSync('git', ['-C', cwd, ...a], { env, stdio: 'ignore' });
+  try {
+    const clean = path.join(top, 'clean'), dirty = path.join(top, 'dirty'), fresh = path.join(top, 'fresh');
+    for (const d of [clean, dirty, fresh]) { mkdirSync(d, { recursive: true }); g(d, 'init', '-q'); }
+    put(clean, 'README.md', '# ok\n'); g(clean, 'add', '.'); g(clean, 'commit', '-qm', 'v1');
+    put(dirty, 'README.md', '# ok\n'); g(dirty, 'add', '.'); g(dirty, 'commit', '-qm', 'v1'); put(dirty, 'a.js', '1\n');
+    put(fresh, 'README.md', '# new\n');
+    assert.equal(hasRepoChanges(clean), false);
+    assert.equal(hasRepoChanges(dirty), true);
+    assert.equal(hasRepoChanges(fresh), true);
+    assert.deepEqual(selectTestRepos(['clean', 'dirty', 'fresh'], r => path.join(top, r)), { changed: ['dirty', 'fresh'], skipped: ['clean'] });
+    assert.deepEqual(selectTestRepos(['clean', 'dirty', 'fresh'], r => path.join(top, r), { all: true }), { changed: ['clean', 'dirty', 'fresh'], skipped: [] });
+  } finally { rmSync(top, { recursive: true, force: true }); }
+});
+
+test('推完克隆文件完整性校验：对照本机 HEAD 检出漏推、多出与缺关键文件', () => {
+  const top = mkdtempSync(path.join(tmpdir(), 'export-integrity-'));
+  const env = { ...process.env, GIT_AUTHOR_NAME: 'dev', GIT_AUTHOR_EMAIL: 'dev@users.noreply.github.com', GIT_COMMITTER_NAME: 'dev', GIT_COMMITTER_EMAIL: 'dev@users.noreply.github.com' };
+  const g = (cwd, ...a) => execFileSync('git', ['-C', cwd, ...a], { env, stdio: 'ignore' });
+  try {
+    const local = path.join(top, 'local'), remote = path.join(top, 'remote');
+    for (const d of [local, remote]) { mkdirSync(d, { recursive: true }); g(d, 'init', '-q'); }
+    for (const d of [local, remote]) { put(d, 'README.md', '# hi\n'); put(d, 'LICENSE', 'MIT\n'); put(d, 'a.js', '1\n'); g(d, 'add', '.'); g(d, 'commit', '-qm', 'v1'); }
+    assert.equal(verifyCloneFiles(local, remote).ok, true);
+    put(local, 'b.js', '2\n'); g(local, 'add', '.'); g(local, 'commit', '-qm', 'v2');
+    put(remote, 'extra.js', '3\n'); g(remote, 'rm', '-q', 'LICENSE'); g(remote, 'add', '.'); g(remote, 'commit', '-qm', 'bad');
+    const bad = verifyCloneFiles(local, remote);
+    assert.equal(bad.ok, false);
+    assert.deepEqual(bad.missing, ['LICENSE', 'b.js']);
+    assert.deepEqual(bad.extra, ['extra.js']);
+    assert.deepEqual(bad.missingKey, ['LICENSE']);
+  } finally { rmSync(top, { recursive: true, force: true }); }
 });

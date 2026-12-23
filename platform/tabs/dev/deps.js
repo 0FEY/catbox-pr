@@ -170,7 +170,7 @@ export function createDeps({ scopeId, container }) {
   // 点开一份文件：先切到文件视图放转圈，读到了再换上；刷新时（quiet）原样留着不闪
   async function showFile(src, rel, { quiet = false } = {}) {
     if (!quiet) { container()?.replaceChildren(el('div', 'cb-loading')); scrollTo(0, 0); }
-    const j = await fetch(`/api/skills/file?${new URLSearchParams({ src, path: rel })}`).then(r => r.json()).catch(() => null);
+    const j = await fetch(`/api/skills/file?${new URLSearchParams({ src, path: rel })}`).then(r => (r.ok ? r.json() : null)).catch(() => null);
     if (!j || j.error) { openFile = null; paint(); return; }
     openFile = { src, rel: j.rel };
     const s = srcs.get(src);
@@ -221,8 +221,8 @@ export function createDeps({ scopeId, container }) {
         await post('/api/tools/refresh', {}).catch(() => null);
       }
       const [t, k] = await Promise.all([
-        fetch(`/api/tools?id=${encodeURIComponent(scopeId)}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
-        fetch(`/api/skills/about?id=${encodeURIComponent(scopeId)}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
+        fetch(`/api/tools?id=${encodeURIComponent(scopeId)}`, { cache: 'no-store' }).then(r => (r.ok ? r.json() : null)).catch(() => null),
+        fetch(`/api/skills/about?id=${encodeURIComponent(scopeId)}`, { cache: 'no-store' }).then(r => (r.ok ? r.json() : null)).catch(() => null),
       ]);
       if (t || k) { lastTools = t; lastSkills = k; }
       // 两样都读不到（连不上）：说没连上、能重试，不画成「没有工具 / 没有技能」

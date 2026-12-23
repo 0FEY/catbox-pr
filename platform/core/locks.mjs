@@ -1,10 +1,13 @@
 // 独享资源的锁：一次只能一段对话用的东西（本机主浏览器 chrome、Windows 实机 windows、USB 手机、模拟器……）。
 // 要用先拿锁、用完放，有人占着就排队、先来先轮；同时需要多个资源时必须一次性全部申请（原子全拿或全不拿，申请不到一个都不锁，并拒绝持锁再申防死锁）。
 // 拿锁的进程没了平台自动放，排队的那头不再来问了（进程没了、或隔 staleMs 没再问）就从队里去掉。
+// 手机、模拟器按对话占（take 带 hold）：一段对话用手机是一连串命令，占住后它接着用不用再拿，它自己的脚本照常能拿；说完话一分钟没用、或忙着但 10 分钟没用就放。
+// 对话里敲的 adb 都自动这样占（bin/adb-lock.mjs）。
 // 改动装机、重启这类动作由脚本自己拿锁（bin/lock.mjs、lib/lock-client.mjs），不靠 Agent 记。锁只记在内存：主服务重启就全清，拿锁的那头重新拿。
 //   GET  /api/locks                                          → { locks: [{ name, holder, queue }], resources: [...] }（resources 由 server 给的 resources() 列）
 //   POST /api/locks/take { name|names, chat, what, pid, ticket?, wait? } → 全拿到 { ok: true, ticket, names }；没拿到等最多 wait 毫秒（≤ 25 秒），回 { ok: false, ticket, names, holder, holders, ahead }
-//   POST /api/locks/give { name|names, ticket } 放锁；{ name, force: true } 是用户在「资源」页强制放开占着的
+//   POST /api/locks/take { name, chat, what, hold: true, … } 按对话占住（再来一次就是「还在用」）
+//   POST /api/locks/give { name|names, ticket } 放锁；{ name, chat, hold: true } 放掉这段对话占的；{ name, force: true } 是用户在「资源」页强制放开占着的
 import { randomBytes } from 'node:crypto';
 
 const NAME = /^[\w.:@-]{1,80}$/;
@@ -17,16 +20,21 @@ function parseNames({ name, names } = {}) {
   return out;
 }
 
-export function createLocks({ alive = aliveDefault, now = Date.now, onChange = null, staleMs = 60e3, tickMs = 2000, every = (fn, ms) => setInterval(fn, ms), stop = clearInterval, later = setTimeout, cancel = clearTimeout, resources = async () => [] } = {}) {
+export function createLocks({ alive = aliveDefault, now = Date.now, onChange = null, staleMs = 60e3, tickMs = 2000, every = (fn, ms) => setInterval(fn, ms), stop = clearInterval, later = setTimeout, cancel = clearTimeout, holdMs = 10 * 60e3, idleMs = 60e3, chatBusy = async () => false, resources = async () => [] } = {}) {
   const holders = new Map();    // name → entry（一次锁多个资源时，这些资源指向同一 entry）
   let queue = [];               // 全局 FIFO 等待队列：[{ ticket, names, chat, what, pid, at, seen }]
   const wakers = new Set();     // 等着的 take 请求：有变化就叫醒它们再看一眼
   let ticker = null;
   const changed = () => { for (const w of [...wakers]) w(); onChange?.(); };
-  const live = e => !!e && (!e.pid || alive(e.pid));
+  const live = e => !!e && ((e.hold && e.since) || !e.pid || alive(e.pid));   // 按对话占的不看进程：每条命令一个进程，跑完就没了
+  const ownHold = (n, chat) => { const h = holders.get(n); return !!(h?.hold && chat && h.chat === chat); };
   const releaseTicket = ticket => {
     let hit = false;
-    for (const [n, h] of [...holders]) if (h.ticket === ticket) { holders.delete(n); hit = true; }
+    for (const [n, h] of [...holders]) if (h.ticket === ticket) {
+      // 这段对话自己的脚本用完了：还给它原来占着的，不让别人插进来
+      if (h.under?.[n]) { h.under[n].seen = now(); holders.set(n, h.under[n]); } else holders.delete(n);
+      hit = true;
+    }
     return hit;
   };
   const view = e => ({ chat: e.chat, what: e.what, pid: e.pid, since: e.since || e.at, ...(e.names.length > 1 ? { names: [...e.names] } : {}) });
@@ -42,8 +50,10 @@ export function createLocks({ alive = aliveDefault, now = Date.now, onChange = n
     if (queue.length !== before) moved = true;
     const rest = [];
     for (const e of queue) {
-      if (e.names.every(n => !holders.has(n))) {
-        const entry = { ...e, since: now() };
+      if (e.hold && e.names.every(n => holders.get(n)?.chat === e.chat)) { moved = true; continue; }   // 同一段对话已经占着：不用再排
+      if (e.names.every(n => !holders.has(n) || (!e.hold && ownHold(n, e.chat)))) {
+        const under = Object.fromEntries(e.names.filter(n => holders.has(n)).map(n => [n, holders.get(n)]));
+        const entry = { ...e, since: now(), ...(Object.keys(under).length ? { under } : {}) };
         for (const n of e.names) holders.set(n, entry);
         moved = true;
       } else rest.push(e);
@@ -52,16 +62,35 @@ export function createLocks({ alive = aliveDefault, now = Date.now, onChange = n
     if (!holders.size && !queue.length && ticker) { stop(ticker); ticker = null; }
     return moved;
   }
-  function tick() { if (settle()) changed(); }
+  // 按对话占的：放久了没用就放
+  function expire() {
+    for (const h of new Set(holders.values())) {
+      if (!h.hold) continue;
+      const quiet = now() - h.seen;
+      if (quiet > holdMs) { if (releaseTicket(h.ticket)) { settle(); changed(); } continue; }
+      if (quiet <= idleMs || h.asking) continue;
+      h.asking = true;
+      void Promise.resolve(chatBusy(h.chat)).catch(() => true).then(busy => {
+        h.asking = false;
+        if (!busy && now() - h.seen > idleMs && releaseTicket(h.ticket)) { settle(); changed(); }
+      });
+    }
+  }
+  function tick() { if (settle()) changed(); expire(); }
   const arm = () => { if (!ticker && (holders.size || queue.length)) { ticker = every(tick, tickMs); ticker?.unref?.(); } };
 
   function ask(req = {}) {
     const names = parseNames(req);
     const chat = String(req.chat || '').slice(0, 120);
     const what = String(req.what || '').slice(0, 120);
-    const pid = Number(req.pid) || 0;
+    const pid = Number(req.pid) || 0, hold = !!req.hold && !!chat;
     let ticket = String(req.ticket || '');
     let moved = settle();
+    if (hold && names.every(n => holders.get(n)?.chat === chat)) {
+      for (const n of names) { const h = holders.get(n); h.seen = now(); if (h.hold && what) h.what = what; }
+      if (moved) changed();
+      return state(names, ticket, chat);
+    }
     if (ticket && names.every(n => holders.get(n)?.ticket === ticket)) {
       if (moved) changed();
       return state(names, ticket);
@@ -71,20 +100,21 @@ export function createLocks({ alive = aliveDefault, now = Date.now, onChange = n
       mine.seen = now();
     } else {
       // 防死锁：同一进程（同对话）已持有其他资源锁时，禁止持锁再申，必须一次性全部申请
-      if (pid > 0 && [...holders.values()].some(h => h.pid === pid && h.chat === chat)) {
+      if (pid > 0 && [...holders.values()].some(h => !h.hold && h.pid === pid && h.chat === chat)) {
         if (moved) changed();
         throw new Error('已持有其他资源锁，请一次性同时申请全部所需资源以防死锁');
       }
       ticket = randomBytes(8).toString('hex');
-      queue.push({ ticket, names, chat, what, pid, at: now(), seen: now() });
+      queue.push({ ticket, names, chat, what, pid, ...(hold ? { hold } : {}), at: now(), seen: now() });
       moved = true;
     }
     if (settle() || moved) changed();
     arm();
-    return state(names, ticket);
+    return state(names, ticket, hold ? chat : '');
   }
-  function state(names, ticket) {
-    if (names.every(n => holders.get(n)?.ticket === ticket)) return { ok: true, ticket, names: [...names] };
+  // chat：按对话占的，这段对话占着就算拿到
+  function state(names, ticket, chat = '') {
+    if (names.every(n => holders.get(n)?.ticket === ticket || (chat && holders.get(n)?.chat === chat))) return { ok: true, ticket, names: [...names] };
     const busy = {};
     for (const n of names) { const h = holders.get(n); if (h) busy[n] = view(h); }
     const holder = Object.values(busy)[0] || null;
@@ -104,14 +134,15 @@ export function createLocks({ alive = aliveDefault, now = Date.now, onChange = n
     await new Promise(resolve => {
       let timer = null;
       const done = () => { wakers.delete(check); cancel(timer); resolve(); };
-      const check = () => { st = state(st.names, st.ticket); if (st.ok) done(); };
+      const check = () => { st = state(st.names, st.ticket, req.hold ? String(req.chat || '') : ''); if (st.ok) done(); };
       wakers.add(check);
       timer = later(done, wait);
     });
     return st.ok ? st : ask({ ...req, names: st.names, ticket: st.ticket });
   }
-  function give({ name, names, ticket = '', force = false } = {}) {
+  function give({ name, names, ticket = '', force = false, hold = false, chat = '' } = {}) {
     let touched = false;
+    if (hold && chat) for (const n of parseNames({ name, names })) if (ownHold(n, chat)) touched = releaseTicket(holders.get(n).ticket) || touched;
     if (ticket) {
       touched = releaseTicket(ticket) || touched;
       const before = queue.length;
@@ -121,7 +152,7 @@ export function createLocks({ alive = aliveDefault, now = Date.now, onChange = n
     if (force) {
       const target = Array.isArray(names) ? names : name ? String(name).split(',').map(s => s.trim()).filter(Boolean) : [];
       const toDrop = new Set();
-      for (const n of target) { const h = holders.get(n); if (h) toDrop.add(h.ticket); }
+      for (const n of target) { const h = holders.get(n); if (h) { delete h.under; toDrop.add(h.ticket); } }
       for (const t of toDrop) touched = releaseTicket(t) || touched;
     }
     if (settle() || touched) changed();

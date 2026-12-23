@@ -17,7 +17,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, s
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { failedPart, githubSlug, nextVersion, noteSources, notesProblem, parseVersion, prepareClone, releaseStatus, tagHeads } from '../core/release.mjs';
+import { failedPart, githubSlug, nextVersion, noteSources, notesProblem, parseVersion, prepareClone, releaseStatus, tagHeads, untestedMerge, verifyCloneFiles } from '../core/release.mjs';
+import { winCheck } from './win-check.mjs';
 import { findManifests } from './export-oss.mjs';
 import { mainRoot, scripts, words, ignoreArgs, missing } from '../test/release/_export.mjs';
 import { releaseHome } from '../test/release/_remote.mjs';
@@ -121,7 +122,7 @@ async function exportCmd() {
   let code;
   try {
     openFreeze(commit);
-    ({ code } = await sh(process.execPath, [path.join(freeze, 'platform', 'bin', 'export-review.mjs'), clones, ...['--no-ai', '--no-windows'].filter(flag)], { cwd: freeze }));
+    ({ code } = await sh(process.execPath, [path.join(freeze, 'platform', 'bin', 'export-review.mjs'), clones, ...['--no-ai', '--no-windows', '--all-tests'].filter(flag)], { cwd: freeze }));
   } finally { closeFreeze(); }
   writeState({ ...readState(), commit, ok: code === 0, done: Date.now() });
   if (code !== 0) die('导出测试没全过（含 Windows 实机自测）：回源码修好合回 main，再从新的提交导出（或只把修复补到锁定的提交上：release.mjs export --at <补好的提交>）');
@@ -213,6 +214,16 @@ async function publish() {
         if (prep.conflicts.length) { conflicts.push(`${r}：${prep.conflicts.join('、')}`); continue; }
         if (prep.online.length) console.log(`${r}：合进了线上改的 ${prep.online.join('、')}——记得搬回源码`);
         if (!prep.push) continue;
+        // 导出时测的是合并前的：跟线上合出来的这份先测过再推
+        const merged = untestedMerge(dir, st.mergeTested?.[r]);
+        if (merged) {
+          console.log(`${r}：跟线上的改动合出了新的一份，先测再推`);
+          if ((await sh(process.execPath, [path.join(scripts, 'test-export.mjs'), dir], { env: { ...process.env, GIT_CEILING_DIRECTORIES: clones } })).code !== 0) die(`${r}：合进线上改动后自己的测试没全过，没推。修好再发`);
+          const w = await winCheck([dir]);
+          if (!w.skipped && !w.ok) die(`${r}：合进线上改动后 Windows 实机没全过，没推（${w.results.map(x => x.note).join('；')}）`);
+          st.mergeTested = { ...st.mergeTested, [r]: merged };
+          saveProgress();
+        }
         head = git(dir, 'rev-parse', 'HEAD');
         pending[r] = { version, head };
         saveProgress();
@@ -253,7 +264,7 @@ async function publish() {
   if (conflicts.length) die(`这几个仓库合并有冲突，没推：\n  ${conflicts.join('\n  ')}\n在 runtime/oss/<仓库> 里解决冲突（git add），再跑 release.mjs publish --yes`);
 }
 
-// 推完从 GitHub 全新克隆再扫一遍：私人词、全部历史、自带测试，测的是别人拿到的那一份
+// 推完从 GitHub 全新克隆再扫一遍：私人词、全部历史、文件完整性（推送前刚在 Mac 和 Windows 跑过全套单测，跟线上合出来的也另测过，这里不再重复跑第 4 遍）
 async function verify(list = repos) {
   if (missing()) { console.log(`没复查：${missing()}`); return; }
   const tmp = mkdtempSync(path.join(tmpdir(), 'catbox-verify-'));
@@ -268,12 +279,19 @@ async function verify(list = repos) {
       const checks = [
         ['私人词', [path.join(scripts, 'leak-scan.mjs'), dir, '--words', words, ...ignoreArgs()]],
         ['历史', [path.join(scripts, 'history-scan.mjs'), dir, '--words', words, ...ignoreArgs(), '--allow-author', `${owner} <${owner}@users.noreply.github.com>`]],
-        ['自带测试', [path.join(scripts, 'test-export.mjs'), dir]],
       ];
       for (const [name, args] of checks) {
         const c = await sh(process.execPath, args, { quiet: true, env });
         console.log(`${c.code === 0 ? '✔' : '✖'} ${r} ${name}`);
         if (c.code !== 0) { bad.push(`${r} ${name}`); console.log(failedPart(c.text)); }
+      }
+      const integrity = verifyCloneFiles(path.join(clones, r), dir);
+      console.log(`${integrity.ok ? '✔' : '✖'} ${r} 文件完整性（${integrity.count} 个文件）`);
+      if (!integrity.ok) {
+        bad.push(`${r} 文件完整性`);
+        if (integrity.missing.length) console.log(`  缺文件：${integrity.missing.slice(0, 10).join('、')}`);
+        if (integrity.extra.length) console.log(`  多文件：${integrity.extra.slice(0, 10).join('、')}`);
+        if (integrity.missingKey.length) console.log(`  缺关键文件：${integrity.missingKey.join('、')}`);
       }
     }
   } finally { rmSync(tmp, { recursive: true, force: true }); }

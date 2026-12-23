@@ -4,7 +4,7 @@
 //   视频原片（Google Photos 有）、各对话的 .local/（依赖、工具、模型、本机备份、构建产物；里面不可再生的由模板用 backup.keep 声明，见 keepCopies）、
 //   目录里放了 .catbox-nobackup 的（比如原仓库就在 GitHub 上的旧版资料）。代码在 GitHub，快照里带着只是顺手。
 // 另外带上三家 Agent 的设置和记忆（不带登录钥匙、不带会话记录：会话记录平台档案里有）。
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -28,9 +28,32 @@ const expand = (base, rel, exists = existsSync, list = readdirSync) => {
   return names.flatMap(n => expand(head, [n, ...parts.slice(star + 1)].join('/'), exists, list));
 };
 
-// 要备的路径（绝对路径）：根目录 + 用户目录下在的 Agent 文件
-export function snapshotPaths({ root, home, exists = existsSync, list = readdirSync }) {
-  return [path.resolve(root), ...AGENT_FILES.flatMap(rel => expand(home, rel, exists, list))];
+// 登记在 roots.json 里、目录落在 CatBox 根目录外面的对话：跟着一起进快照、一起拷 backup.keep（已在根目录里的不重复）
+export function externalRootDirs(root, dataDir = path.join(path.resolve(root), 'chats', '.catbox'), exists = existsSync) {
+  const absRoot = path.resolve(root);
+  const inside = (parent, child) => {
+    const rel = path.relative(parent, child);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  };
+  let list = [];
+  try { list = JSON.parse(readFileSync(path.join(dataDir, 'roots.json'), 'utf8')); } catch { return []; }
+  if (!Array.isArray(list)) return [];
+  const raw = [];
+  for (const x of list) {
+    const d = typeof x?.dir === 'string' && x.dir.trim();
+    if (!d) continue;
+    const abs = path.isAbsolute(d) ? path.resolve(d) : path.resolve(absRoot, d);
+    if (!inside(absRoot, abs) && exists(abs)) raw.push(abs);
+  }
+  const uniq = [...new Set(raw)].sort((a, b) => a.length - b.length);
+  const out = [];
+  for (const d of uniq) if (!out.some(p => inside(p, d))) out.push(d);
+  return out;
+}
+
+// 要备的路径（绝对路径）：根目录 + 根外对话目录 + 用户目录下在的 Agent 文件
+export function snapshotPaths({ root, home, dataDir = path.join(path.resolve(root), 'chats', '.catbox'), exists = existsSync, list = readdirSync }) {
+  return [path.resolve(root), ...externalRootDirs(root, dataDir, exists), ...AGENT_FILES.flatMap(rel => expand(home, rel, exists, list))];
 }
 
 // 快照按名字排除的（依赖、缓存、日志、临时文件、视频原片）；对话目录起名时要躲开，不然整段对话都不备份
@@ -123,21 +146,23 @@ export const keepPath = rel => rel.split('/').map(s => s === '.local' ? 'local' 
 // 每张快照前：把对话 .local/ 等不备份的地方里声明为不可再生的（模板 template.json 或对话 chat.json 的 backup.keep，路径相对对话目录）
 // 拷进对话的 .catbox/keep/<原相对路径，.local 写成 local>（路径里带 .local 会被快照的排除规则一起排掉），随快照一起备；SQLite 用 VACUUM INTO 拍一份一致的（正在写的库直接拷会坏）。每次整份重做，不再声明的自然没了。
 // 回：[{ dir, rel }] 拷了哪些；没声明的对话不留 .catbox/keep。
-export async function keepCopies({ chatsDir, templatesDir }) {
+export async function keepCopies({ chatsDir, templatesDir, root = path.dirname(path.resolve(chatsDir)), dataDir = path.join(chatsDir, '.catbox') }) {
   const done = [];
   const { DatabaseSync } = await import('node:sqlite');
-  // 归档里的对话（个人数据目录 archived/、改名前的 trash/）也算：归档的 30 天里 .local 要留的照样进快照，取回时拷得回来
+  // 归档里的对话（个人数据目录 archived/、改名前的 trash/）和根外对话也算：.local 要留的照样进快照
   const archived = ['archived', 'trash'].flatMap(n => chatDirs(path.join(chatsDir, '.catbox', n)));
-  for (const dir of [...chatDirs(chatsDir), ...archived]) {
+  const external = externalRootDirs(root, dataDir).flatMap(d => chatDirs(d));
+  for (const dir of [...new Set([...chatDirs(chatsDir), ...archived, ...external])]) {
     const chat = readJson(path.join(dir, '.catbox', 'chat.json')) || {};
     const tpl = chat.template ? readJson(path.join(templatesDir, String(chat.template), 'template.json')) || {} : {};
     const keep = [...(tpl.backup?.keep || []), ...(chat.backup?.keep || [])].filter(x => typeof x === 'string' && x && !x.includes('\\') && !path.isAbsolute(x) && !x.split(/[\\/]/).includes('..'));
     const out = path.join(dir, '.catbox', 'keep');
     rmSync(out, { recursive: true, force: true });
+    let realDir; try { realDir = realpathSync(dir); } catch { continue; }
     for (const rel of keep.flatMap(k => expandRel(dir, k))) {
       const src = path.join(dir, rel), dest = path.join(out, keepPath(rel));
-      let st; try { st = lstatSync(src); } catch { continue; }
-      if (st.isSymbolicLink()) continue;
+      let st, realSrc; try { st = lstatSync(src); realSrc = realpathSync(src); } catch { continue; }
+      if (st.isSymbolicLink() || (realSrc !== realDir && !realSrc.startsWith(realDir + path.sep))) continue;
       mkdirSync(path.dirname(dest), { recursive: true });
       if (st.isFile() && SQLITE.test(rel)) {
         const db = new DatabaseSync(src, { readOnly: true });

@@ -1,0 +1,38 @@
+#!/bin/zsh
+# 轻量原生 macOS 后台操控工具（按源码哈希自动编译并缓存，无常驻守护进程）
+set -euo pipefail
+
+script_dir="${0:A:h}"
+src="$script_dir/mac-ax.swift"
+cache_dir="${CATBOX_MAC_AX_CACHE:-$HOME/.cache/catbox-mac-ax}"
+mkdir -p "$cache_dir"
+
+hash="$(/usr/bin/shasum -a 256 "$src" | /usr/bin/awk '{print substr($1,1,12)}')"
+bin="$cache_dir/mac-ax-$hash"
+
+if [[ ! -x "$bin" ]]; then
+  if ! command -v swiftc >/dev/null 2>&1; then
+    echo "error: swiftc not found; install Xcode Command Line Tools (xcode-select --install)" >&2
+    exit 1
+  fi
+  tmp="$cache_dir/.mac-ax-$hash.$$"
+  trap 'rm -f "$tmp"' EXIT
+  swiftc -O -parse-as-library \
+    -framework AppKit \
+    -framework ApplicationServices \
+    -framework CoreGraphics \
+    -framework Vision \
+    -framework ScreenCaptureKit \
+    -framework ImageIO \
+    -framework UniformTypeIdentifiers \
+    "$src" -o "$tmp"
+  chmod +x "$tmp"
+  mv -f "$tmp" "$bin"
+  trap - EXIT
+  # 清理旧版本缓存二进制
+  for old in "$cache_dir"/mac-ax-*(N); do
+    [[ "$old" != "$bin" ]] && rm -f "$old"
+  done
+fi
+
+exec "$bin" "$@"
