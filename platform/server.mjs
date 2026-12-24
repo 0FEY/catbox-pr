@@ -339,7 +339,7 @@ export function createCatbox({ home = homeDir(), dataDir = home, selfDir = here,
     }),
     give: async ({ pinned = [] } = {}) => { for (const id of pinned) await setPin(id, true); },
   };
-  const recycle = createRecycle({ dir: path.join(dataDir, ARCHIVED), tree, talks, marks, pull: pullFromBackup, alerts });
+  const recycle = createRecycle({ home, dir: path.join(dataDir, ARCHIVED), tree, talks, marks, pull: pullFromBackup, alerts });
   if (!process.env.NODE_TEST_CONTEXT) recycle.start();
   const limits = createLimits({ chat, agents, switcher, store: talks, file: path.join(home, 'limit-waits.json'), alerts });
   switcher.bindLimits(limits);
@@ -476,6 +476,9 @@ export function createCatbox({ home = homeDir(), dataDir = home, selfDir = here,
         const tabs = n.tabs.map(({ emptyFile: _e, ...u }) => u);
         return {
           id: n.id, name: n.name, parent: n.parent, depth: n.depth, group: n.group,
+          ...(n.hidden ? { hidden: true } : {}),
+          ...(n.tplRequires?.length ? { tplRequires: n.tplRequires } : {}),
+          ...(n.tplLimit ? { tplLimit: n.tplLimit } : {}),
           icon: n.icon || '', ...(n.iconMotion ? { iconMotion: n.iconMotion } : {}), iconStamp,
           dir: n.dir, missing: n.missing,
           template: n.template || '',
@@ -570,8 +573,27 @@ export function createCatbox({ home = homeDir(), dataDir = home, selfDir = here,
     'HEAD /api/android/apk': async ({ req, res, send }) => { await androidUpdate.streamApk(req, res, send); return true; },
     'GET /api/ping': ({ send }) => { send(200, { ok: true, tag: homeTag(home) }); return true; },
     'GET /api/busy': async ({ send }) => { send(200, { busy: await busy() }); return true; },
-    'POST /api/tree/add': ({ send, body }) => answer(send, async () => { const j = await body(); const id = await tree.add({ parent: String(j.parent || ''), name: String(j.name || ''), dir: String(j.dir || ''), group: String(j.group || ''), id: String(j.id || ''), template: String(j.template || j.skill || ''), plain: !!j.plain, fresh: x => talks.markAdopted(x) }); events.emit('tree'); return { id }; }),
+    'POST /api/tree/add': ({ send, body }) => answer(send, async () => { const j = await body(); const id = await tree.add({ parent: String(j.parent || ''), name: String(j.name || ''), dir: String(j.dir || ''), group: String(j.group || ''), id: String(j.id || ''), template: String(j.template || j.skill || ''), plain: !!j.plain, hidden: !!j.hidden, fresh: x => talks.markAdopted(x) }); events.emit('tree'); return { id }; }),
     'POST /api/tree/rename': ({ send, body }) => answer(send, async () => { const j = await body(); const done = await tree.rename(String(j.id || ''), String(j.name || '')); events.emit('tree'); return done; }),
+    'POST /api/tree/move': ({ send, body }) => answer(send, async () => {
+      const j = await body();
+      const id = String(j.id || ''), parent = String(j.parent || ''), beforeId = String(j.beforeId || '');
+      const allBefore = await tree.nodes();
+      const cur = allBefore.find(x => x.id === id);
+      const cross = !!(cur && cur.parent !== parent);
+      const under = cross ? allBefore.filter(x => x.id === id || x.id.startsWith(`${id}.`)) : [];
+      for (const u of under) await term('close', { method: 'POST', id: u.id, body: { clearCache: true } }).catch(() => null);
+      const done = await tree.move({ id, parent, beforeId });
+      if (done.moved && done.idMap && Object.keys(done.idMap).length) {
+        await talks.remap?.(done.idMap).catch(() => null);
+        await marksLine(async () => {
+          const pins = await loadPins();
+          if (pins.some(x => done.idMap[x])) await writeJson(pinFile, { ids: pins.map(x => done.idMap[x] || x) });
+        }).catch(() => null);
+      }
+      events.emit('tree');
+      return done;
+    }),
     'POST /api/tree/remove': ({ send, body }) => answer(send, async () => { const id = String((await body()).id || ''), under = (await tree.nodes()).filter(n => n.id === id || n.id.startsWith(`${id}.`)); for (const n of under) await term('close', { method: 'POST', id: n.id, body: { clearCache: true } }).catch(() => null); const done = await recycle.put(id); events.emit('tree'); return done; }),
     'GET /api/chat/resolve': async ({ url, send }) => { const where = await chats.resolve(url.searchParams.get('id') || ''); send(where ? 200 : 404, where || { error: '没有这个对话' }); return true; },
     'POST /api/chat/native': ({ send, body, remote }) => { return answer(send, async () => { const j = await body(); if (!(await chats.setNative(String(j.id || ''), String(j.agent || ''), String(j.native || ''), String(j.cwd || '')))) throw new Error('没有这个对话'); return {}; }); },

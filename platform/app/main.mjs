@@ -17,7 +17,7 @@ import { certFingerprint, createHostStore, LOCAL_ID, parsePairInput } from './ho
 import { quitLines } from './quit.mjs';
 import { attachContextMenu } from './context-menu.mjs';
 import { checkAndMarkRunning, createWindowBreaker, isPlannedRestart, markCleanExit, tailFile } from './crash-watch.mjs';
-import { appToken, IS_MAC, makeTray, menuHead, nodeBin, openExternal as openOut, packed, retitle, runStart, userAgent, windowStyle } from './os-shell.mjs';
+import { appToken, IS_MAC, makeTray, menuHead, nodeBin, nodeEnv, openExternal as openOut, packed, resolveRepoDir, retitle, runStart, userAgent, windowStyle } from './os-shell.mjs';
 import path from 'node:path';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -60,11 +60,10 @@ let pendingTrustOrigin = '', pendingPin = null;
 const certPrompts = new Map();
 const PACKED = packed(process.resourcesPath);
 function repoDir() {
-  for (const d of PACKED.dir || []) if (existsSync(path.join(d, 'bin', 'start.mjs'))) return d;
-  return path.dirname(here);
+  return resolveRepoDir(process.resourcesPath, PACKED, path.dirname(here));
 }
 // 起停服务：node bin/start.mjs <命令>，输出记在外壳数据目录的 restart.log
-const services = (...args) => runStart({ repo: repoDir(), node: nodeBin(PACKED.node), args, log: path.join(app.getPath('userData'), 'restart.log') });
+const services = (...args) => runStart({ repo: repoDir(), node: nodeBin(PACKED.node), bundled: !!PACKED.bundled, args, log: path.join(app.getPath('userData'), 'restart.log') });
 // 图标（托盘、Windows 窗口）：打包时放进 Resources 的 icon.png；直接 electron . 跑的没有
 const ICON = path.join(process.resourcesPath || '', 'icon.png');
 const upPort = p => new Promise(resolve => { const s = net.connect({ host: '127.0.0.1', port: p }); const done = ok => { s.destroy(); resolve(ok); }; s.setTimeout(500, () => done(false)); s.once('connect', () => done(true)); s.once('error', () => done(false)); });
@@ -132,8 +131,9 @@ function startAppWatchdog() {
     if (!existsSync(script)) return;
     const m = /^(.+?\.app)\/Contents\/MacOS\//.exec(process.execPath);
     const launchPath = m ? m[1] : process.execPath;
-    spawn(nodeBin(PACKED.node), [script, '--pid', String(process.pid), '--user-data', app.getPath('userData'), '--launch', launchPath], {
-      detached: true, stdio: 'ignore', windowsHide: true,
+    const node = nodeBin(PACKED.node);
+    spawn(node, [script, '--pid', String(process.pid), '--user-data', app.getPath('userData'), '--launch', launchPath], {
+      detached: true, stdio: 'ignore', windowsHide: true, env: nodeEnv({ node, bundled: !!PACKED.bundled }),
     }).unref();
   } catch { /* 守护起不来不影响主外壳运行 */ }
 }

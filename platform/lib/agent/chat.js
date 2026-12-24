@@ -139,7 +139,7 @@ function nestOptions(text) {
 const md = text => (mdr ? mdr.parse(nestOptions(text)) : `<p>${esc(String(text || '')).replace(/\n/g, '<br>')}</p>`);
 
 // —— 复制按钮与纯文本超链接 ——
-async function copyText(str, btn) {
+async function copyText(str, btn, label = '复制') {
   const value = String(str ?? '');
   let ok = false;
   try {
@@ -155,24 +155,34 @@ async function copyText(str, btn) {
     ta.remove();
   }
   if (ok && btn) {
+    const T = s => (window.catboxT ? window.catboxT(s) : s);
     btn.dataset.copied = '1';
-    btn.setAttribute('aria-label', '已复制');
-    btn.title = '已复制';
+    btn.setAttribute('aria-label', T('已复制'));
+    btn.title = T('已复制');
     clearTimeout(btn._t);
     btn._t = setTimeout(() => {
       delete btn.dataset.copied;
-      btn.setAttribute('aria-label', '复制');
-      btn.title = '复制';
+      btn.setAttribute('aria-label', T(label));
+      btn.title = T(label);
     }, 1500);
   }
 }
-function copyBtn(getText, cls = 'copybtn') {
+function copyBtn(getText, cls = 'copybtn', label = '复制') {
+  const T = s => (window.catboxT ? window.catboxT(s) : s);
   const b = el('button', cls);
   b.type = 'button'; b.setAttribute('translate', 'yes');   // 放在不翻的回答里也是界面上的钮，提示照翻
-  b.setAttribute('aria-label', '复制');
-  b.title = '复制';
-  b.onclick = e => { e.stopPropagation(); void copyText(typeof getText === 'function' ? getText() : getText, b); };
+  b.setAttribute('aria-label', T(label));
+  b.title = T(label);
+  b.onclick = e => { e.preventDefault(); e.stopPropagation(); void copyText(typeof getText === 'function' ? getText() : getText, b, label); };
   return b;
+}
+function attachLinkCopy(root) {
+  for (const a of root.querySelectorAll('a[href]')) {
+    if (a.classList.contains('filelink') || a.nextElementSibling?.classList?.contains('linkcopy')) continue;
+    const raw = a.getAttribute('href') || '';
+    if (!/^https?:\/\//i.test(raw)) continue;
+    a.after(copyBtn(() => raw, 'copybtn linkcopy', '复制链接'));
+  }
 }
 // 每条消息的时间：今天只写几点几分，今年的带月/日，更早的带年
 const pad2 = n => String(n).padStart(2, '0');
@@ -201,7 +211,7 @@ function appendLinkedText(target, text) {
     const [u, tail] = trimUrl(m[0]);
     const a = el('a', '', u);
     a.href = u; a.target = '_blank'; a.rel = 'noreferrer';
-    target.append(a);
+    target.append(a, copyBtn(() => u, 'copybtn linkcopy', '复制链接'));
     if (tail) target.append(document.createTextNode(tail));
     pos = m.index + m[0].length;
   }
@@ -268,6 +278,7 @@ function view(it) {
       box.append(copyBtn(() => box.querySelector('code')?.textContent || ''));
     }
     for (const box of body.querySelectorAll('.quotebox')) box.append(copyBtn(() => box.dataset.copy || ''));
+    attachLinkCopy(body);
     row.append(body);
     const acts = msgActs(it.at, String(it.text || '').trim() ? () => it.text || '' : null);
     if (acts) row.append(acts);
@@ -1120,6 +1131,8 @@ async function loadWaiting(retry = []) {
     if (retry.length) bgTimer = setTimeout(() => loadWaiting(retry.slice(1)), retry[0]);
   }
   box.hidden = !list.length;
+  hasBgWaiting = list.length > 0;
+  syncStuckBar();
 }
 // 切换模型 / Agent 提示条：处于等待本轮/后台任务结束，或正在切换底层进程时显示
 var serverSwitching = null, localSwitching = null;
@@ -1328,8 +1341,21 @@ try { const kept = JSON.parse(localStorage.getItem(keptKey) || 'null'); if (Arra
 if (!hidden()) void join();
 
 // —— 在干活却好几分钟没动静：停下（等它应答，等不到服务会收掉），或者直接重开；两样都接着原来那段 ——
+// 只要检测到这个对话还有后台命令/子 Agent/测试等后台任务在跑，就不误弹「好几分钟没动静了」
 const stuckBar = $('stuck');
-function showStuck(on) { stuckBar.hidden = !on; for (const b of stuckBar.querySelectorAll('button')) b.disabled = false; }
+let serverStuck = false, hasBgWaiting = false;
+function syncStuckBar() {
+  const show = serverStuck && !hasBgWaiting;
+  stuckBar.hidden = !show;
+  for (const b of stuckBar.querySelectorAll('button')) b.disabled = false;
+}
+function showStuck(on) {
+  serverStuck = !!on;
+  if (!serverStuck) { syncStuckBar(); return; }
+  if (hasBgWaiting) { syncStuckBar(); return; }
+  // 先立刻复查一次后台有没有正在跑的命令/子 Agent，确认真没后台任务再显示提示条（避免误报或闪烁）
+  void loadWaiting().then(() => syncStuckBar(), () => syncStuckBar());
+}
 $('halt').onclick = async e => {
   const btn = e.currentTarget;
   btn.disabled = true;
@@ -1426,12 +1452,26 @@ const syncDraft = () => { if (!draftOn) return; const d = readDraft() || { text:
 // 翻着发过的话时，存的还是没发的那句（页面重开放回的是它）
 let ring = null;
 text.addEventListener('input', () => { const mine = flipping() ? ring.list.at(-1).text : text.value; if ((readDraft()?.text || '') !== mine) saveDraft(mine ? { text: mine, at: Date.now() } : null); });
-// 对话里出现了送出去的那句：草稿删掉，输入框里还是那句的也清掉（两台设备的钟差一点也认）
+// 对话里出现了送出去的那句或附件：草稿删掉，输入框里还是那句/那批附件的也一并清掉（两台设备的钟差一点也认）
 function sawSent(it) {
   let d; try { d = readDraft(); } catch { return; }   // 页面开头先画历史时草稿这一段还没跑到
-  if (!d?.sent || !(Number(it.at) >= d.sent - 60e3) || !d.text.trim() || !String(it.text || '').includes(d.text.trim())) return;
-  saveDraft(null);
+  if (!d) return;
+  const body = String(it.text || '');
+  const draftFiles = Array.isArray(d.files) ? d.files.map(f => f?.file).filter(Boolean) : [];
+  const hasFiles = draftFiles.length > 0 && draftFiles.every(f => body.includes(f));
+  const hasText = !!(d.sent && d.text.trim() && Number(it.at) >= d.sent - 60e3 && body.includes(d.text.trim()));
+  if (!hasText && !hasFiles) return;
+  // 先清掉已发出的附件、技能和文字，再清 localStorage，避免 saveDraft(null) 里的 draftMore() 把旧附件又写回去
+  let picsChanged = false;
+  if (draftFiles.length && attached.length) {
+    const sentSet = new Set(draftFiles);
+    const next = attached.filter(a => !a.file || !sentSet.has(a.file));
+    if (next.length !== attached.length) { attached = next; picsChanged = true; }
+  }
+  if (d.skill && skillPick === d.skill) { skillPick = ''; drawChip(); }
   if (text.value === d.text) { text.value = ''; grow(); }
+  if (picsChanged) drawPics();
+  saveDraft(null);
 }
 // —— 打「/」：列内置命令和这个项目里能用的技能；选了技能在框上面变成一枚标签，送出时排在话前面；/clear 这段归档、重新开一段 ——
 const BUILTIN = [{ name: 'clear', description: '清空对话，重新开一段', builtin: true, alias: ['new', 'reset'] }];
@@ -1545,9 +1585,11 @@ async function submit({ allowStop = false } = {}) {
   // 贴的图、PDF、文件跟在话后面写路径：哪家 Agent 都能自己去读（命令行本身收不了图的也一样）
   const full = [lead, ...held.map(a => `（贴了${a.kind === 'image' ? '一张图' : a.kind === 'pdf' ? '一个 PDF' : '一个文件'}：${a.file}）`)].filter(Boolean).join('\n');
   const kept = attached;
+  const sentFiles = held.map(a => ({ file: a.file, kind: a.kind, name: a.name }));
   const sent = Date.now();
   keepSaid(lead); ring = null;
-  text.value = ''; attached = []; drawPics(); skillPick = ''; drawChip(); hideSlash(); saveDraft(said ? { text: said, at: sent, sent } : null);
+  text.value = ''; attached = []; drawPics(); skillPick = ''; drawChip(); hideSlash();
+  saveDraft(said || sentFiles.length ? { text: said, ...(sentFiles.length ? { files: sentFiles } : {}), at: sent, sent } : null);
   pinUntil = Date.now() + 2500;
   const pend = addPending(full, sent);
   const r = await post('api/agent/send', { text: full }).catch(() => null);
@@ -2141,6 +2183,7 @@ window.addEventListener('message', e => {
   if (d?.catbox === 'active') { if (d.on) { syncActive(); void loadWaiting(); } else disconnect(); return; }
   if (d?.catbox === 'speech' && d.text) { insertAtCursor(String(d.text)); return; }
   if (d?.catbox === 'draft' && d.text) { fillDraft(String(d.text)); return; }
+  if (d?.catbox === 'incoming-share' && d.payload) { acceptIncomingShare(d.payload); return; }
   if (d?.catbox === 'slash' && Array.isArray(d.skills)) { slashSkills = d.skills.filter(x => x && typeof x.name === 'string').map(x => ({ name: x.name, description: String(x.description || ''), own: !!x.own })); if (slashEditing && document.activeElement === text) drawSlash(); const names = JSON.stringify(slashSkills.map(x => x.name)); if (names !== slashNames) { slashNames = names; if (items.some(x => x?.k === 'me')) drawKeep(); } return; }
   if (d?.catbox === 'all-usage' && d.byAgent && typeof d.byAgent === 'object') { allUsageByAgent = freshBook(d.byAgent); allUsageLoaded = true; dialogRender?.(); return; }
   if (d?.catbox === 'usage' && tune && d.agent === tune.agent && d.model === tune.model && Array.isArray(d.windows)) { usageBy = d.byModel && typeof d.byModel === 'object' ? freshBook({ x: { byModel: d.byModel } }).x.byModel : {}; imageBy = d.imageBy && typeof d.imageBy === 'object' ? freshImgBook(d.imageBy) : {}; allUsageByAgent[d.agent] = { windows: freshWins(d.windows), byModel: usageBy, authNeeded: !!d.authNeeded }; drawUsage(d.windows, !!d.authNeeded); dialogRender?.(); return; }
@@ -2302,6 +2345,27 @@ function fillDraft(str) {
   text.selectionStart = text.selectionEnd = text.value.length;
   text.dispatchEvent(new Event('input'));
   if (!phone) text.focus();
+}
+function acceptIncomingShare(payload) {
+  if (!payload || typeof payload !== 'object') return;
+  const subject = typeof payload.subject === 'string' ? payload.subject.trim() : '';
+  const body = typeof payload.text === 'string' ? payload.text.trim() : '';
+  const combined = subject && body && !body.includes(subject) ? `${subject}\n${body}` : (body || subject);
+  if (combined) fillDraft(combined);
+  const rawFiles = Array.isArray(payload.files) ? payload.files : [];
+  if (rawFiles.length) {
+    const files = [];
+    for (const f of rawFiles) {
+      if (!f || typeof f.base64 !== 'string' || !f.base64) continue;
+      try {
+        const bin = atob(f.base64);
+        const arr = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+        files.push(new File([arr], String(f.name || 'shared-file'), { type: String(f.mime || 'application/octet-stream') }));
+      } catch { /* ignore bad base64 */ }
+    }
+    if (files.length) void upload(files);
+  }
 }
 function insertAtCursor(str) {
   if (!str) return;

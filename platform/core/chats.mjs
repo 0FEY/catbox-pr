@@ -236,7 +236,15 @@ export function createChats({ file, tree, agents, guide = '', chatsDir = '', pro
   const markAdopted = id => change(book => { (book[id] ||= {}).adopted = true; });
   // 项目删了：它的记录也不留
   const forget = ids => change(book => { for (const id of ids) delete book[id]; });
+  // 跨层级移动对话后，把旧编号下的会话记录与模型偏好无损迁到新编号
+  const remap = map => change(book => {
+    const entries = Object.entries(map || {}).filter(([from, to]) => from && to && from !== to && book[from]);
+    if (!entries.length) return;
+    const snap = entries.map(([from, to]) => [from, to, book[from]]);
+    for (const [from] of snap) delete book[from];
+    for (const [, to, val] of snap) book[to] = val;
+  });
   // 从回收站恢复：把删之前的记录放回去（接着原来那段对话）；这期间又新建了同编号的不盖
   const putBack = recs => change(book => { for (const [id, v] of Object.entries(recs || {})) if (!book[id] && v && typeof v === 'object') book[id] = v; });
-  return { find, resolve, notes, markAdopted, forget, putBack, setNative, setHandoff, doneHandoff, parkedOf, ownAgent, ownTunes, ownImage, setImage, setTune, setAgent, reset, all };
+  return { find, resolve, notes, markAdopted, forget, remap, putBack, setNative, setHandoff, doneHandoff, parkedOf, ownAgent, ownTunes, ownImage, setImage, setTune, setAgent, reset, all };
 }

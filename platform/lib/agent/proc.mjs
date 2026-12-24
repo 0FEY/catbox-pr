@@ -18,7 +18,7 @@ export const apiOf = base => `http://127.0.0.1:${base.CATBOX_PORT || 4500}`;
 export function agentEnv(base = process.env, extra = {}) {
   const env = {};
   for (const [k, v] of Object.entries(base)) {
-    if (/^(CLAUDE|ANTHROPIC)_/.test(k) || ['CLAUDECODE', 'AI_AGENT', 'BAGGAGE', 'CLAUDE_PID'].includes(k) || INSTANCE_ENV.test(k)) continue;
+    if (/^(CLAUDE|ANTHROPIC)_/.test(k) || ['CLAUDECODE', 'AI_AGENT', 'BAGGAGE', 'CLAUDE_PID', 'ELECTRON_RUN_AS_NODE'].includes(k) || INSTANCE_ENV.test(k)) continue;
     env[k] = v;
   }
   return { ...withPath(env, { first: agentPath(base) }), CATBOX_API: apiOf(base), ...lockEnv(base), LANG: env.LANG || 'zh_CN.UTF-8', ...extra };

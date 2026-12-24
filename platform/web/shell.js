@@ -228,13 +228,14 @@ $('tree').addEventListener('scroll', e => e.currentTarget.toggleAttribute('data-
 
 // 左栏搜索列出名字匹配的对话和上级，搜索时展开折叠的分支，不分大小写和全角半角。
 let treeQ = '';
+let showHidden = keep.get('showHidden', true) !== false;
 const foldQ = s => String(s || '').normalize('NFKC').toLowerCase();
 function searchHits() {
   const q = foldQ(treeQ).trim();
   if (!q) return null;
   const show = new Set();
   for (const n of nodes) {
-    if (n.id === 'catbox' || !foldQ(n.name).includes(q)) continue;
+    if (n.id === 'catbox' || (!showHidden && n.hidden) || !foldQ(n.name).includes(q)) continue;
     for (let p = n; p && p.id !== 'catbox'; p = byId(p.parent)) show.add(p.id);
   }
   return show;
@@ -256,7 +257,7 @@ function drawTree() {
   const box = $('tree'), at = box.scrollTop;
   box.textContent = '';
   const hits = searchHits();
-  const hidden = n => { if (hits) return !hits.has(n.id); for (let p = byId(n.parent); p; p = byId(p.parent)) if (closed.has(p.id)) return true; return false; };
+  const hidden = n => { if (!showHidden && n.hidden) return true; if (hits) return !hits.has(n.id); for (let p = byId(n.parent); p; p = byId(p.parent)) if (closed.has(p.id)) return true; return false; };
   // 「平台」不进树：在左栏最顶上，标志加名字
   const home = byId('catbox'), top = $('home');
   top.hidden = !home;
@@ -311,6 +312,14 @@ function drawTree() {
       wrap.append(icon, b); name.append(wrap);
     } else name.append(icon);
     const label = el('span', 'label', n.name); label.translate = false; markLabel(label, n.name); name.append(label);
+    if (n.hidden) {
+      row.classList.add('is-hidden');
+      const lk = el('span', 'hlock');
+      lk.title = window.catboxT ? window.catboxT('无痕模式：不备份、归档即删') : '无痕模式：不备份、归档即删';
+      lk.setAttribute('aria-hidden', 'true');
+      lk.innerHTML = '<svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
+      name.append(lk);
+    }
     if (n.pinned) { const pin = el('span', 'pin'); pin.setAttribute('aria-hidden', 'true'); pin.innerHTML = '<svg viewBox="0 0 24 24"><path d="M9 3h6l-1 6 4 4v2h-5v6l-1 1-1-1v-6H5v-2l4-4z"/></svg>'; name.append(pin); }
     // 别的分组（没有角标的）：靠这一行右边标一个小字，不另画分隔
     if (n.group && !badge) { const t = el('span', 'tag', n.group); t.dataset.group = n.group; name.append(t); }
@@ -336,6 +345,7 @@ function drawTree() {
       if (narrow.matches) slide('mid');
     };
     row.oncontextmenu = e => { e.preventDefault(); e.stopPropagation(); menu(n.id, e.clientX, e.clientY); };
+    if (!hits) bindTreeDrag(row, n);
     row.append(name);
     if (kids && !hits) {
       const caret = el('button', 'caret'); caret.type = 'button';
@@ -350,11 +360,201 @@ function drawTree() {
   }
   // 最底下一行：加一个最上层的对话（搜的时候换成「没有对上的对话」或什么都不放）
   if (hits && !hits.size) box.append(el('div', 'noresult', '没有对上的对话'));
-  if (!hits) { const add = el('button', 'addroot', '+ 新对话'); add.type = 'button'; add.onclick = () => addChat(''); box.append(add); }
+  if (!hits) { const add = el('button', 'addroot', '+ 新对话'); add.type = 'button'; add.onclick = () => addChat(''); bindTreeTailDrop(add); box.append(add); }
+  const foot = document.querySelector('.leftfoot');
+  if (foot) {
+    const anyHidden = nodes.some(n => n.hidden);
+    let th = $('toggle-hidden');
+    if (anyHidden && !th) {
+      th = el('button', 'hidden-btn'); th.id = 'toggle-hidden'; th.type = 'button';
+      th.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="3"/></svg><span></span>';
+      th.addEventListener('click', toggleHidden);
+      foot.append(th);
+    } else if (!anyHidden && th) {
+      th.remove(); th = null;
+    }
+    if (th) {
+      th.setAttribute('aria-pressed', String(!showHidden));
+      const sp = th.querySelector('span');
+      if (sp) sp.textContent = showHidden ? '藏起' : '显示无痕';
+      th.title = window.catboxT ? window.catboxT(showHidden ? '一键藏起无痕对话（⌘⇧H）' : '显示无痕对话（⌘⇧H）') : (showHidden ? '一键藏起无痕对话（⌘⇧H）' : '显示无痕对话（⌘⇧H）');
+    }
+  }
   syncDots();
   box.scrollTop = at;
   glowChars();
 }
+function toggleHidden() {
+  showHidden = !showHidden;
+  keep.set('showHidden', showHidden);
+  if (!showHidden && byId(pick)?.hidden) {
+    dropTalk(pick); dropViews(pick);
+    choose('catbox', true);
+  }
+  drawTree();
+}
+// —— 左栏拖拽排序与跨层级改变从属关系 ——
+let dragId = '', dropHint = null;
+function clearDropHint() {
+  if (!dropHint) return;
+  dropHint.el?.classList.remove('drop-before', 'drop-after', 'drop-inside', 'drop-deny');
+  dropHint = null;
+}
+function canDropNode(id, targetParent, beforeId) {
+  const n = byId(id);
+  if (!n || id === 'catbox') return false;
+  const tp = String(targetParent || '');
+  if (beforeId === 'catbox') return false;
+  if (tp === id || tp.startsWith(`${id}.`)) return false;
+  const p = tp ? byId(tp) : null;
+  if (tp && !p) return false;
+  const sub = nodes.filter(x => x.id === id || x.id.startsWith(`${id}.`));
+  const subDepth = sub.reduce((mx, x) => Math.max(mx, x.depth - n.depth), 0);
+  if ((p ? p.depth + 1 : 0) + subDepth > 8) return false;
+  const cross = tp !== n.parent;
+  if (cross) {
+    if (Array.isArray(n.tplRequires) && n.tplRequires.length && (!p || !n.tplRequires.includes(p.template))) return false;
+    if (n.tplLimit > 0) {
+      const count = nodes.filter(x => x.parent === tp && x.template === n.template).length;
+      if (count >= n.tplLimit) return false;
+    }
+  } else {
+    const sibs = nodes.filter(x => x.parent === tp && x.id !== 'catbox');
+    const curIdx = sibs.findIndex(x => x.id === id);
+    const nextSib = sibs[curIdx + 1]?.id || '';
+    if (beforeId === id || beforeId === nextSib) return false;
+  }
+  return true;
+}
+async function commitDrop(id, targetParent, beforeId) {
+  if (!canDropNode(id, targetParent, beforeId)) return;
+  const oldPick = pick;
+  let j;
+  try {
+    j = await api('/api/tree/move', { id, parent: targetParent, beforeId });
+  } catch (e) {
+    if (e?.message) alert(window.catboxT ? window.catboxT(e.message) : e.message);
+    return;
+  }
+  if (targetParent) { closed.delete(targetParent); keep.set('closed', [...closed]); }
+  if (j?.moved && j.idMap) {
+    for (const oldId of Object.keys(j.idMap)) { dropTalk(oldId); dropViews(oldId); }
+    const mappedPick = j.idMap[oldPick];
+    await loadTree();
+    if (mappedPick && byId(mappedPick)) choose(mappedPick, true);
+  } else {
+    await loadTree();
+  }
+}
+function setDropHint(targetEl, cls, parent, beforeId) {
+  if (dropHint && dropHint.el !== targetEl) clearDropHint();
+  if (dropHint) targetEl.classList.remove('drop-before', 'drop-after', 'drop-inside', 'drop-deny');
+  targetEl.classList.add(cls);
+  dropHint = { el: targetEl, cls, parent, beforeId };
+}
+function bindTreeDrag(row, n) {
+  row.draggable = true;
+  row.addEventListener('dragstart', e => {
+    dragId = n.id;
+    row.classList.add('dragging');
+    e.dataTransfer?.setData('application/x-catbox-node', n.id);
+    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+  });
+  row.addEventListener('dragend', () => {
+    dragId = '';
+    row.classList.remove('dragging');
+    clearDropHint();
+  });
+  row.addEventListener('dragover', e => {
+    if (!dragId || dragId === n.id) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = row.getBoundingClientRect();
+    const rel = rect.height > 0 ? (e.clientY - rect.top) / rect.height : 0.5;
+    let parent = n.parent, beforeId = '', cls = 'drop-inside';
+    if (rel < 0.28) {
+      cls = 'drop-before'; parent = n.parent; beforeId = n.id;
+    } else if (rel > 0.72) {
+      cls = 'drop-after'; parent = n.parent;
+      const sibs = nodes.filter(x => x.parent === n.parent && x.id !== 'catbox');
+      const idx = sibs.findIndex(x => x.id === n.id);
+      beforeId = sibs[idx + 1]?.id || '';
+    } else {
+      cls = 'drop-inside'; parent = n.id; beforeId = '';
+    }
+    const ok = canDropNode(dragId, parent, beforeId);
+    if (e.dataTransfer) e.dataTransfer.dropEffect = ok ? 'move' : 'none';
+    setDropHint(row, ok ? cls : 'drop-deny', ok ? parent : '', ok ? beforeId : '');
+  });
+  row.addEventListener('dragleave', e => {
+    if (!dragId) return;
+    if (!row.contains(e.relatedTarget) && dropHint?.el === row) clearDropHint();
+  });
+  row.addEventListener('drop', e => {
+    if (!dragId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const id = dragId, hint = dropHint;
+    dragId = '';
+    clearDropHint();
+    if (hint && hint.cls !== 'drop-deny') void commitDrop(id, hint.parent, hint.beforeId);
+  });
+}
+function bindTreeTailDrop(elTarget) {
+  elTarget.addEventListener('dragover', e => {
+    if (!dragId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const ok = canDropNode(dragId, '', '');
+    if (e.dataTransfer) e.dataTransfer.dropEffect = ok ? 'move' : 'none';
+    setDropHint(elTarget, ok ? 'drop-after' : 'drop-deny', '', '');
+  });
+  elTarget.addEventListener('dragleave', e => {
+    if (!dragId) return;
+    if (!elTarget.contains(e.relatedTarget) && dropHint?.el === elTarget) clearDropHint();
+  });
+  elTarget.addEventListener('drop', e => {
+    if (!dragId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const id = dragId, hint = dropHint;
+    dragId = '';
+    clearDropHint();
+    if (hint && hint.cls !== 'drop-deny') void commitDrop(id, '', '');
+  });
+}
+{
+  const homeEl = $('home');
+  if (homeEl) {
+    homeEl.addEventListener('dragover', e => {
+      if (!dragId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const ok = canDropNode(dragId, 'catbox', '');
+      if (e.dataTransfer) e.dataTransfer.dropEffect = ok ? 'move' : 'none';
+      setDropHint(homeEl, ok ? 'drop-inside' : 'drop-deny', 'catbox', '');
+    });
+    homeEl.addEventListener('dragleave', e => {
+      if (!dragId) return;
+      if (!homeEl.contains(e.relatedTarget) && dropHint?.el === homeEl) clearDropHint();
+    });
+    homeEl.addEventListener('drop', e => {
+      if (!dragId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const id = dragId, hint = dropHint;
+      dragId = '';
+      clearDropHint();
+      if (hint && hint.cls !== 'drop-deny') void commitDrop(id, 'catbox', '');
+    });
+  }
+}
+document.addEventListener('keydown', e => {
+  if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'h' && nodes.some(n => n.hidden)) {
+    e.preventDefault();
+    toggleHidden();
+  }
+});
 // 前台在干活的行跟着同一道光带：光带往右走一个 --glow-w 一圈，按窗口横坐标对齐（几行缩进不同也是同一道）。
 // 光带（shell.css 的 runmove）是行里伸出去的一格，--gx 拨成这一行左边距窗口对齐点的余数
 const BUSY_ROWS = '.home[data-phase="run"], .tree .node[data-depth][data-phase="run"], .count[data-kids~="run"]';
@@ -805,11 +1005,19 @@ function ask(want, template) {
     };
     fillTemplates(false);
     const openTarget = () => sk.selectedOptions[0]?.dataset?.open || '';
+    const hidWrap = $('ask-hidden-wrap'), hidBox = $('ask-hidden');
+    if (hidBox) { hidBox.checked = false; hidBox.disabled = false; }
     const dirNow = () => { if (picked) return picked; const b = baseOf(where.value, sk.value, allTemplates); return `${b}${sepOf(b)}${dirStem(name.value) || '…'}`; };
     const show = () => {
       const openId = openTarget();
       name.hidden = !!openId;
       btn.hidden = !!openId;
+      if (hidWrap && hidBox) {
+        hidWrap.hidden = !!openId;
+        const pHidden = !!byId(where.value)?.hidden;
+        if (pHidden) { hidBox.checked = true; hidBox.disabled = true; }
+        else if (hidBox.disabled) { hidBox.disabled = false; hidBox.checked = false; }
+      }
       yes.textContent = openId ? '打开' : '好';
       yes.disabled = !openId && !name.value.trim();
       if (!openId) {
@@ -835,7 +1043,7 @@ function ask(want, template) {
       if (d.open) d.close(val);
       const openId = openTarget();
       if (val === 'yes' && openId) { resolve({ open: openId }); return; }
-      resolve(val === 'yes' && name.value.trim() ? { name: name.value.trim(), dir: picked ? dirNow() : '', parent: where.value, template: sk.value || '' } : null);
+      resolve(val === 'yes' && name.value.trim() ? { name: name.value.trim(), dir: picked ? dirNow() : '', parent: where.value, template: sk.value || '', hidden: !!(hidBox && hidBox.checked) } : null);
     };
     $('ask-no').onclick = () => finish('no');
     d.querySelector('form').onsubmit = e => {
@@ -860,7 +1068,8 @@ async function addChat(want, template) {
     keep.set('lastTpl', lastMap);
     // 最上层没挑目录：服务器放在对话总目录下、照名字起目录名（各系统都放得下）
     const dir = got.dir;
-    const { id } = await api('/api/tree/add', { parent: got.parent, name: got.name, ...(dir ? { dir } : {}), ...(got.template ? { template: got.template } : {}) });
+    const { id } = await api('/api/tree/add', { parent: got.parent, name: got.name, ...(dir ? { dir } : {}), ...(got.template ? { template: got.template } : {}), ...(got.hidden ? { hidden: true } : {}) });
+    if (got.hidden && !showHidden) { showHidden = true; keep.set('showHidden', true); }
     if (got.parent) { closed.delete(got.parent); keep.set('closed', [...closed]); }
     wantPick = { id, at: performance.now() };
     await loadTree();
@@ -883,7 +1092,7 @@ function talkFrame(id) {
     // 先把多出来的旧框收掉，再开新的（同时只留当前可见的那一个连着 SSE，不占满同源连接；手机端上限更紧省内存）
     const limit = maxTalks();
     for (const [k, x] of [...talks].filter(([k, x]) => k !== id && talkFree(x)).sort((a, b) => a[1].at - b[1].at)) { if (talks.size < limit) break; x.remove(); talks.delete(k); }
-    f = el('iframe'); f.setAttribute('aria-label', '对话'); f.allow = 'microphone *; clipboard-read *; clipboard-write *';
+    f = el('iframe'); f.setAttribute('aria-label', '对话'); f.allow = 'microphone *; camera *; geolocation *; clipboard-read *; clipboard-write *';
     f.src = `/term/chat?${new URLSearchParams({ id, tone: tone(), lang: curLang(), ...(narrow.matches ? { phone: '1' } : {}) })}`;   // 跟外壳同一种语言（外壳地址带 ?lang= 时也一样）
     f.dataset.loading = '1';
     f.addEventListener('load', () => {
@@ -892,6 +1101,7 @@ function talkFrame(id) {
       if (id === pick) void loadAgent(id);
       const draft = pendingDraft.get(id);
       if (draft) { pendingDraft.delete(id); f.contentWindow?.postMessage({ catbox: 'draft', text: draft }, '*'); }
+      if (id === pick) flushPendingShare();
     });
     $('talks').append(f); talks.set(id, f);
   }
@@ -1095,6 +1305,7 @@ function menu(id, x, y) {
   $('pin').textContent = byId(id)?.pinned ? '取消置顶' : '置顶';
   $('rename').hidden = id === 'catbox';
   $('drop').hidden = id === 'catbox';
+  $('drop').textContent = byId(id)?.hidden ? '彻底删除' : '归档';
   // 按菜单实际多大摆（中英文、字号不同）：右边放不下往左挪，底下放不下往上开（手机底边还有手势条）
   const w = m.offsetWidth || 170, h = m.offsetHeight || 190, gap = 8;
   m.style.left = `${Math.max(gap, Math.min(x, innerWidth - w - gap))}px`;
@@ -1148,7 +1359,7 @@ treeq.addEventListener('keydown', e => {
   if (e.key === 'Escape' && treeq.value) { e.preventDefault(); e.stopPropagation(); clearTreeQ(); return; }
   if (e.key !== 'Enter') return;
   e.preventDefault();
-  const q = foldQ(treeQ).trim(), first = q && nodes.find(n => n.id !== 'catbox' && foldQ(n.name).includes(q));
+  const q = foldQ(treeQ).trim(), first = q && nodes.find(n => n.id !== 'catbox' && (showHidden || !n.hidden) && foldQ(n.name).includes(q));
   if (!first) return;
   choose(first.id, true);
   if (narrow.matches) { treeq.blur(); slide('mid'); }
@@ -1166,12 +1377,23 @@ $('recycle').onclick = () => openPopup('归档', '/raw/catbox/tabs/trash/index.h
 for (const t of ['dragover', 'drop']) addEventListener(t, e => { if (e.defaultPrevented || !e.dataTransfer?.types?.includes('Files')) return; e.preventDefault(); if (t === 'dragover') e.dataTransfer.dropEffect = 'none'; });
 $('drop').onclick = async () => {
   const n = byId(menuFor); menu('');
-  if (!n || !(await sayConfirm(n.parent ? `归档「${n.name}」？它和它的对话 30 天后从本地删除，之前能从左栏底下的「归档」恢复，之后只能从备份里找回。` : `归档「${n.name}」？只从树上拿掉，目录不动，30 天内能从左栏底下的「归档」放回来。`, { skipKey: 'skipArchiveConfirm' }))) return;
+  if (!n) return;
+  const ok = n.hidden
+    ? await sayConfirm(`彻底删除「${n.name}」？无痕模式对话不进归档、不留备份，将立刻永久删除本地文件与记录，无法恢复。`)
+    : await sayConfirm(n.parent ? `归档「${n.name}」？它和它的对话 30 天后从本地删除，之前能从左栏底下的「归档」恢复，之后只能从备份里找回。` : `归档「${n.name}」？只从树上拿掉，目录不动，30 天内能从左栏底下的「归档」放回来。`, { skipKey: 'skipArchiveConfirm' });
+  if (!ok) return;
   const wasPick = pick === n.id || pick.startsWith(`${n.id}.`);
   const fallback = n.parent || 'catbox';
   try {
     const r = await api('/api/tree/remove', { id: n.id });
-    for (const id of r.ids || [n.id]) { dropTalk(id); dropViews(id); }
+    for (const id of r.ids || [n.id]) {
+      dropTalk(id); dropViews(id);
+      if (r.purged || n.hidden) {
+        try {
+          for (const k of [`catbox-items:${id}`, `catbox-draft:${id}`, `catbox-said:${id}`, `catbox.tune.${id}`]) localStorage.removeItem(k);
+        } catch { /* 忽略 */ }
+      }
+    }
     await loadTree();
     // 等左栏的这会儿用户已经点去别的对话了，就不把他拽回上级
     const stillOn = pick === n.id || pick.startsWith(`${n.id}.`);
@@ -1874,6 +2096,33 @@ window.catboxBack = () => {
 window.catboxSpeechResult = text => {
   if (text) talks.get(pick)?.contentWindow?.postMessage({ catbox: 'speech', text: String(text) }, '*');
 };
+// 安卓系统「分享 → CatBox」送进来的文字/链接/图片/文件：送进当前对话输入框和附件
+let pendingSharePayload = null;
+function flushPendingShare() {
+  if (!pendingSharePayload) return false;
+  const f = talks.get(pick);
+  if (!f || f.dataset.ready !== '1' || !f.contentWindow) return false;
+  const payload = pendingSharePayload;
+  pendingSharePayload = null;
+  f.contentWindow.postMessage({ catbox: 'incoming-share', payload }, '*');
+  return true;
+}
+window.catboxIncomingShare = raw => {
+  let payload = raw;
+  if (typeof raw === 'string') {
+    try { payload = JSON.parse(raw); } catch { payload = { text: raw }; }
+  }
+  if (!payload || typeof payload !== 'object') return false;
+  pendingSharePayload = payload;
+  if (narrow.matches) slide('mid');
+  flushPendingShare();
+  return true;
+};
+// 冷启动兜底：主动取一次原生层暂存的系统分享内容
+if (nativeHas('share.takePending')) {
+  const got = nativeSync('share.takePending');
+  if (got) window.catboxIncomingShare(got);
+}
 if (narrow.matches) requestAnimationFrame(() => slide(paneBefore || 'mid', true));
 
 // —— 选一个项目 ——

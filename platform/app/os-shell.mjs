@@ -3,6 +3,7 @@
 // 服务的起停只有一份做法：bin/start.mjs（Mac 命令行的 scripts/start.sh 也只是转给它）。
 import { spawn } from 'node:child_process';
 import { closeSync, existsSync, openSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import path from 'node:path';
 
 export const IS_MAC = process.platform === 'darwin';
@@ -12,19 +13,41 @@ const IS_WIN = process.platform === 'win32';
 export function packed(resourcesPath) {
   try { return JSON.parse(readFileSync(path.join(resourcesPath, 'repo.json'), 'utf8')); } catch { return {}; }
 }
-// 跑服务的 node：打包时记下的那个还在就用它；否则在常见位置找（Mac 从程序坞打开时 PATH 里没有 Homebrew），最后交给 PATH
-export function nodeBin(recorded) {
+// 定位内置或本机的 platform 目录：相对路径按 Resources/ 解析（自包含发行版），绝对路径原样使用（开发薄壳）
+export function resolveRepoDir(resourcesPath, packedCfg = {}, fallback = '') {
+  for (const d of packedCfg.dir || []) {
+    const full = path.isAbsolute(d) ? d : (resourcesPath ? path.join(resourcesPath, d) : '');
+    if (full && existsSync(path.join(full, 'bin', 'start.mjs'))) return full;
+  }
+  return fallback;
+}
+// 跑服务的 node：自包含发行版直接复用 Electron 内置 Node（recorded === 'electron'）；否则找打包时记下的或常见系统路径，找不到且在 Electron 里时兜底复用内置 Node
+export function nodeBin(recorded, { execPath = process.execPath, hasElectron = !!process.versions?.electron } = {}) {
+  if (recorded === 'electron') return execPath;
   const home = process.env.HOME || process.env.USERPROFILE || '';
   const spots = [recorded,
     ...(IS_WIN ? [path.join(process.env.ProgramFiles || 'C:\\Program Files', 'nodejs', 'node.exe')] : ['/opt/homebrew/bin/node', '/usr/local/bin/node', path.join(home, '.local', 'bin', 'node')])];
-  return spots.find(p => p && existsSync(p)) || 'node';
+  const found = spots.find(p => p && existsSync(p));
+  if (found) return found;
+  return hasElectron ? execPath : 'node';
+}
+// 启动内置服务或守护进程时的环境：复用 Electron 内置 Node 时加 ELECTRON_RUN_AS_NODE=1；自包含发行版把数据目录定到用户可写目录，不往只读应用包里写
+export function nodeEnv({ node, bundled = false, base = process.env, execPath = process.execPath, hasElectron = !!process.versions?.electron, home = homedir() } = {}) {
+  const env = { ...base };
+  if (hasElectron && node === execPath) env.ELECTRON_RUN_AS_NODE = '1';
+  if (bundled) {
+    if (!env.CATBOX_HOME) env.CATBOX_HOME = path.join(home, '.catbox');
+    if (!env.CATBOX_DATA) env.CATBOX_DATA = env.CATBOX_HOME;
+    if (!env.CATBOX_CHATS) env.CATBOX_CHATS = path.join(home, 'CatBox', 'chats');
+  }
+  if (!IS_WIN) env.PATH = [path.isAbsolute(node) ? path.dirname(node) : '', '/opt/homebrew/bin', '/usr/local/bin', env.PATH || ''].filter(Boolean).join(':');
+  return env;
 }
 // 起停服务：node bin/start.mjs <命令>，输出接在 log 后面；返回子进程（等它退出就知道收完、起好了）
-export function runStart({ repo, node, args = [], log }) {
+export function runStart({ repo, node, args = [], log, bundled = false }) {
   const fd = openSync(log, 'a');
   try {
-    const env = { ...process.env };
-    if (!IS_WIN) env.PATH = [path.isAbsolute(node) ? path.dirname(node) : '', '/opt/homebrew/bin', '/usr/local/bin', env.PATH || ''].filter(Boolean).join(':');
+    const env = nodeEnv({ node, bundled });
     const child = spawn(node, [path.join(repo, 'bin', 'start.mjs'), ...args.filter(Boolean)], { detached: true, stdio: ['ignore', fd, fd], windowsHide: true, env });
     child.on('error', () => {});
     child.unref();

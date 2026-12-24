@@ -17,7 +17,9 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.database.Cursor;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -34,10 +36,12 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.provider.OpenableColumns;
 import android.view.MotionEvent;
 import android.view.ViewConfiguration;
 import android.os.Looper;
 import android.speech.RecognizerIntent;
+import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
@@ -67,12 +71,17 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -85,11 +94,21 @@ public class MainActivity extends Activity {
   private static final int REQ_SPEECH = 103;
   private static final int REQ_NOTIFY = 104;
   private static final int REQ_BRIDGE_PERM = 105;
+  private static final int REQ_CAMERA = 106;
   // 浮窗提词等着用户去系统设置里开「显示在其他应用上层」：回来时开了就接着浮出来
   private String pendingPrompter = null;
   private String pendingPermReqId = null;
   private String pendingPermName = null;
   private String[] pendingWebRes = null;
+  // 系统选择器拍照临时文件、通用桥 camera.capture 状态、来自其他 App 的系统分享队列
+  private File fileChooserPhoto = null;
+  private Uri fileChooserPhotoUri = null;
+  private String pendingCamReqId = null;
+  private File pendingCamFile = null;
+  private int pendingCamMaxWidth = 0;
+  private int pendingCamQuality = 88;
+  private boolean waitingCamPermForCapture = false;
+  private volatile JSONObject pendingShare = null;
 
   private final ExecutorService pool = Executors.newCachedThreadPool();
   private final Handler main = new Handler(Looper.getMainLooper());
@@ -202,6 +221,91 @@ public class MainActivity extends Activity {
     }
     if (canAskNotify() && !prefs.getBoolean("asked_notify", false) && !Notify.OFF.equals(Notify.mode(this))) askNotify();
     openChat(0);
+    flushIncomingShare(0);
+  }
+  // 别的 App 通过系统「分享 → CatBox」送进来的文字/链接/图片/文件：页面就绪后推给前端（前端也会通过 share.takePending 兜底拉取）
+  private void flushIncomingShare(final int tries) {
+    final JSONObject payload = pendingShare;
+    if (payload == null || web == null) return;
+    web.evaluateJavascript(
+      "typeof window.catboxIncomingShare==='function'&&(window.catboxIncomingShare(" + JSONObject.quote(payload.toString()) + "),true)",
+      v -> {
+        if (pendingShare != payload) return;
+        if ("true".equals(v)) { pendingShare = null; return; }
+        if (tries < 20) main.postDelayed(() -> { if (pendingShare == payload) flushIncomingShare(tries + 1); }, 500);
+      });
+  }
+  private void acceptShareIntent(final Intent intent) {
+    final String action = intent.getAction();
+    final String subject = intent.getStringExtra(Intent.EXTRA_SUBJECT);
+    final CharSequence csText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+    final String text = csText != null ? csText.toString() : "";
+    final ArrayList<Uri> uris = new ArrayList<>();
+    if (Intent.ACTION_SEND.equals(action)) {
+      Uri u = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+      if (u != null) uris.add(u);
+    } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+      ArrayList<Uri> list = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+      if (list != null) uris.addAll(list);
+    }
+    if ((text == null || text.isEmpty()) && (subject == null || subject.isEmpty()) && uris.isEmpty()) return;
+    pool.execute(() -> {
+      try {
+        JSONObject payload = new JSONObject();
+        if (subject != null && !subject.isEmpty()) payload.put("subject", subject);
+        if (text != null && !text.isEmpty()) payload.put("text", text);
+        JSONArray files = new JSONArray();
+        int limit = Math.min(uris.size(), 10);
+        long maxEach = 25L * 1024 * 1024;
+        for (int i = 0; i < limit; i++) {
+          Uri u = uris.get(i);
+          if (u == null) continue;
+          String mime = getContentResolver().getType(u);
+          if (mime == null || mime.isEmpty()) mime = "application/octet-stream";
+          String name = queryDisplayName(u);
+          if (name == null || name.isEmpty()) {
+            String ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
+            name = "shared-" + (i + 1) + (ext != null ? "." + ext : "");
+          }
+          try (InputStream in = getContentResolver().openInputStream(u)) {
+            if (in == null) continue;
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[64 * 1024];
+            long total = 0;
+            boolean tooBig = false;
+            for (int n; (n = in.read(buf)) > 0; ) {
+              total += n;
+              if (total > maxEach) { tooBig = true; break; }
+              bos.write(buf, 0, n);
+            }
+            if (tooBig || total == 0) continue;
+            JSONObject f = new JSONObject();
+            f.put("name", name);
+            f.put("mime", mime);
+            f.put("size", total);
+            f.put("base64", Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP));
+            files.put(f);
+          } catch (Exception ignored) { }
+        }
+        payload.put("files", files);
+        pendingShare = payload;
+        main.post(() -> flushIncomingShare(0));
+      } catch (Exception ignored) { }
+    });
+  }
+  private String queryDisplayName(Uri uri) {
+    try (Cursor c = getContentResolver().query(uri, new String[] { OpenableColumns.DISPLAY_NAME }, null, null, null)) {
+      if (c != null && c.moveToFirst()) {
+        int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+        if (idx >= 0) return c.getString(idx);
+      }
+    } catch (Exception ignored) { }
+    String seg = uri.getLastPathSegment();
+    if (seg != null && !seg.isEmpty()) {
+      int slash = seg.lastIndexOf('/');
+      return slash >= 0 ? seg.substring(slash + 1) : seg;
+    }
+    return null;
   }
   // 点通知进来的：打开那段对话。页面刚载入时对话列表还没来，隔一会儿再试
   private String pendingChat = null;
@@ -272,6 +376,11 @@ public class MainActivity extends Activity {
 
   private boolean handleIntent(Intent intent) {
     if (intent == null) return false;
+    String action = intent.getAction();
+    if (Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+      acceptShareIntent(intent);
+      return false; // 照常走启动/切前台，页面就绪后自动送达分享内容
+    }
     String chat = intent.getStringExtra("open");
     if (chat != null) { pendingChat = chat; intent.removeExtra("open"); }
     // 配对和本机地址只认 .Pair 入口来的（AndroidManifest.xml）
@@ -846,7 +955,8 @@ public class MainActivity extends Activity {
     "notify.state", "notify.setMode", "notify.setConfig", "notify.allow", "notify.createChannel", "notify.deleteChannel", "notify.post", "notify.cancel",
     "permission.check", "permission.request",
     "clipboard.read", "clipboard.write",
-    "share.open", "intent.open",
+    "share.open", "share.takePending", "intent.open",
+    "camera.capture",
     "location.get", "device.info",
     "kv.get", "kv.set", "kv.remove",
     "host.list", "host.use", "host.add", "host.remove", "host.rename", "host.choose", "host.pair", "host.reconnect", "host.retry", "host.offlineReady",
@@ -1201,8 +1311,51 @@ public class MainActivity extends Activity {
         });
         return okRes(true);
       }
+      case "share.takePending": {
+        JSONObject payload = pendingShare;
+        pendingShare = null;
+        return okRes(payload);
+      }
       case "share.open": {
         final String title = p.optString("title", ""), text = p.optString("text", ""), url = p.optString("url", "");
+        final String fileUrl = p.optString("fileUrl", ""), dataUrl = p.optString("dataUrl", "");
+        final String mime = p.optString("mime", ""), filename = p.optString("filename", "");
+        final String mediaSrc = !dataUrl.isEmpty() ? dataUrl : fileUrl;
+        if (!mediaSrc.isEmpty()) {
+          final String resolved;
+          if (mediaSrc.startsWith("data:") || mediaSrc.startsWith("http://") || mediaSrc.startsWith("https://")) {
+            resolved = mediaSrc;
+          } else if (activeUrl != null && !activeUrl.isEmpty()) {
+            try { resolved = new java.net.URL(new java.net.URL(activeUrl), mediaSrc).toString(); }
+            catch (Exception e) { return errRes("bad fileUrl"); }
+          } else {
+            return errRes("bad fileUrl");
+          }
+          final boolean ours = !resolved.startsWith("data:") && sameSite(Uri.parse(resolved), activeUrl == null || activeUrl.isEmpty() ? null : Uri.parse(activeUrl));
+          final String curPin = pin;
+          pool.execute(() -> {
+            try {
+              ShareFiles.cleanupOld(MainActivity.this);
+              File dir = ShareFiles.subDir(MainActivity.this, ShareFiles.DIR_SHARE);
+              Saver.Downloaded dl = Saver.downloadToDir(MainActivity.this, resolved, mime, filename, ours, curPin, dir);
+              Uri contentUri = ShareFiles.uriFor(MainActivity.this, ShareFiles.DIR_SHARE, dl.file);
+              main.post(() -> {
+                Intent s = new Intent(Intent.ACTION_SEND);
+                s.setType(dl.mime);
+                s.putExtra(Intent.EXTRA_STREAM, contentUri);
+                s.setClipData(ClipData.newRawUri(dl.file.getName(), contentUri));
+                s.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                if (!title.isEmpty()) s.putExtra(Intent.EXTRA_SUBJECT, title);
+                if (!text.isEmpty()) s.putExtra(Intent.EXTRA_TEXT, text);
+                try { startActivity(Intent.createChooser(s, title.isEmpty() ? Saver.t("分享", "Share") : title)); } catch (Exception ignored) { }
+              });
+              if (asyncReqId != null) replyBridge(asyncReqId, okRes(true));
+            } catch (Exception e) {
+              if (asyncReqId != null) replyBridge(asyncReqId, errRes(e.getMessage()));
+            }
+          });
+          return asyncReqId != null ? null : okRes(true);
+        }
         final String body = !text.isEmpty() && !url.isEmpty() ? text + "\n" + url : !text.isEmpty() ? text : url;
         main.post(() -> {
           Intent s = new Intent(Intent.ACTION_SEND).setType("text/plain");
@@ -1211,6 +1364,25 @@ public class MainActivity extends Activity {
           try { startActivity(Intent.createChooser(s, title.isEmpty() ? Saver.t("分享", "Share") : title)); } catch (Exception ignored) { }
         });
         return okRes(true);
+      }
+      case "camera.capture": {
+        if (asyncReqId == null || asyncReqId.isEmpty()) return errRes("async only");
+        final int maxW = p.optInt("maxWidth", 0);
+        final int quality = Math.max(30, Math.min(100, p.optInt("quality", 88)));
+        main.post(() -> {
+          pendingCamReqId = asyncReqId;
+          pendingCamMaxWidth = maxW;
+          pendingCamQuality = quality;
+          if (!hasPerm("camera")) {
+            waitingCamPermForCapture = true;
+            pendingPermReqId = null;
+            pendingPermName = "camera";
+            requestPermissions(new String[] { Manifest.permission.CAMERA }, REQ_BRIDGE_PERM);
+          } else {
+            launchCameraCapture();
+          }
+        });
+        return null;
       }
       case "intent.open": {
         final String uri = p.optString("url", "");
@@ -1494,6 +1666,8 @@ public class MainActivity extends Activity {
         @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> cb, FileChooserParams params) {
           if (fileCb != null) fileCb.onReceiveValue(null);
           fileCb = cb;
+          fileChooserPhoto = null;
+          fileChooserPhotoUri = null;
           Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
           pick.addCategory(Intent.CATEGORY_OPENABLE);
           pick.setType("*/*");
@@ -1504,11 +1678,46 @@ public class MainActivity extends Activity {
             pick.setType("*/*");
             pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
           }
+          // 允许图片时同时在选择器里放上「相机拍照」，出门拍菜单/路牌/小票一点即拍
+          Intent camIntent = null;
+          boolean allowImage = true;
+          String[] accepts = params != null ? params.getAcceptTypes() : null;
+          if (accepts != null && accepts.length > 0) {
+            boolean any = false;
+            for (String a : accepts) {
+              if (a == null || a.isEmpty() || "*/*".equals(a) || a.startsWith("image/")) { any = true; break; }
+            }
+            allowImage = any;
+          }
+          if (allowImage && getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+            Intent testCam = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+            if (testCam.resolveActivity(getPackageManager()) != null) {
+              try {
+                ShareFiles.cleanupOld(MainActivity.this);
+                File photo = new File(ShareFiles.subDir(MainActivity.this, ShareFiles.DIR_CAMERA), "photo-" + System.currentTimeMillis() + ".jpg");
+                Uri photoUri = ShareFiles.uriFor(MainActivity.this, ShareFiles.DIR_CAMERA, photo);
+                testCam.putExtra(MediaStore.EXTRA_OUTPUT, photoUri);
+                testCam.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                testCam.setClipData(ClipData.newRawUri("photo", photoUri));
+                fileChooserPhoto = photo;
+                fileChooserPhotoUri = photoUri;
+                camIntent = testCam;
+              } catch (Exception ignored) { }
+            }
+          }
           try {
-            startActivityForResult(Intent.createChooser(pick, Saver.t("选文件", "Choose files")), REQ_FILE);
+            if (camIntent != null && params != null && params.isCaptureEnabled()) {
+              startActivityForResult(camIntent, REQ_FILE);
+            } else {
+              Intent chooser = Intent.createChooser(pick, Saver.t("选文件或拍照", "Choose files or take photo"));
+              if (camIntent != null) chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, new Intent[] { camIntent });
+              startActivityForResult(chooser, REQ_FILE);
+            }
             return true;
           } catch (Exception e) {
             fileCb = null;
+            fileChooserPhoto = null;
+            fileChooserPhotoUri = null;
             return false;
           }
         }
@@ -1549,6 +1758,26 @@ public class MainActivity extends Activity {
     web.loadUrl(url);
   }
 
+  private void launchCameraCapture() {
+    String reqId = pendingCamReqId;
+    if (reqId == null) return;
+    try {
+      ShareFiles.cleanupOld(this);
+      File photo = new File(ShareFiles.subDir(this, ShareFiles.DIR_CAMERA), "cap-" + System.currentTimeMillis() + ".jpg");
+      Uri uri = ShareFiles.uriFor(this, ShareFiles.DIR_CAMERA, photo);
+      Intent cam = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+      cam.putExtra(MediaStore.EXTRA_OUTPUT, uri);
+      cam.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+      cam.setClipData(ClipData.newRawUri("photo", uri));
+      pendingCamFile = photo;
+      startActivityForResult(cam, REQ_CAMERA);
+    } catch (Exception e) {
+      pendingCamReqId = null;
+      pendingCamFile = null;
+      replyBridge(reqId, errRes(e.getMessage() != null ? e.getMessage() : "camera unavailable"));
+    }
+  }
+
   @Override protected void onActivityResult(int code, int result, Intent data) {
     if (code == REQ_SPEECH) {
       if (result == RESULT_OK && data != null && web != null) {
@@ -1561,19 +1790,92 @@ public class MainActivity extends Activity {
       }
       return;
     }
+    if (code == REQ_CAMERA) {
+      final String reqId = pendingCamReqId;
+      final File photo = pendingCamFile;
+      final int maxW = pendingCamMaxWidth;
+      final int quality = pendingCamQuality;
+      pendingCamReqId = null;
+      pendingCamFile = null;
+      if (reqId == null) return;
+      if (result != RESULT_OK || photo == null || !photo.exists() || photo.length() == 0) {
+        if (photo != null) photo.delete();
+        replyBridge(reqId, errRes("cancelled"));
+        return;
+      }
+      pool.execute(() -> {
+        try {
+          byte[] bytes;
+          if (maxW > 0) {
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(photo.getAbsolutePath(), opts);
+            int sample = 1;
+            while (opts.outWidth > 0 && opts.outWidth / (sample * 2) >= maxW) sample *= 2;
+            BitmapFactory.Options dec = new BitmapFactory.Options();
+            dec.inSampleSize = sample;
+            Bitmap bmp = BitmapFactory.decodeFile(photo.getAbsolutePath(), dec);
+            if (bmp == null) throw new IllegalStateException("decode failed");
+            if (bmp.getWidth() > maxW) {
+              int nh = Math.max(1, Math.round((float) bmp.getHeight() * maxW / bmp.getWidth()));
+              Bitmap scaled = Bitmap.createScaledBitmap(bmp, maxW, nh, true);
+              if (scaled != bmp) bmp.recycle();
+              bmp = scaled;
+            }
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            bmp.compress(Bitmap.CompressFormat.JPEG, quality, bos);
+            bmp.recycle();
+            bytes = bos.toByteArray();
+          } else {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            try (FileInputStream fis = new FileInputStream(photo)) {
+              byte[] buf = new byte[64 * 1024];
+              for (int n; (n = fis.read(buf)) > 0; ) bos.write(buf, 0, n);
+            }
+            bytes = bos.toByteArray();
+          }
+          JSONObject res = new JSONObject();
+          res.put("name", photo.getName());
+          res.put("mime", "image/jpeg");
+          res.put("size", bytes.length);
+          res.put("dataUrl", "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP));
+          replyBridge(reqId, okRes(res));
+        } catch (Exception e) {
+          replyBridge(reqId, errRes(e.getMessage()));
+        } finally {
+          photo.delete();
+        }
+      });
+      return;
+    }
     if (code != REQ_FILE || fileCb == null) return;
     ValueCallback<Uri[]> cb = fileCb;
+    File camFile = fileChooserPhoto;
+    Uri camUri = fileChooserPhotoUri;
     fileCb = null;
-    if (result != RESULT_OK || data == null) { cb.onReceiveValue(null); return; }
+    fileChooserPhoto = null;
+    fileChooserPhotoUri = null;
+    if (result != RESULT_OK) {
+      if (camFile != null && camFile.length() == 0) camFile.delete();
+      cb.onReceiveValue(null);
+      return;
+    }
     List<Uri> uris = new ArrayList<>();
-    ClipData clip = data.getClipData();
-    if (clip != null) {
-      for (int i = 0; i < clip.getItemCount(); i++) {
-        Uri u = clip.getItemAt(i).getUri();
-        if (u != null) uris.add(u);
+    if (data != null) {
+      ClipData clip = data.getClipData();
+      if (clip != null) {
+        for (int i = 0; i < clip.getItemCount(); i++) {
+          Uri u = clip.getItemAt(i).getUri();
+          if (u != null) uris.add(u);
+        }
+      } else if (data.getData() != null) {
+        uris.add(data.getData());
       }
-    } else if (data.getData() != null) {
-      uris.add(data.getData());
+    }
+    if (uris.isEmpty() && camFile != null && camUri != null && camFile.exists() && camFile.length() > 0) {
+      uris.add(camUri);
+    } else if (camFile != null && camFile.length() == 0) {
+      camFile.delete();
     }
     cb.onReceiveValue(uris.isEmpty() ? null : uris.toArray(new Uri[0]));
   }
@@ -1581,6 +1883,17 @@ public class MainActivity extends Activity {
   @Override public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
     if (code == REQ_NOTIFY) { Notify.apply(this); tellNotify(); return; }   // 提词浮窗：给不给都照样浮
     if (code == REQ_BRIDGE_PERM) {
+      if (waitingCamPermForCapture) {
+        waitingCamPermForCapture = false;
+        if (hasPerm("camera")) {
+          launchCameraCapture();
+        } else {
+          String reqId = pendingCamReqId;
+          pendingCamReqId = null;
+          replyBridge(reqId, errRes("permission_denied"));
+        }
+        return;
+      }
       String reqId = pendingPermReqId, name = pendingPermName;
       pendingPermReqId = null; pendingPermName = null;
       boolean ok = hasPerm(name);

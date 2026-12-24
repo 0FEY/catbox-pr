@@ -47,8 +47,8 @@ export function parseAcpReset(raw, now = Date.now()) {
 // notes：这一段带的上下文；ACP 没有系统说明，放在这次起来后第一句话前面
 // tune：怎么换模型强度——'level' 是 agy 那种模型名拼档位（gemini-4-neon-high）用 session/set_model；
 // 'config' 是 ACP 的配置项（session/set_config_option：model 一项，强度是 thought_level / effort 一类），没有配置项的退回 session/set_model
-export const ACP_BG_DEFAULTS = { bgQuietMs: 5000, bgThinkMs: 90000, bgToolMs: 300000 };
-export function createAcpDriver({ cwd, resume = '', last = false, model, effort, notes = '', bin, args = [], env, tune = 'level', askBeforeAct = false, bgQuietMs = ACP_BG_DEFAULTS.bgQuietMs, bgThinkMs = ACP_BG_DEFAULTS.bgThinkMs, bgToolMs = ACP_BG_DEFAULTS.bgToolMs, loadDrainMs = 200, loadDrainMaxMs = 5000 } = {}, emit) {
+export const ACP_BG_DEFAULTS = { bgQuietMs: 5000, bgThinkMs: 90000, bgToolMs: 300000, promptSettleMs: 15000 };
+export function createAcpDriver({ cwd, resume = '', last = false, model, effort, notes = '', bin, args = [], env, tune = 'level', askBeforeAct = false, bgQuietMs = ACP_BG_DEFAULTS.bgQuietMs, bgThinkMs = ACP_BG_DEFAULTS.bgThinkMs, bgToolMs = ACP_BG_DEFAULTS.bgToolMs, promptSettleMs = ACP_BG_DEFAULTS.promptSettleMs, loadDrainMs = 200, loadDrainMaxMs = 5000 } = {}, emit) {
   const asks = new Map(), seen = new Set();
   let options = [];
   const keep = got => { if (Array.isArray(got?.configOptions)) options = got.configOptions; };
@@ -61,11 +61,33 @@ export function createAcpDriver({ cwd, resume = '', last = false, model, effort,
     if (lvl && (lvl.options || []).some(x => x.value === effort)) await setOption(lvl.id, effort);
   }
   const once = (k, text) => { if (!seen.has(k)) { seen.add(k); emit({ t: 'log', text }); } };
-  let told = false, rpc = null, sessionId = resume, loading = false, loadTouch = null, loadEnd = null, history = [], aiKey = 0, prompting = false, everPrompted = false, bgTurn = false, bgTimer = null, pendingTune = false, tuneJob = Promise.resolve();
+  let told = false, rpc = null, sessionId = resume, loading = false, loadTouch = null, loadEnd = null, history = [], aiKey = 0, prompting = false, promptSeq = 0, promptHasAi = false, promptTimer = null, everPrompted = false, bgTurn = false, bgTimer = null, pendingTune = false, tuneJob = Promise.resolve();
+  const activeTools = new Set();
   const flushTune = () => {
     pendingTune = false;
     tuneJob = applyTune(e => emit({ t: 'err', text: `换模型没成：${e.message}` }));
     return tuneJob;
+  };
+
+  const clearPromptSettle = () => { if (promptTimer) { clearTimeout(promptTimer); promptTimer = null; } };
+  // Antigravity 等 ACP Agent 在本轮挂起后台任务并说完回复后，session/prompt RPC 可能一直挂着不返回，
+  // 导致 prompting 卡在 true、后续用户追发的消息全部堵死在 session.mjs 的 queue 里。
+  // 当本轮已经吐出正文回复、所有工具调用均已结束、没有待答权限请求，且连续静默 promptSettleMs 时，
+  // 主动将本轮结算为 done（后续后台任务唤醒仍由 touchBg 正常接管）。
+  const armPromptSettle = () => {
+    clearPromptSettle();
+    if (!prompting || !promptHasAi || activeTools.size > 0 || asks.size > 0 || !(promptSettleMs > 0)) return;
+    const seq = promptSeq;
+    promptTimer = setTimeout(() => {
+      promptTimer = null;
+      if (!prompting || seq !== promptSeq || activeTools.size > 0 || asks.size > 0) return;
+      promptSeq++;
+      prompting = false;
+      told = true;
+      if (pendingTune) void flushTune();
+      emit({ t: 'turn', phase: 'done' });
+    }, promptSettleMs);
+    promptTimer.unref?.();
   };
 
   const clearBg = () => { if (bgTimer) { clearTimeout(bgTimer); bgTimer = null; } };
@@ -103,12 +125,28 @@ export function createAcpDriver({ cwd, resume = '', last = false, model, effort,
     if (loading && loadTouch) loadTouch();
     const u = p.update || {};
     if (u.sessionUpdate === 'config_option_update') { keep(u); return; }
-    if (u.sessionUpdate === 'agent_message_chunk') { const t = textOf(u.content); if (t) out({ t: 'ai', text: t, append: true, key: aiKey }, 'ai'); }
+    if (u.sessionUpdate === 'agent_message_chunk') { const t = textOf(u.content); if (t) { if (prompting) { promptHasAi = true; armPromptSettle(); } out({ t: 'ai', text: t, append: true, key: aiKey }, 'ai'); } }
     else if (u.sessionUpdate === 'user_message_chunk') { const t = textOf(u.content); if (t) out({ t: 'me', text: t, append: true }); }
-    else if (u.sessionUpdate === 'tool_call') out({ t: 'tool', label: cut(u.title || u.name || '工具', 40) }, 'tool');
+    else if (u.sessionUpdate === 'tool_call') {
+      const tid = String(u.toolCallId || u.id || '');
+      if (prompting && tid) { activeTools.add(tid); clearPromptSettle(); }
+      else if (prompting) clearPromptSettle();
+      out({ t: 'tool', label: cut(u.title || u.name || '工具', 40) }, 'tool');
+    }
     else if (QUIET.has(u.sessionUpdate)) {
       if (loading) return;
-      if (prompting) { emit({ t: 'alive' }); return; }
+      if (prompting) {
+        if (u.sessionUpdate === 'tool_call_update') {
+          const tid = String(u.toolCallId || u.id || '');
+          const done = /^(completed|failed|cancell?ed)$/i.test(String(u.status || ''));
+          if (tid) { if (done) activeTools.delete(tid); else activeTools.add(tid); }
+          if (done) armPromptSettle(); else clearPromptSettle();
+        } else if (u.sessionUpdate === 'agent_thought_chunk' || u.sessionUpdate === 'plan') {
+          clearPromptSettle();
+        }
+        emit({ t: 'alive' });
+        return;
+      }
       if (u.sessionUpdate === 'agent_thought_chunk' || u.sessionUpdate === 'plan') {
         if (touchBg('think')) emit({ t: 'alive' });
       } else if (u.sessionUpdate === 'tool_call_update') {
@@ -196,16 +234,25 @@ export function createAcpDriver({ cwd, resume = '', last = false, model, effort,
     },
     async history() { return history; },
     send(text) {
-      clearBg(); bgTurn = false;
+      clearBg(); bgTurn = false; clearPromptSettle(); activeTools.clear();
       if (pendingTune) void flushTune();
       aiKey++;
       everPrompted = true;
       prompting = true;
+      promptHasAi = false;
+      const seq = ++promptSeq;
       emit({ t: 'turn', phase: 'run' });
       const said = notes && !told ? `${notes}\n\n${text}` : String(text);
       Promise.resolve(tuneJob).catch(() => {}).then(() => rpc.call('session/prompt', { sessionId, prompt: [{ type: 'text', text: said }] })).then(
-        r => { told = true; prompting = false; if (pendingTune) void flushTune(); emit(r?.stopReason === 'refusal' ? { t: 'turn', phase: 'error', error: '拒绝了' } : { t: 'turn', phase: 'done' }); },
+        r => {
+          if (seq !== promptSeq) return;
+          clearPromptSettle(); activeTools.clear();
+          told = true; prompting = false; if (pendingTune) void flushTune();
+          emit(r?.stopReason === 'refusal' ? { t: 'turn', phase: 'error', error: '拒绝了' } : { t: 'turn', phase: 'done' });
+        },
         e => {
+          if (seq !== promptSeq) return;
+          clearPromptSettle(); activeTools.clear();
           prompting = false;
           if (pendingTune) void flushTune();
           const raw = `${e.message}${e.data ? ` ${JSON.stringify(e.data)}` : ''}`;
@@ -234,10 +281,11 @@ export function createAcpDriver({ cwd, resume = '', last = false, model, effort,
     },
     interrupt() {
       if (!prompting && !bgTurn) return;
+      clearPromptSettle(); activeTools.clear();
       for (const [id, a] of asks) { a.resolve(a.strange ? new Error('停下了') : { outcome: { outcome: 'cancelled' } }); asks.delete(id); emit({ t: 'asked', id }); }
       rpc?.notify('session/cancel', { sessionId });
       if (bgTurn && !prompting) finishBg();
     },
-    close() { loadEnd?.(); clearBg(); bgTurn = false; for (const a of asks.values()) a.resolve(a.strange ? new Error('关了') : { outcome: { outcome: 'cancelled' } }); asks.clear(); rpc?.kill(); },
+    close() { loadEnd?.(); clearBg(); clearPromptSettle(); activeTools.clear(); bgTurn = false; for (const a of asks.values()) a.resolve(a.strange ? new Error('关了') : { outcome: { outcome: 'cancelled' } }); asks.clear(); rpc?.kill(); },
   };
 }

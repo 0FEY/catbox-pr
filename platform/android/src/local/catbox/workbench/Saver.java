@@ -13,6 +13,8 @@ import android.webkit.MimeTypeMap;
 import android.webkit.URLUtil;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -42,6 +44,67 @@ final class Saver {
   static String t(String zh, String en) { return zh() ? zh : en; }
 
   static final class Saved { final String name; final boolean image, video; Saved(String n, boolean i, boolean v) { name = n; image = i; video = v; } }
+  static final class Downloaded { final File file; final String mime; Downloaded(File f, String m) { file = f; mime = m; } }
+
+  // 把 data: 或 http(s) 资源下载到指定本地目录（供系统分享面板等临时文件场景复用配对 Cookie 与自签证书指纹）
+  static Downloaded downloadToDir(Context ctx, String url, String mime, String wantName, boolean ours, String pin, File dir) throws Exception {
+    byte[] data = null;
+    InputStream in = null;
+    HttpURLConnection c = null;
+    String type = mime == null ? "" : mime;
+    String disposition = null;
+    if (url.startsWith("data:")) {
+      int comma = url.indexOf(',');
+      if (comma < 0) throw new IllegalArgumentException("bad data url");
+      String head = url.substring(5, comma), body = url.substring(comma + 1);
+      if (type.isEmpty()) type = head.split(";")[0];
+      data = head.endsWith(";base64") ? Base64.decode(body, Base64.DEFAULT) : percentBytes(body);
+      if (data.length > MAX) throw new IllegalStateException("too large");
+    } else if (url.startsWith("https://") || url.startsWith("http://")) {
+      c = (HttpURLConnection) new URL(url).openConnection();
+      c.setConnectTimeout(15000);
+      c.setReadTimeout(120000);
+      if (ours) {
+        String cookie = CookieManager.getInstance().getCookie(url);
+        if (cookie != null) c.setRequestProperty("Cookie", cookie);
+        if (c instanceof HttpsURLConnection && pin != null && !pin.isEmpty()) pinned((HttpsURLConnection) c, pin);
+      }
+      int code = c.getResponseCode();
+      if (code < 200 || code >= 300) { c.disconnect(); throw new IllegalStateException("HTTP " + code); }
+      if (type.isEmpty() && c.getContentType() != null) type = c.getContentType().split(";")[0].trim();
+      disposition = c.getHeaderField("Content-Disposition");
+      in = c.getInputStream();
+    } else {
+      throw new IllegalArgumentException("unsupported url");
+    }
+    try {
+      if (type.isEmpty()) type = "application/octet-stream";
+      String name = (wantName != null && !wantName.trim().isEmpty()) ? wantName.trim() : URLUtil.guessFileName(url.startsWith("data:") ? "" : url, disposition, type);
+      if (name == null || name.isEmpty() || name.equals("downloadfile.bin")) {
+        String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(type);
+        name = "catbox-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date()) + (ext != null ? "." + ext : "");
+      }
+      name = name.replaceAll("[/\\\\:*?\"<>|]", "_");
+      if (!dir.exists()) dir.mkdirs();
+      File outFile = new File(dir, System.currentTimeMillis() + "-" + name);
+      try (FileOutputStream out = new FileOutputStream(outFile)) {
+        if (data != null) out.write(data);
+        else {
+          byte[] buf = new byte[128 * 1024];
+          long total = 0;
+          for (int n; (n = in.read(buf)) > 0; ) {
+            total += n;
+            if (total > MAX) throw new IllegalStateException("too large");
+            out.write(buf, 0, n);
+          }
+        }
+      } catch (Exception e) { outFile.delete(); throw e; }
+      return new Downloaded(outFile, type);
+    } finally {
+      if (in != null) try { in.close(); } catch (Exception ignored) { }
+      if (c != null) c.disconnect();
+    }
+  }
 
   // data: 地址里不是 base64 的那种：按百分号逐字节解。「+」照原样（URLDecoder 会把它当成空格），%FF 这类不成 UTF-8 的字节也原样保留
   static byte[] percentBytes(String s) {

@@ -43,7 +43,7 @@ export function externalRootDirs(root, dataDir = path.join(path.resolve(root), '
     const d = typeof x?.dir === 'string' && x.dir.trim();
     if (!d) continue;
     const abs = path.isAbsolute(d) ? path.resolve(d) : path.resolve(absRoot, d);
-    if (!inside(absRoot, abs) && exists(abs)) raw.push(abs);
+    if (!inside(absRoot, abs) && exists(abs) && !exists(path.join(abs, NO_BACKUP_MARK))) raw.push(abs);
   }
   const uniq = [...new Set(raw)].sort((a, b) => a.length - b.length);
   const out = [];
@@ -119,8 +119,10 @@ export async function sizeOf(from) {
     if (!st || st.isSymbolicLink()) return 0;
     if (!st.isDirectory()) return st.size;
     if (SKIP_DIR.has(path.basename(p))) return 0;
+    const names = await readdir(p).catch(() => []);
+    if (names.includes(NO_BACKUP_MARK)) return 0;
     let sum = 0;
-    for (const name of await readdir(p).catch(() => [])) sum += await walk(path.join(p, name));
+    for (const name of names) sum += await walk(path.join(p, name));
     return sum;
   };
   return walk(from);
@@ -132,6 +134,7 @@ export function chatDirs(chatsDir, depth = 8) {
   const out = [];
   const walk = (dir, d) => {
     if (d > depth) return;
+    if (existsSync(path.join(dir, NO_BACKUP_MARK))) return;
     if (existsSync(path.join(dir, '.catbox', 'chat.json'))) out.push(dir);
     let list = [];
     try { list = readdirSync(dir, { withFileTypes: true }); } catch { return; }

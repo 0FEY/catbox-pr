@@ -249,6 +249,20 @@ async function publish() {
           assets.push(apk);
         } finally { closeFreeze(); }
       }
+      if (!flag('--no-desktop') && existsSync(path.join(dir, 'platform', 'app'))) {
+        const wantMac = process.platform === 'darwin' && !listed.some(a => a.name === 'CatBox-macOS-arm64.dmg');
+        const wantWin = !listed.some(a => a.name === 'CatBox-Windows-x64.zip');
+        if (wantMac || wantWin) {
+          const deskOut = path.join(tmp, 'desktop');
+          const platArg = wantMac && wantWin ? 'all' : wantMac ? 'darwin' : 'win32';
+          const d = await sh(process.execPath, [path.join(plat, 'scripts', 'build-release-app.mjs'), '--source', dir, '--out', deskOut, '--platform', platArg, '--version', version]);
+          if (d.code !== 0) die(`${r}：桌面发行版没打出来，修复后可重跑发布继续 ${version}`);
+          for (const name of ['CatBox-macOS-arm64.dmg', 'CatBox-Windows-x64.zip']) {
+            const f = path.join(deskOut, name);
+            if (existsSync(f)) assets.push(f);
+          }
+        }
+      }
       const args = view.code !== 0 ? ['create', version, '-R', slug, '--verify-tag', '--title', version, '--notes-file', notesFile(r), ...assets]
         : assets.length ? ['upload', version, '-R', slug, ...assets] : null;
       if (args && (await sh('gh', ['release', ...args])).code !== 0) die(`${r} 的 Release 没完成，可重跑发布继续 ${version}`);

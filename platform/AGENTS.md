@@ -81,7 +81,7 @@ CatBox 是薄平台层：干活的是各家 Agent 命令行（Claude / Codex / A
 - **兼容代码单独放**：在 CatBox 以外的 Agent App 里用的代码和说明一律放进模板自己的 `compat/`：`compat.json` 记各家状态，README 表由 `node bin/compat-sync.mjs` 生成（`npm test` 拦下没同步的），`open-ui.mjs` 一条命令起好界面并打印各家打开方法；往外兼容记在 `platform/lib/agent/drivers/compat.json`。
 - **模板一律打开自己的界面**：每个带 `SKILL.md` 的模板第一个 `##` 小节必须是「第一步：打开「<页签>」页（每次都做）」，分 CatBox / 别的 Agent App（跑 `compat/open-ui.mjs`）写；`platform/test/template-ui-first.test.mjs` 拦下没写的。
 - URL 占位符：`{dir}`、`{name}`、`{up}`（上级 `/raw/<id>`）、`{template}`（模板目录）、`{data}`（`<对话>/.catbox/tabs/<页编号>`）。
-- 每个对话右栏末尾都有「系统」页签（设置（只有猫窝有）、任务（三栏：进行中、待办 / 待议、定时）、Token、开发（代码、后台——在跑的 Agent、服务和临时进程、资源——独享资源和共用服务、数据库、日志、依赖——外部工具与技能）、文档（子页「简介」：有 GitHub 同款 README 的按 README 排版渲染并随深浅色切换配图，下面接页面、专属下级模板、本级文档；子页「规范」按继承顺序列出这段对话生效的规范（各级 `AGENTS.md`、模板 `SKILL.md`、规范里点名的共享技能，`GET /api/context/rules`，`test/ui-context-rules.test.mjs`），子页「文件」是文件视图））。每个对话 `.catbox/` 存 `chat.json`、`docs/`、`tabs/`、`schedules.json`、`todos.json`、`history/`（聊天记录）、`keep/`（快照前拷进来的不可再生数据）。
+- 每个对话右栏末尾都有「系统」页签（设置（只有猫窝有）、任务（三栏：进行中、待办 / 待议、定时）、Token、开发（代码、后台——在跑的 Agent、服务和临时进程、资源——独享资源和共用服务、数据库、日志、依赖——外部工具与技能）、文档（子页「简介」：有 GitHub 同款 README 的按 README 排版渲染并随深浅色切换配图，下面接页面、专属下级模板、本级文档；子页「规范」按继承顺序列出这段对话生效的规范（各级 `AGENTS.md`、模板 `SKILL.md`、规范里点名的共享技能，`GET /api/context/rules`，`test/ui-context-rules.test.mjs`），子页「文件」是文件视图））。每个对话 `.catbox/` 存 `chat.json`、`docs/`、`tabs/`、`schedules.json`、`todos.json`、`history/`（聊天记录）、`keep/`（快照前拷进来的不可再生数据）。新建对话可勾选「无痕模式」（`chat.json` 写 `hidden: true`，目录根写 `.catbox-nobackup`，下级对话自动继承）：不进快照备份与本地备份统计、不进归档回收站，点「彻底删除」立刻永久抹除目录、会话、上传附件与本地缓存，左栏底部与 `⌘⇧H` 支持一键显隐无痕对话（`test/hidden-mode.test.mjs`）。
 
 ## 定时任务、跨对话与共享工具
 

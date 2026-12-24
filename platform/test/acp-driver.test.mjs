@@ -183,3 +183,49 @@ test('ACP：要接的旧会话绑定在旧目录（项目搬家/改名）时，�
     assert.equal(calls.some(c => c.method === 'session/new'), true, '走 session/new 在当前新目录开新会话');
   } finally { await t.done(); }
 });
+
+test('ACP：挂后台任务后 session/prompt 迟迟不返回时，静默 promptSettleMs 后自动结算 done，后续追发消息畅通不卡死', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'acp-settle-'));
+  const fakeBin = path.join(dir, 'fake-acp-hang.mjs');
+  const { writeFile } = await import('node:fs/promises');
+  await writeFile(fakeBin, `
+    import readline from 'node:readline';
+    const send = m => process.stdout.write(JSON.stringify(m) + '\\n');
+    let firstId = null;
+    readline.createInterface({ input: process.stdin }).on('line', line => {
+      const m = JSON.parse(line);
+      if (m.method === 'initialize') return send({ id: m.id, result: {} });
+      if (m.method === 'session/new') return send({ id: m.id, result: { sessionId: 'hang-1' } });
+      if (m.method === 'session/prompt') {
+        const text = m.params?.prompt?.[0]?.text || '';
+        if (text === '第一句') {
+          firstId = m.id;
+          // 模拟挂起后台命令后吐出回复，但 session/prompt 故意不返回 response
+          send({ method: 'session/update', params: { sessionId: 'hang-1', update: { sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: 'run_command' } } });
+          send({ method: 'session/update', params: { sessionId: 'hang-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', status: 'completed' } } });
+          send({ method: 'session/update', params: { sessionId: 'hang-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '已在后台跑着' } } } });
+          return;
+        }
+        // 第二句正常回复并把第一句迟到的 response 也吐回来，验证绝不干扰第二句
+        send({ method: 'session/update', params: { sessionId: 'hang-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '收到第二句' } } } });
+        if (firstId != null) { send({ id: firstId, result: { stopReason: 'end_turn' } }); firstId = null; }
+        send({ id: m.id, result: { stopReason: 'end_turn' } });
+      }
+    });
+  `, 'utf8');
+  const wrap = await fakeCommand(dir, 'acp-hang-wrap', `require(${JSON.stringify(fakeBin)});`);
+  const evs = [];
+  const d = createAcpDriver({ cwd: dir, bin: wrap, promptSettleMs: 120 }, e => evs.push(e));
+  try {
+    await d.start();
+    d.send('第一句');
+    await until(() => evs.some(e => e.t === 'turn' && e.phase === 'done'));
+    assert.ok(evs.some(e => e.t === 'ai' && e.text === '已在后台跑着'), '第一句回复完整收到');
+    d.send('第二句');
+    await until(() => evs.filter(e => e.t === 'turn' && e.phase === 'done').length >= 2);
+    assert.ok(evs.some(e => e.t === 'ai' && e.text === '收到第二句'), '第一句自动结算后，第二句立即畅通送达并收到回复');
+  } finally {
+    d.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

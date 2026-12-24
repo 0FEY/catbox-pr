@@ -117,3 +117,34 @@ test('Windows 托盘与通知弹窗图标：打包携带多分辨率 icon.ico，
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('自包含桌面发行版：相对 Resources 路径定位内置 platform、复用 Electron 内置 Node 并隔离可写数据目录，且不向子 Agent 泄漏 ELECTRON_RUN_AS_NODE', async () => {
+  const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { nodeBin, nodeEnv, resolveRepoDir } = await import('../app/os-shell.mjs');
+  const { agentEnv } = await import('../lib/agent/proc.mjs');
+  const { sessionEnv } = await import('../lib/term/service.mjs');
+
+  const resDir = mkdtempSync(path.join(tmpdir(), 'catbox-res-'));
+  try {
+    const startFile = path.join(resDir, 'catbox', 'platform', 'bin', 'start.mjs');
+    mkdirSync(path.dirname(startFile), { recursive: true });
+    writeFileSync(startFile, '');
+    const resolved = resolveRepoDir(resDir, { bundled: true, dir: ['catbox/platform'] }, '/fallback');
+    assert.equal(resolved, path.join(resDir, 'catbox', 'platform'));
+
+    const fakeElectron = '/Applications/CatBox.app/Contents/MacOS/CatBox';
+    assert.equal(nodeBin('electron', { execPath: fakeElectron, hasElectron: true }), fakeElectron);
+    const env = nodeEnv({ node: fakeElectron, bundled: true, base: { PATH: '/usr/bin' }, execPath: fakeElectron, hasElectron: true, home: '/tmp/user-home' });
+    assert.equal(env.ELECTRON_RUN_AS_NODE, '1');
+    assert.equal(env.CATBOX_HOME, path.join('/tmp/user-home', '.catbox'));
+    assert.equal(env.CATBOX_CHATS, path.join('/tmp/user-home', 'CatBox', 'chats'));
+
+    const childAgentEnv = agentEnv({ ...env, ELECTRON_RUN_AS_NODE: '1' });
+    const childTermEnv = sessionEnv({ ...env, ELECTRON_RUN_AS_NODE: '1' });
+    assert.equal(childAgentEnv.ELECTRON_RUN_AS_NODE, undefined);
+    assert.equal(childTermEnv.ELECTRON_RUN_AS_NODE, undefined);
+  } finally {
+    rmSync(resDir, { recursive: true, force: true });
+  }
+});

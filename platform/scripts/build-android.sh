@@ -61,7 +61,9 @@ swift "$here/icon.swift" "$repo/web/logo.svg" "$tmp/res/drawable-nodpi/icon_fron
 "$bt/aapt2" compile --dir "$tmp/res" -o "$tmp/res.zip"
 ver_code="$(( $(date +%s) / 10 ))"
 ver_name="$(date +%Y.%m.%d)"
-"$bt/aapt2" link -o "$tmp/base.apk" -I "$jar" --manifest "$src/AndroidManifest.xml" ${rename[@]+"${rename[@]}"} --java "$tmp/gen" "$tmp/res.zip" \
+cp "$src/AndroidManifest.xml" "$tmp/AndroidManifest.xml"
+[[ "$mode" != --staging ]] || sed -i '' "s#android:authorities=\"local.catbox.workbench.files\"#android:authorities=\"${app_id}.files\"#" "$tmp/AndroidManifest.xml"
+"$bt/aapt2" link -o "$tmp/base.apk" -I "$jar" --manifest "$tmp/AndroidManifest.xml" ${rename[@]+"${rename[@]}"} --java "$tmp/gen" "$tmp/res.zip" \
   --min-sdk-version 29 --target-sdk-version 34 --version-code "$ver_code" --version-name "$ver_name"
 mkdir -p "$tmp/classes" "$tmp/dex"
 # 编译出错要停下：只滤掉警告再显示，退出码照 javac 的（以前被 || true 吞了，编译失败也打出一个空壳 APK 说「打好了」）

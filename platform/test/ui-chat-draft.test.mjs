@@ -127,3 +127,64 @@ test('草稿带附件和技能刷新后放回；提问卡片选了一半遇到�
     assert.equal(await page.getAttribute('.row.qask .qchip:has-text("选A")', 'aria-pressed'), 'true', '重画后已选状态不丢');
   } finally { await ctx.close(); srv.close(); }
 });
+
+test('草稿带两张图发出后重开对话框不再幽灵残留（含发送中途重开由历史记录核销）', { skip: browser ? false : '这台机器没装 Playwright' }, async () => {
+  const f1 = '/tmp/uploads/p1.jpg', f2 = '/tmp/uploads/p2.jpg';
+  const state = { items: [{ k: 'ai', text: '发图吧' }], sendOk: true, sent: [] };
+  const srv = await chatPageServer(async (req, res, p) => {
+    const json = body => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+    if (p === '/api/chat/list') return json({ chats: [{ id: 'k', name: '旅游' }] });
+    if (p === '/term/api/open') return json({ kind: 'chat' });
+    if (p === '/term/api/agent/image') { res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(Buffer.from('89504e470d0a1a0a', 'hex')); return; }
+    if (p === '/term/api/agent/stream') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ op: 'reset', items: state.items, phase: 'done', now: Date.now() })}\n\n`);
+      return new Promise(() => {});
+    }
+    if (p === '/term/api/agent/send') {
+      let body = ''; for await (const c of req) body += c;
+      const text = JSON.parse(body).text;
+      state.sent.push(text);
+      if (state.sendOk) return json({});
+      return new Promise(() => {});
+    }
+  });
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await ctx.newPage();
+  const draftFiles = [
+    { file: f1, kind: 'image', name: 'p1.jpg' },
+    { file: f2, kind: 'image', name: 'p2.jpg' },
+  ];
+  try {
+    // 场景 1：草稿里带着两张图，点发送且服务器确认收到 -> 刷新后附件区和草稿都彻底清空
+    await page.goto(`${srv.base}/term/chat?id=k`);
+    await page.waitForSelector('.row.ai');
+    await page.evaluate(files => {
+      localStorage.setItem('catbox-draft:k', JSON.stringify({ text: '看看这两张', at: Date.now(), files }));
+    }, draftFiles);
+    await page.reload();
+    await page.waitForSelector('#pics .pic');
+    assert.equal(await page.locator('#pics .pic').count(), 2, '重开前两张草稿图都在');
+    await page.click('#go');
+    await page.waitForFunction(() => document.querySelectorAll('#pics .pic').length === 0 && !localStorage.getItem('catbox-draft:k'));
+    await page.reload();
+    await page.waitForSelector('.row.ai');
+    assert.equal(await page.locator('#pics .pic').count(), 0, '发完重开对话框不再出现那两张图');
+
+    // 场景 2：只贴两张图发出去但未等到响应就重开，而历史记录里已收到这两张图 -> sawSent 彻底清掉预览图和草稿，不再反复复活
+    state.sendOk = false;
+    await page.evaluate(files => {
+      localStorage.setItem('catbox-draft:k', JSON.stringify({ text: '', at: Date.now(), files }));
+    }, draftFiles);
+    await page.reload();
+    await page.waitForSelector('#pics .pic');
+    await page.click('#go');
+    await page.waitForFunction(() => document.querySelectorAll('#pics .pic').length === 0);
+    // 模拟服务器其实已经收到这两张图
+    state.items = [...state.items, { k: 'me', text: `（贴了一张图：${f1}）\n（贴了一张图：${f2}）`, at: Date.now() }];
+    await page.reload();
+    await page.waitForSelector('.row.me');
+    assert.equal(await page.locator('#pics .pic').count(), 0, '历史已收到这两张图：输入框不再幽灵恢复');
+    assert.equal(await page.evaluate(() => localStorage.getItem('catbox-draft:k')), null, '草稿已彻底删除');
+  } finally { await ctx.close(); srv.close(); }
+});

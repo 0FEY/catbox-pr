@@ -13,7 +13,7 @@ import { agyScanner, claudeScanner } from '../lib/agent/phase.mjs';
 import { toolLabel } from '../lib/agent/transcript.mjs';
 import { claudeTaskRoots, cwdTable, processTable } from '../lib/os.mjs';
 
-const AGENT_BIN = /(?:^|\/)(claude|codex|agy|goose|codebuddy|gemini|cursor-agent|copilot|kiro-cli|qoder)(?:\s|$)/;
+const AGENT_BIN = /(?:^|\/)(claude|codex|agy|antigravity|goose|codebuddy|gemini|cursor-agent|copilot|kiro-cli|qoder)(?:\s|$)/;
 const BOOL_FLAGS = new Set(['--json', '--verbose', '--skip-git-repo-check', '--full-auto', '--dangerously-bypass-approvals-and-sandbox', '--dangerously-skip-permissions', '-p', '--print', '--ephemeral', '--yolo']);
 const RUN_FRESH_MS = 10 * 60e3;
 const cut = (s, n) => { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? `${s.slice(0, n - 1)}…` : s; };
@@ -167,7 +167,9 @@ export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), 
       if (l[0] === 'p') pid = +l.slice(1);
       else if (l[0] === 'n' && pid) { const id = byDir.get(await real(l.slice(1))); if (id) talkOf.set(pid, id); }
     }
-    const out = [];
+    const out = [], bgProcs = [], cmdsByTalk = new Map();
+    const AUX_PROC = /(?:playwright-mcp|mcp-server|@modelcontextprotocol|chrome-headless-shell|Google Chrome|catbox-run\.mjs|language_server|esbuild)/i;
+    const isAgentCmd = cmd => AGENT_BIN.test(cmd.split(/\s+/)[0]) || /^(?:\S*\/)?(?:node|bun)\s+\S*(?:codex|claude|agy)\S*/.test(cmd);
     const walk = (r, parent, talk) => {
       for (const k of kids.get(r.pid) || []) {
         const bin = AGENT_BIN.exec(k.cmd.split(/\s+/)[0]) || (/^(?:\S*\/)?(?:node|bun)\s+\S*(codex|claude|agy)\S*/.exec(k.cmd));
@@ -183,14 +185,31 @@ export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), 
       const t = talkOf.get(r.pid);
       if (!t) continue;
       walk(r, t, t);
+      // 进程树兜底：Agent 根进程底下仍在跑的非 MCP/非子 Agent 长命令（>= 5 秒），就算记录漏判也能检出它在干活
+      for (const k of kids.get(r.pid) || []) {
+        if (isAgentCmd(k.cmd) || AUX_PROC.test(k.cmd)) continue;
+        const dur = etimeMs(k.etime);
+        if (dur < 5000) continue;
+        const isBareShell = /^(?:-\S*|(?:\/usr\/bin\/|\/bin\/)?(?:zsh|bash|sh))$/.test(k.cmd.trim());
+        if (isBareShell && !(kids.get(k.pid)?.length)) continue;
+        bgProcs.push({ id: `pj${k.pid}`, kind: 'job', parent: t, talk: t, name: '后台命令', task: cut(k.cmd, 60), phase: 'run', at: now() - dur });
+      }
       const sid = /--(?:resume|session-id)[= ]([0-9a-f-]{36})/.exec(r.cmd)?.[1];
       // 它底下全部子孙进程的命令行：后台命令、Monitor 还在不在，看这里有没有它那条命令
-      const cmds = [], down = p => { for (const k of kids.get(p) || []) { cmds.push(k.cmd); down(k.pid); } };
+      const cmds = [], nonAux = [], down = p => {
+        for (const k of kids.get(p) || []) {
+          cmds.push(k.cmd);
+          const isBareShell = /^(?:-\S*|(?:\/usr\/bin\/|\/bin\/)?(?:zsh|bash|sh))$/.test(k.cmd.trim());
+          if (!AUX_PROC.test(k.cmd) && !(isBareShell && !(kids.get(k.pid)?.length))) nonAux.push(k.cmd);
+          down(k.pid);
+        }
+      };
       down(r.pid);
+      cmdsByTalk.set(t, [...(cmdsByTalk.get(t) || []), ...nonAux]);
       if (sid) live.push({ talk: t, sid, startedAt: now() - etimeMs(r.etime), cmds });
     }
     // alive：有 Agent 进程活着的对话（Antigravity 子 Agent 跑长工具时靠它判断）
-    return { agents: out, live, alive: new Set(talkOf.values()) };
+    return { agents: out, live, alive: new Set(talkOf.values()), bgProcs, cmdsByTalk };
   }
 
   // 活着的对话挂着的后台任务：读它那份 Claude 记录的尾部
@@ -243,7 +262,7 @@ export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), 
   }
 
   // 活着的 Antigravity 对话挂着的后台任务与子 Agent：读 ~/.gemini/antigravity-cli/brain/<会话>/.system_generated/logs/transcript.jsonl
-  async function agyJobs(liveSessions, nodes, alive = new Set()) {
+  async function agyJobs(liveSessions, nodes, alive = new Set(), cmdsByTalk = new Map()) {
     const out = [];
     const allowed = new Set(nodes.map(n => n.id));
     for (const s of liveSessions) {
@@ -254,7 +273,10 @@ export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), 
       const since = (Number(s.startedAt) || 0) - 60e3;
       const sc = await follow(followed, file, since, () => agyScanner({ brainDir: agyDir })).catch(() => null);
       const { jobs: list, agents: subs, wake } = sc ? sc.background({ now: now(), startedAt: since }) : { jobs: [], agents: [], wake: 0 };
+      const liveCmds = cmdsByTalk.has(s.id) ? cmdsByTalk.get(s.id) : null;
       for (const j of list) {
+        // 后台命令（run_command）如果已运行超过 10 秒且操作系统进程树里该对话底下已无任何非 MCP 命令子进程，说明命令已异常退出，不再长期挂假任务
+        if (j.name === '后台命令' && Array.isArray(liveCmds) && liveCmds.length === 0 && now() - (Number(j.at) || 0) > 10000) continue;
         const outFile = j.out && (await stat(j.out).catch(() => null)) ? j.out : '';
         out.push({ id: `aj${j.id}`, kind: 'job', parent: s.id, talk: s.id, name: j.name || '后台命令', task: cut(j.task, 60), phase: 'run', at: j.at, out: outFile });
       }
@@ -287,9 +309,11 @@ export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), 
       processes(byDir),
       sessions ? sessions().catch(() => []) : Promise.resolve([]),
     ]);
-    const { agents: procs, live, alive } = procRes;
-    const [subs, claudeJobs, agyItems] = await Promise.all([subagents(nodes, live), jobs(live, nodes), agyJobs(liveSessions, nodes, alive)]);
-    const agents = [...subs, ...procs, ...claudeJobs, ...agyItems];
+    const { agents: procs, live, alive, bgProcs = [], cmdsByTalk = new Map() } = procRes;
+    const [subs, claudeJobs, agyItems] = await Promise.all([subagents(nodes, live), jobs(live, nodes), agyJobs(liveSessions, nodes, alive, cmdsByTalk)]);
+    const hasTrackedJob = new Set([...claudeJobs, ...agyItems].filter(x => x.kind === 'job').map(x => x.talk));
+    const fallbackJobs = bgProcs.filter(x => !hasTrackedJob.has(x.talk));
+    const agents = [...subs, ...procs, ...claudeJobs, ...agyItems, ...fallbackJobs];
     const state = talks
       ? (sessions ? new Map(liveSessions.map(x => [x.id, x.phase])) : await phases().catch(() => new Map()))
       : new Map();

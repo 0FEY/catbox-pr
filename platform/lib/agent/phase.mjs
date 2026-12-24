@@ -135,6 +135,8 @@ export function agyScanner({ brainDir = '' } = {}) {
         bg.clear(); subs.clear(); wake = 0; wakeSet = 0; wakeId = '';
         return;
       }
+      // NotificationTimeoutSeconds 发来的「is still running」提醒表示任务还在跑，绝不能从 bg 里误删
+      if (/\bis still running\b/i.test(content)) return;
       for (const m of content.matchAll(/\bsender=([0-9a-f-]{36}\/[\w-]+)|Task id "([0-9a-f-]{36}\/[\w-]+)"\s+(?:finished|was canceled|was cancelled|failed|stopped)/gi)) {
         const fid = m[1] || m[2];
         if (!fid) continue;

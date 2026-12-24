@@ -42,6 +42,22 @@ export function createRecycle({ home = '', dir = path.join(home, 'archived'), tr
   async function put(id) {
     const n = (await tree.nodes()).find(x => x.id === id);
     if (!n) throw new Error('没有这段对话');
+    // 隐藏模式对话：不进归档回收站、不留索引记录，立刻彻底删除目录、会话、标记与本机上传/交接/定时残留
+    if (n.hidden) {
+      const res = await tree.remove(id, { purge: true });
+      await talks.forget(res.ids);
+      await marks?.take(res.ids).catch(() => null);
+      if (home) {
+        for (const cid of res.ids) {
+          const safe = String(cid).replace(/[^\p{L}\p{N}_.-]+/gu, '_');
+          for (const sub of ['uploads', 'handoffs', 'schedules']) {
+            await rm(path.join(home, sub, cid), { recursive: true, force: true }).catch(() => {});
+            if (safe !== cid) await rm(path.join(home, sub, safe), { recursive: true, force: true }).catch(() => {});
+          }
+        }
+      }
+      return { ...res, purged: true };
+    }
     await readIndex();   // 索引坏了先别动目录：挪走了又记不上，两边都看不到它
     const tid = `${now().toString(36)}-${randomBytes(3).toString('hex')}`;
     const book = await talks.all();

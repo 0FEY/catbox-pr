@@ -193,6 +193,19 @@ body { display: flex; flex-direction: column; height: 100dvh; }
 .tree .treefail button { padding: 6px 14px; border: 1px solid var(--line); border-radius: 8px; background: none; color: var(--ink); font: inherit; white-space: nowrap; cursor: pointer; }
 .tree .noresult { padding: 14px 18px; color: var(--mute); font-size: 13.5px; white-space: nowrap; }
 .leftfoot .recycle { flex: 1 1 0; min-width: 0; border-top: 0; }
+.hidden-btn { flex: none; display: inline-flex; align-items: center; gap: 6px; height: 42px; padding: 0 14px; border: 0; border-left: 1px solid var(--line); background: none; color: var(--mute); font: 500 13px/1 -apple-system, "PingFang SC", sans-serif; white-space: nowrap; cursor: pointer; }
+.hidden-btn svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.hidden-btn:hover { background: var(--wash); color: var(--ink); }
+.hidden-btn[aria-pressed="true"] { color: var(--honey); }
+.hidden-btn[hidden] { display: none; }
+.node .hlock { flex: none; display: inline-flex; align-items: center; margin-left: 4px; color: var(--mute); opacity: .78; }
+.node .hlock svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.node.dragging { opacity: .42; }
+.node.drop-before { box-shadow: inset 0 2px 0 var(--honey); }
+.node.drop-after { box-shadow: inset 0 -2px 0 var(--honey); }
+.node.drop-inside, .home.drop-inside { outline: 2px solid var(--honey); outline-offset: -2px; background: color-mix(in oklab, var(--honey) 12%, transparent); }
+.node.drop-deny, .home.drop-deny { outline: 1.5px dashed color-mix(in oklab, var(--ink) 30%, transparent); outline-offset: -2px; opacity: .55; }
+.addroot.drop-after { box-shadow: inset 0 2px 0 var(--honey); }
 .addroot:hover { background: var(--wash); color: var(--ink); }
 /* 状态点在行尾一直留着位置：有没有点，分组小字都不挪 */
 .node .dot { width: 8px; height: 8px; flex: none; margin-right: 6px; border-radius: 50%; }

@@ -15,6 +15,16 @@ Free and open source (MIT), no registration, works on macOS and Windows (Linux r
 
 ## Quick start
 
+**Option 1 — Download the desktop app (zero dependencies)**
+
+Grab the latest build from [GitHub Releases](https://github.com/guigulaoshi/catbox/releases):
+
+- **macOS (Apple Silicon)**: download `CatBox-macOS-arm64.dmg`, drag `CatBox.app` into `Applications`. Since the build is not notarized by Apple, on first launch right-click `CatBox.app` → **Open** (or run `xattr -cr /Applications/CatBox.app`).
+- **Windows (x64 portable)**: download `CatBox-Windows-x64.zip`, unzip anywhere and double-click `CatBox.exe` (no admin required). If Windows SmartScreen prompts on first run, click **More info → Run anyway**.
+- **Android**: install `CatBox.apk` from Releases and pair with your computer over LAN or Tailscale.
+
+**Option 2 — Install from source via your CLI agent**
+
 Just send this to your usual CLI agent:
 
 > Install github.com/guigulaoshi/catbox on my computer and make sure it works.

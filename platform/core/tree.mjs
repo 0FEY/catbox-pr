@@ -14,10 +14,11 @@
 // 最上面一层记在数据目录的 roots.json：[{ id, dir }]；平台自己（猫窝）永远排第一：目录是 chats/猫窝（个人数据），清单在平台代码的 catbox.json（self.manifest）。
 // 编号是一路的 id 用点连起来（life.reading），对话、文件、服务都按它认。
 import { statSync } from 'node:fs';
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { readJson, renameRetry, writeJson } from '../lib/agent/jsonfile.mjs';
+import { NO_BACKUP_MARK } from './snapshot-plan.mjs';
 import { execShell } from '../lib/os.mjs';
 import { backupSkipsName } from './snapshot-plan.mjs';
 import { ensureChatAgents } from './chat-agents.mjs';
@@ -189,7 +190,7 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
     return { templateId, tplBase, templateDir, skillFiles };
   }
 
-  async function expand(out, { id, dir, base, parent, depth, src, sameDir, listedChildren = src ? [] : base.children }) {
+  async function expand(out, { id, dir, base, parent, depth, src, sameDir, listedChildren = src ? [] : base.children, parentHidden = false }) {
     if (depth > 8 || out.some(n => n.id === id)) return;
     // 猫窝的清单（catbox.json）跟着平台代码走，个人数据目录在 chats/ 下：self.manifest 指着它
     const selfManifest = id === self.id && self.manifest;
@@ -262,8 +263,14 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
     const childrenIn = String(m.childrenIn || '');
     const suggests = normList(m.suggests);
     if (!missing && templateId) void skills?.syncChatSkills?.(dir, templateId);
+    const isHidden = !!(chatMeta?.hidden || parentHidden);
+    const tplRequires = requiresOf(tplBase);
+    const tplLimit = Number(tplBase.limit) > 0 ? Number(tplBase.limit) : 0;
     out.push({
       id, name, dir, parent, depth, group: String(base.group || ''),
+      ...(isHidden ? { hidden: true } : {}),
+      ...(tplRequires.length ? { tplRequires } : {}),
+      ...(tplLimit ? { tplLimit } : {}),
       description: typeof m.description === 'string' ? m.description : '',
       ...(m.welcome?.zh || m.welcome?.en ? { welcome: { zh: String(m.welcome.zh || ''), en: String(m.welcome.en || '') } } : {}),
       ...(typeof chatMeta?.welcomeKey === 'string' && chatMeta.welcomeKey.trim() ? { welcomeKey: chatMeta.welcomeKey.trim() } : {}),
@@ -342,7 +349,9 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
     kids.splice(fromAuto, Infinity, ...kids.slice(fromAuto).sort((a, b) => a.c.name.localeCompare(b.c.name, 'zh', { numeric: true })));
     const order = Array.isArray(m.groups) ? m.groups.map(String) : [];
     if (order.length) { const rank = k => { const i = order.indexOf(String(k.c.group || '')); return i < 0 ? order.length : i; }; kids.sort((a, b) => rank(a) - rank(b)); }
-    for (const { c, src: s, dir: cdir, listedChildren } of kids) await expand(out, { id: `${id}.${c.id}`, dir: cdir, base: c, parent: id, depth: depth + 1, src: s, sameDir: false, listedChildren });
+    const customOrder = Array.isArray(chatMeta?.order) ? chatMeta.order.map(String) : [];
+    if (customOrder.length) { const rank = k => { const i = customOrder.indexOf(k.c.id); return i < 0 ? customOrder.length : i; }; kids.sort((a, b) => rank(a) - rank(b)); }
+    for (const { c, src: s, dir: cdir, listedChildren } of kids) await expand(out, { id: `${id}.${c.id}`, dir: cdir, base: c, parent: id, depth: depth + 1, src: s, sameDir: false, listedChildren, parentHidden: isHidden });
   }
 
   let claimed = new Set();
@@ -361,7 +370,7 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
   const walk = (m, trail) => { let list = m.children ||= [], hit = null; for (const [i, part] of trail.entries()) { hit = list.find(c => c?.id === part); if (!hit) return null; if (i < trail.length - 1) list = hit.children ||= []; } return { list, hit }; };
 
   // fresh(id)：目录是这次新建的（以前没有）时调，调用方据此记下「不接目录里以前的会话」——同一路径上归档掉的旧对话不能被新对话接回来
-  async function add({ parent = '', name, dir = '', group = '', id: want = '', template = '', plain = false, fresh = null }) {
+  async function add({ parent = '', name, dir = '', group = '', id: want = '', template = '', plain = false, hidden = false, fresh = null }) {
     name = cleanName(name);
     const tplId = String(template || '').trim();
     const part = PART.test(want) ? want : slug(name);
@@ -370,6 +379,7 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
     const p = parent ? all.find(n => n.id === parent) : null;
     if (parent && !p) throw new Error('没有这个上级对话');
     if (p && p.depth >= 8) throw new Error('层数太深了，不能再往下加');
+    const isHidden = !!(hidden || p?.hidden);
     let tplCfg = null;
     if (tplId && skills) {
       const info = await skills.templateManifest?.(tplId).catch(() => null);
@@ -406,7 +416,8 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
       await mkdir(real, { recursive: true });
       await mkdir(path.join(real, '.catbox'), { recursive: true });
       await ensureChatAgents(real, chatsDir, name);
-      await writeChat(real, { id, ...(name !== path.basename(real) ? { name } : {}), ...(tplId ? { template: tplId } : {}) });
+      await writeChat(real, { id, ...(name !== path.basename(real) ? { name } : {}), ...(tplId ? { template: tplId } : {}), ...(isHidden ? { hidden: true } : {}) });
+      if (isHidden) await writeFile(path.join(real, NO_BACKUP_MARK), '');
       if (Array.isArray(tplCfg?.dirs)) {
         for (const sub of tplCfg.dirs) {
           const subDir = path.resolve(real, String(sub || ''));
@@ -436,8 +447,9 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
     const rel = real.startsWith(p.dir + path.sep) ? path.relative(p.dir, real) : real;
     await mkdir(path.join(real, '.catbox'), { recursive: true });
     await ensureChatAgents(real, chatsDir, name);
-    if (!dir) await writeChat(real, { id, ...(name !== path.basename(real) ? { name } : {}), ...(tplId ? { template: tplId } : {}) });
+    if (!dir || isHidden) await writeChat(real, { id, ...(name !== path.basename(real) ? { name } : {}), ...(tplId ? { template: tplId } : {}), ...(isHidden ? { hidden: true } : {}) });
     else if (tplId) await writeChat(real, { id, ...(name !== path.basename(real) ? { name } : {}), template: tplId });
+    if (isHidden) await writeFile(path.join(real, NO_BACKUP_MARK), '');
     if (Array.isArray(tplCfg?.dirs)) {
       for (const sub of tplCfg.dirs) {
         const subDir = path.resolve(real, String(sub || ''));
@@ -457,7 +469,7 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
     return `${parent}.${id}`;
   }
 
-  async function remove(id, { into = trash } = {}) {
+  async function remove(id, { into = trash, purge = false } = {}) {
     const all = await nodes(), n = all.find(x => x.id === id);
     if (!n) throw new Error('没有这段对话');
     if (id === self.id) throw new Error('平台自己删不掉');
@@ -487,6 +499,11 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
     const parentNode = all.find(x => x.id === n.parent), done = trashed => { if (parentNode) dropList(parentNode.dir); return { ids, trashed, from: n.dir, undo }; };
     const shared = all.some(x => !ids.includes(x.id) && (x.dir === n.dir || x.dir.startsWith(n.dir + path.sep)));
     if (!moves || shared || !(await isDir(n.dir))) { await unlist(); return done(''); }
+    if (purge) {
+      await unlist();
+      await rm(n.dir, { recursive: true, force: true });
+      return done('');
+    }
     await mkdir(into, { recursive: true });
     let to = path.join(into, path.basename(n.dir));
     if (await stat(to).then(() => true, () => false)) to = path.join(into, `${path.basename(n.dir)} ${new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-')}`);
@@ -557,11 +574,167 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
     return { id, name: next };
   }
 
-  // 建、删、恢复、改名排着队来：两边同时建同名的（手机电脑各点一下）各得一段，不挤进同一个目录、也不互相盖清单
+  async function moveNode({ id, parent = '', beforeId = '' }) {
+    const all = await nodes(), n = all.find(x => x.id === id);
+    if (!n) throw new Error('没有这段对话');
+    if (id === self.id) throw new Error('平台自己不能移动');
+    const targetParent = String(parent || '');
+    if (beforeId === self.id) throw new Error('不能移到猫窝前面');
+    if (targetParent === id || targetParent.startsWith(`${id}.`)) throw new Error('不能移到自己或自己的下级下面');
+    const p = targetParent ? all.find(x => x.id === targetParent) : null;
+    if (targetParent && !p) throw new Error('没有这个上级对话');
+    const subNodes = all.filter(x => x.id === id || x.id.startsWith(`${id}.`));
+    const subDepth = subNodes.reduce((mx, x) => Math.max(mx, x.depth - n.depth), 0);
+    const nextDepth = p ? p.depth + 1 : 0;
+    if (nextDepth + subDepth > 8) throw new Error('层数太深了，放不下');
+
+    const crossParent = targetParent !== n.parent;
+    if (crossParent) {
+      if (!n.chat && n.auto) throw new Error('动态列表里的对话不能改变从属关系');
+      if (n.template && skills) {
+        const info = await skills.templateManifest?.(n.template).catch(() => null);
+        const tplCfg = info?.config || null;
+        const reqs = requiresOf(tplCfg);
+        if (reqs.length && (!p || !reqs.includes(p.template))) {
+          const names = [];
+          for (const r of reqs) names.push((await skills.templateManifest?.(r).catch(() => null))?.config?.name || r);
+          throw new Error(`模板「${tplCfg.name || n.template}」需要放在「${names.join('」或「')}」下面`);
+        }
+        if (Number(tplCfg?.limit) > 0) {
+          const count = all.filter(x => x.parent === targetParent && x.template === n.template).length;
+          if (count >= Number(tplCfg.limit)) throw new Error(`这里最多只能建 ${tplCfg.limit} 个「${tplCfg.name || n.template}」`);
+        }
+      }
+    }
+
+    const insertAt = (arr, item, beforeItem) => {
+      const idx = beforeItem ? arr.indexOf(beforeItem) : -1;
+      if (idx >= 0) arr.splice(idx, 0, item);
+      else arr.push(item);
+      return arr;
+    };
+
+    // 情形 A：同级上下排序
+    if (!crossParent) {
+      const sibs = all.filter(x => x.parent === targetParent && x.id !== self.id);
+      if (!targetParent) {
+        await withRoots(async () => {
+          const cur = await fixedOf(rootsFile, [], { check: Array.isArray });
+          const item = cur.find(r => r?.id === id);
+          if (!item) return;
+          const rest = cur.filter(r => r?.id !== id);
+          const idx = beforeId ? rest.findIndex(r => r?.id === beforeId) : -1;
+          if (idx >= 0) rest.splice(idx, 0, item);
+          else rest.push(item);
+          await writeJson(rootsFile, rest);
+        });
+      } else {
+        const parts = sibs.map(x => x.id.slice(targetParent.length + 1));
+        const myPart = id.slice(targetParent.length + 1);
+        const beforePart = beforeId && beforeId.startsWith(`${targetParent}.`) ? beforeId.slice(targetParent.length + 1) : '';
+        const rest = parts.filter(x => x !== myPart);
+        insertAt(rest, myPart, beforePart);
+        await writeChat(p.dir, { order: rest });
+        dropList(p.dir);
+      }
+      return { id, oldId: id, moved: false, reordered: true, idMap: {} };
+    }
+
+    // 情形 B：跨父级改变从属关系
+    const basePart = id.includes('.') ? id.slice(id.lastIndexOf('.') + 1) : id;
+    const targetSibs = all.filter(x => x.parent === targetParent);
+    let part = basePart;
+    for (let i = 2; targetSibs.some(x => x.id === (targetParent ? `${targetParent}.${part}` : part)) || (!targetParent && part === self.id); i++) {
+      part = `${basePart}-${i}`;
+    }
+    const newId = targetParent ? `${targetParent}.${part}` : part;
+    const idMap = Object.fromEntries(subNodes.map(x => [x.id, newId + x.id.slice(id.length)]));
+
+    const oldParentNode = n.parent ? all.find(x => x.id === n.parent) : null;
+    const subIds = new Set(subNodes.map(x => x.id));
+    const shared = all.some(x => !subIds.has(x.id) && (x.dir === n.dir || x.dir.startsWith(n.dir + path.sep)));
+    const insideChats = !!chatsDir && path.resolve(n.dir).startsWith(path.resolve(chatsDir) + path.sep);
+    const shouldMoveDir = insideChats && !shared && await isDir(n.dir);
+
+    let nextDir = n.dir;
+    if (shouldMoveDir) {
+      const stem = dirStem(n.name) || part;
+      const useChildrenIn = !!(p?.childrenIn && (p.suggests.length ? p.suggests.includes(n.template) : true));
+      const under = p ? path.join(p.dir, useChildrenIn ? p.childrenIn : '') : chatsDir;
+      let cand = path.join(under, stem);
+      for (let i = 2; path.resolve(cand) !== path.resolve(n.dir) && (all.some(x => x.dir && path.resolve(x.dir) === path.resolve(cand)) || await stat(cand).then(() => true, () => false)); i++) {
+        cand = path.join(under, `${stem} ${i}`);
+      }
+      allowed(cand);
+      if (path.resolve(cand) !== path.resolve(n.dir)) {
+        await mkdir(path.dirname(cand), { recursive: true });
+        await renameRetry(n.dir, cand);
+        nextDir = cand;
+      }
+      const patch = { id: part, ...(n.name !== path.basename(nextDir) ? { name: n.name } : {}) };
+      if (p?.hidden && !n.hidden) {
+        patch.hidden = true;
+        await writeFile(path.join(nextDir, NO_BACKUP_MARK), '');
+      }
+      await writeChat(nextDir, patch);
+    }
+
+    // 1. 从旧父级清单摘除
+    if (!n.parent) {
+      await withRoots(async () => {
+        const cur = await fixedOf(rootsFile, [], { check: Array.isArray });
+        await writeJson(rootsFile, cur.filter(r => r?.id !== id));
+      });
+    } else if (!n.auto && n.src?.file) {
+      const m = await fixedOf(n.src.file, {});
+      const at = walk(m, n.src.trail);
+      if (at?.hit) {
+        at.list.splice(at.list.indexOf(at.hit), 1);
+        await save(n.src.file, m);
+      }
+    }
+    if (oldParentNode) {
+      const oldChat = await chatOf(oldParentNode.dir);
+      if (Array.isArray(oldChat?.order)) {
+        const oldPart = id.slice(oldParentNode.id.length + 1);
+        await writeChat(oldParentNode.dir, { order: oldChat.order.filter(x => x !== oldPart) }).catch(() => {});
+      }
+      dropList(oldParentNode.dir);
+    }
+
+    // 2. 挂入新父级并写入目标顺序
+    if (!targetParent) {
+      await withRoots(async () => {
+        const cur = await fixedOf(rootsFile, [], { check: Array.isArray });
+        const rest = cur.filter(r => r?.id !== part);
+        const entry = { id: part, dir: storeRoot(nextDir) };
+        const idx = beforeId ? rest.findIndex(r => r?.id === beforeId) : -1;
+        if (idx >= 0) rest.splice(idx, 0, entry);
+        else rest.push(entry);
+        await writeJson(rootsFile, rest);
+      });
+    } else {
+      const autoFound = shouldMoveDir && [p.dir, ...(p.childrenIn ? [path.resolve(p.dir, untilde(p.childrenIn))] : [])].includes(path.dirname(nextDir));
+      if (!autoFound) {
+        const own = await readOwn(p.dir);
+        const rel = nextDir.startsWith(p.dir + path.sep) ? path.relative(p.dir, nextDir) : nextDir;
+        (own.children ||= []).push({ id: part, name: n.name, dir: rel });
+        await save(manifestOf(p.dir), own);
+      }
+      const parts = targetSibs.map(x => x.id.slice(targetParent.length + 1));
+      const beforePart = beforeId && beforeId.startsWith(`${targetParent}.`) ? beforeId.slice(targetParent.length + 1) : '';
+      insertAt(parts, part, beforePart);
+      await writeChat(p.dir, { order: parts });
+      dropList(p.dir);
+    }
+    return { id: newId, oldId: id, moved: true, reordered: true, idMap };
+  }
+
+  // 建、删、恢复、改名、移动排着队来：两边同时改不互相盖清单
   let line = Promise.resolve();
   const inLine = fn => (...a) => { const run = line.catch(() => {}).then(() => fn(...a)); line = run; return run; };
   return {
-    nodes, find, trail, add: inLine(add), remove: inLine(remove), restore: inLine(restore), rename: inLine(renameNode),
+    nodes, find, trail, add: inLine(add), remove: inLine(remove), restore: inLine(restore), rename: inLine(renameNode), move: inLine(moveNode),
     writeChat, chatOf,
     roots, rootsFile,
   };
