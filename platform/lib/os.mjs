@@ -55,7 +55,8 @@ export function gitBash(env = process.env) {
     ...pf.map(p => path.join(p, 'Git', 'usr', 'bin', 'bash.exe')),
     ...pf.map(p => path.join(p, 'Git', 'bin', 'bash.exe')),
   ].filter(Boolean);
-  const viaGit = (() => { const g = findCommand('git', env); return g ? [path.join(path.dirname(path.dirname(g)), 'usr', 'bin', 'bash.exe'), path.join(path.dirname(path.dirname(g)), 'bin', 'bash.exe')] : []; })();
+  // git 在 <Git>\cmd；从 Git Bash 里起的先找到 <Git>\mingw64\bin 那个，要多上一层
+  const viaGit = (() => { const g = findCommand('git', env); if (!g) return []; const up = path.dirname(path.dirname(g)); return [up, path.dirname(up)].flatMap(d => [path.join(d, 'usr', 'bin', 'bash.exe'), path.join(d, 'bin', 'bash.exe')]); })();
   bashCache = [...listed, ...viaGit].map(realBash).find(Boolean) || '';
   return bashCache;
 }
