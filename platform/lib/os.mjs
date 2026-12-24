@@ -2,7 +2,7 @@
 // 只收各系统真不一样的几件事：跑一行 shell 命令用谁、找命令、补 PATH、收一整棵进程、谁在听某个端口、看某个进程的命令行、系统通知、软链目录、不让电脑睡、数目录多大。
 // Windows 上跑 shell 命令用 Git 带的 bash（装 Claude Code / Codex 本来就要 Git），这样 catbox.json、定时任务里写的命令两边一样。
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { closeSync, existsSync, lstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { lstat, readdir, stat, statfs, symlink as fsSymlink } from 'node:fs/promises';
 import { homedir, hostname, tmpdir } from 'node:os';
 import path from 'node:path';
@@ -69,13 +69,23 @@ export function shellArgv({ login = true, env = process.env } = {}) {
 // 交互用的 shell（终端方式）
 export function interactiveShell() { return IS_WIN ? [gitBash() || 'cmd.exe'] : [existsSync('/bin/zsh') ? '/bin/zsh' : '/bin/bash', '-l']; }
 
-// cmd.exe 的参数转义（npm 装的 .cmd 只能经 cmd 起）
+// npm 装的命令是个 .cmd，只转一道手：从里面认出真正的程序（自带的 exe，或 node 加一个 js），直接起它。认不出回 null
+const shimTarget = (file, env) => {
+  const m = /(?:^|[\s@])(?:"([^"\r\n]+)"|node)(?:[ \t]+"([^"\r\n]+)")?[ \t]+%\*[ \t]*\r?$/im.exec(existsSync(file) ? readFileSync(file, 'utf8') : '');
+  if (!m) return null;
+  const dir = path.dirname(file) + path.sep, own = path.join(dir, 'node.exe'), node = existsSync(own) ? own : 'node';
+  const [prog, ...pre] = [m[1] || node, m[2]].filter(Boolean).map(s => s.replace(/(?:%~dp0|%dp0%)\\?/gi, () => dir).replace(/%_prog%/gi, () => node));
+  const exe = findCommand(prog, env);
+  return /\.exe$/i.test(exe) && pre.every(f => existsSync(f)) ? [exe, ...pre] : null;
+};
+// cmd.exe 的参数转义（认不出真正程序的 .cmd 只能经 cmd 起）
 const cmdQuote = s => {
   s = String(s);
   if (!/[\s"^&|<>%!()]/.test(s) && s) return s;
   return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`.replace(/[\^&|<>%!()]/g, '^$&');
 };
-// 起一个命令：Windows 上先找全路径，是 .cmd/.bat 的经 cmd 起；不弹黑窗。group：要能整组收（mac 上单独一个进程组）
+// 起一个命令：Windows 上先找全路径，是 .cmd/.bat 的直接起它转手的那个程序，认不出的经 cmd 起；不弹黑窗。
+// cmd 的命令行到第一个换行就断，后面的参数悄悄丢掉（多行的系统说明后面跟着 --resume，丢了就成了新会话），所以带换行的不经它。group：要能整组收（mac 上单独一个进程组）
 export function spawnCommand(bin, args = [], opts = {}) {
   const { group = false, ...rest } = opts;
   if (!IS_WIN) return spawn(bin, args, { ...rest, detached: group || !!rest.detached });
@@ -85,6 +95,9 @@ export function spawnCommand(bin, args = [], opts = {}) {
   // 不 detached 时 windowsHide 给它一个看不见的控制台，子孙都继承。代价：平台重启时它起的服务跟着停，ensure 会再拉起来
   const o = { ...rest, windowsHide: true, detached: false };
   if (/\.(cmd|bat)$/i.test(full)) {
+    const real = shimTarget(full, env);
+    if (real) return spawn(real[0], [...real.slice(1), ...args], o);
+    if (args.some(a => /[\r\n]/.test(a))) throw new Error(`经 cmd.exe 起 ${full} 时参数不能带换行`);
     const line = [cmdQuote(full), ...args.map(cmdQuote)].join(' ');
     return spawn(env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${line}"`], { ...o, windowsVerbatimArguments: true });
   }
