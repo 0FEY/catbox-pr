@@ -82,5 +82,5 @@ test('左栏：点名字只打开，小箭头和菜单负责展开收起', { ski
     await lined();
     const w = await page.$eval('.node[data-id="life"] .caret', e => e.getBoundingClientRect().width);
     assert.ok(w >= 40, `手机上箭头至少 40px 宽，现在 ${w}`);
-  } finally { await page.close(); box.server.close(); await rm(top, { recursive: true, force: true }); }
+  } finally { await page.close(); box.server.closeAllConnections?.(); box.server.close(); await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
 });

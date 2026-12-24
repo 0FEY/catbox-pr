@@ -99,7 +99,7 @@ node platform/bin/export-review.mjs --repo <repo 名>   # 只导、只审一个�
 node platform/bin/release.mjs                 # 本机导出克隆（runtime/oss/<仓库>）和 GitHub 上各到哪一版、上次导出锁的哪个提交、正在导出没有
 node platform/bin/release.mjs export          # 锁住 main 现在的提交，在独立工作树里导进 runtime/oss/<仓库> 并跑完整导出测试（第 4 步，含 Windows 实机自测）
 node platform/bin/release.mjs publish         # 只列要发哪些仓库、什么版本和各自的发版说明
-node platform/bin/release.mjs publish --yes   # 提交、先合线上的改动、打附注标签、推送、核对标签、建 Release（带安卓 App 的附同一钥匙签的 CatBox.apk），再从 GitHub 全新克隆复查
+node platform/bin/release.mjs publish --yes   # 提交、先合线上的改动、打附注标签、推送、核对标签、建 Release（猫窝仓库自动附带零依赖桌面发行版 CatBox-macOS-arm64.dmg / CatBox-Windows-x64.zip 与正式签名 CatBox.apk），再从 GitHub 全新克隆复查
 ```
 
 1. **导出**：跑 `export`。导出测试的「Windows 实机自测」一步连的是这台机器 `runtime/release/windows.json` 里写的电脑（`{ "ssh": "用户@地址", "key": "私钥路径" }`，那台开 OpenSSH 服务、公钥放进 `administrators_authorized_keys`）；没配就跳过并提示；有 Windows 电脑就配上，每次导出都在上面跑，Windows 上过了再推，不靠推上去等 CI。没全过的回源码修、合回 `main`，再把修复补到锁定的提交上（在锁定提交上 `cherry-pick` 修复，`export --at <补好的提交>`），不换成更新的 `main`。逐文件审查只是兜底：脚本查得出的不靠它。

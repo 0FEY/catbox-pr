@@ -29,9 +29,17 @@ export function createPlatform({ devices, term, svc = null, handlers = [], files
   // 各台设备现在开着的响应（长连接也在里面）：移除一台时当场断掉，不等它自己断
   const openBy = new Map();
   const cut = (id, except) => { for (const r of openBy.get(id) || []) if (r !== except) r.destroy(); };
+  const originOk = (req, remote) => {
+    if (!req.headers.origin) return true;
+    try {
+      const o = new URL(req.headers.origin);
+      const wantProto = remote ? 'https:' : 'http:';
+      return o.protocol === wantProto && (o.host.toLowerCase() === String(req.headers.host || '').toLowerCase() || (!remote && LOCAL.test(o.host)));
+    } catch { return false; }
+  };
   const handler = remote => async (req, res) => {
-    // HEAD 照 GET 走：响应是在改之前按 HEAD 建的，Node 自己不发正文
-    if (req.method === 'HEAD') req.method = 'GET';
+    // HEAD 照 GET 走：保留 req.isHead 供大文件下载接口跳过正文读取
+    if (req.method === 'HEAD') { req.isHead = true; req.method = 'GET'; }
     let url;
     try { url = new URL(req.url || '/', 'http://127.0.0.1'); }
     catch { res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify({ error: '请求格式不正确' })); return; }
@@ -67,6 +75,8 @@ export function createPlatform({ devices, term, svc = null, handlers = [], files
       req.on('error', e => { if (!failed) { failed = true; reject(e); } });
     });
     try {
+      // 所有非 GET 请求一律先验 Origin，防止跨站伪造命中 /api/devices/* 等前置接口
+      if (req.method !== 'GET' && !originOk(req, remote)) return send(403, { error: '来源不对' });
       // 设备配对：配对地址换凭据（Cookie catbox_dev，一年）
       const pairing = remote && req.method === 'GET' ? /^\/p\/([0-9a-f]{18})$/.exec(url.pathname) : null;
       if (pairing) {
@@ -152,15 +162,6 @@ export function createPlatform({ devices, term, svc = null, handlers = [], files
         if (removed) cut(id, res);
         return;
       }
-      if (req.method !== 'GET' && req.headers.origin) {
-        let ok = false;
-        try {
-          const o = new URL(req.headers.origin);
-          const wantProto = remote ? 'https:' : 'http:';
-          ok = o.protocol === wantProto && (o.host.toLowerCase() === String(req.headers.host || '').toLowerCase() || (!remote && LOCAL.test(o.host)));
-        } catch { ok = false; }
-        if (!ok) return send(403, { error: '来源不对' });
-      }
       if (req.method === 'POST' && req.headers['x-catbox'] !== '1') return send(403, { error: '缺少本机请求标记' });
       // remote：从外网口（4502）来的，到这里已经是配对过的设备；权限跟本机一样，不再按它挡
       const ctx = { req, res, url, send, body, remote };
@@ -200,8 +201,15 @@ export function createPlatform({ devices, term, svc = null, handlers = [], files
   };
   const server = http.createServer(handler(false));
   const site = tls ? https.createServer(tls, handler(true)) : null;
-  // 手机传大文件要好几分钟：不按 Node 默认的五分钟掐断（只收请求头仍有时限）
+  // 手机传大文件要好几分钟：不按 Node 默认的五分钟掐断（只收请求头仍有时限）；
+  // keepAliveTimeout 拉长到 65 秒（Node 默认只有 5 秒，手机/Tailscale 稍歇几秒就会被服务端主动关连接，频繁重做 TLS 握手并触发误判离线）
   server.requestTimeout = 0;
-  if (site) site.requestTimeout = 0;
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 70000;
+  if (site) {
+    site.requestTimeout = 0;
+    site.keepAliveTimeout = 65000;
+    site.headersTimeout = 70000;
+  }
   return { server, site };
 }

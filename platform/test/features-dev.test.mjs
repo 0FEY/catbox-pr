@@ -422,10 +422,28 @@ test('导出那档只在 chat.json 的 tests 点了名的对话里显示，猫�
     assert.deepEqual(pub.tests.tiers.map(t => t.id), ['export'], '只接点了名、只在对话里显示的那档');
     assert.equal(pub.tests.tiers[0].runs[0].pass, 7);
     assert.equal(pub.tests.tiers[0].current, !!stamp, '测的就是整个仓库现在这份');
+    assert.equal(pub.tests.tiers[0].commitsSincePush, null, '没有推送记录时为 null');
     assert.equal((await dev.projectStatus('catbox.plain')).tests.tiers, undefined);
     const plan = await dev.tierPlan('export', 'catbox.pub');
+    assert.equal(plan.commitsSincePush, null);
     for (const w of ['不该带的文件', '私人词', '密钥扫描', '逐文件审查', '上线仓库历史']) assert.ok(plan.sections[0].items.some(i => i.name === w), w);
     assert.equal((await dev.tierRun('export', 7, 'catbox.pub')).steps[0].name, '密钥扫描');
+    // 独立临时仓库验证：写好 release/state.json 的 published.commit 后准确统计距上次推送新增提交数
+    const gitTop = path.join(top, 'repo'), gitSelf = path.join(gitTop, 'platform');
+    await mkdir(gitSelf, { recursive: true });
+    await mkdir(path.join(home, 'release'), { recursive: true });
+    const g = (...a) => execFileSync('git', ['-C', gitTop, '-c', 'commit.gpgsign=false', ...a], {
+      encoding: 'utf8',
+      env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' },
+      windowsHide: true,
+    }).trim();
+    g('init', '-q', '-b', 'main');
+    for (const n of ['1', '2', '3']) { await writeFile(path.join(gitSelf, 'f.txt'), n); g('add', '-A'); g('commit', '-qm', `c${n}`); }
+    const pushed = g('rev-parse', 'HEAD~2');
+    await writeFile(path.join(home, 'release', 'state.json'), JSON.stringify({ published: { at: 6, commit: pushed, repos: [] } }));
+    const dev2 = createDev({ home, selfDir: gitSelf, tree: { nodes: async () => nodes }, todoFile: path.join(top, 'todos.json') });
+    assert.equal((await dev2.projectStatus('catbox.pub')).tests.tiers[0].commitsSincePush, 2, '距上次推送新增 2 条提交');
+    assert.equal((await dev2.tierPlan('export', 'catbox.pub')).commitsSincePush, 2, '测些什么弹窗也带距上次推送新增提交数');
   } finally { await rm(top, { recursive: true, force: true }); }
 });
 

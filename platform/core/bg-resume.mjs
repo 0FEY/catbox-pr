@@ -18,18 +18,21 @@ export function resumeText(items) {
 }
 
 // file：记录放哪；gen()：现在的对话服务是哪一个（没起来回空）；waitingAll()：{ 对话编号: [{ kind, name, task }] }；send(id, text)：发进那段对话
-export function createBgResume({ file, gen, waitingAll, send, now = Date.now }) {
+// pendingWakes()（可选）：{ 对话编号: { at } }，检出后台任务已完成并写入记录但 Agent（如 agy acp）未自动续跑的对话，超时后自动发一句唤醒
+export function createBgResume({ file, gen, waitingAll, send, pendingWakes = null, busy = async () => false, wakeGraceMs = 15e3, now = Date.now }) {
   const read = async () => { try { return JSON.parse(await readFile(file, 'utf8').catch(() => 'null') || 'null'); } catch { return null; } };
   const save = j => writeJson(file, j);
   // 一圈没走完（打开对话可能要等一会儿）不再起下一圈
-  let busy = null;
-  const tick = () => (busy ||= step().finally(() => { busy = null; }));
+  let busyTick = null;
+  const tick = () => (busyTick ||= step().finally(() => { busyTick = null; }));
   async function step() {
     const g = await gen();
     if (!g) return [];
     const saved = await read(), sent = [];
     // owed：上一圈没发出去的，单独存着接着发，不耽误记新的
     const left = {}, owed = saved?.owed && now() - (saved.owedAt || 0) < MAX_AGE ? saved.owed : {};
+    const wakes = saved?.wakes && typeof saved.wakes === 'object' ? { ...saved.wakes } : {};
+    for (const [k, t] of Object.entries(wakes)) if (!t || now() - t >= MAX_AGE) delete wakes[k];
     const changed = !!saved?.gen && saved.gen !== g && now() - (saved.at || 0) < MAX_AGE;
     let owedAt = Object.keys(owed).length ? saved.owedAt : 0;
     if (changed || owedAt) {
@@ -39,7 +42,7 @@ export function createBgResume({ file, gen, waitingAll, send, now = Date.now }) 
         left[id] = items;
       }
       // 先记下「这个对话服务已经处理过、还欠哪几段」，每发成一段划掉一段：半路出错、主服务被重启，都不会从头再发一遍
-      const note = () => save({ gen: g, at: now(), chats: {}, ...(Object.keys(left).length ? { owed: left, owedAt } : {}) });
+      const note = () => save({ gen: g, at: now(), chats: {}, ...(Object.keys(left).length ? { owed: left, owedAt } : {}), ...(Object.keys(wakes).length ? { wakes } : {}) });
       await note();
       for (const [id, items] of Object.entries({ ...left })) {
         if (!(await send(id, resumeText(items)).catch(() => false))) continue;
@@ -47,12 +50,25 @@ export function createBgResume({ file, gen, waitingAll, send, now = Date.now }) 
         await note();
       }
     }
+    if (pendingWakes) {
+      const pw = await pendingWakes().catch(() => ({}));
+      const tNow = now();
+      for (const [id, info] of Object.entries(pw || {})) {
+        const at = Number(info?.at) || 0;
+        if (!at || tNow - at < wakeGraceMs || tNow - at >= MAX_AGE) continue;
+        if (wakes[id] === at) continue;
+        if (await busy(id).catch(() => true)) continue;
+        if (!(await send(id, '后台任务已完成，结果已送达，请查看并继续处理。').catch(() => false))) continue;
+        wakes[id] = at;
+        sent.push(id);
+      }
+    }
     const chats = {};
     for (const [id, items] of Object.entries(await waitingAll())) {
       const keep = (items || []).filter(it => KINDS.has(it.kind));
       if (keep.length) chats[id] = keep;
     }
-    await save({ gen: g, at: now(), chats, ...(Object.keys(left).length ? { owed: left, owedAt } : {}) });
+    await save({ gen: g, at: now(), chats, ...(Object.keys(left).length ? { owed: left, owedAt } : {}), ...(Object.keys(wakes).length ? { wakes } : {}) });
     return sent;
   }
   return { tick };

@@ -13,6 +13,7 @@ import { foreign } from '../lib/own-port.mjs';
 import { homeTag } from '../lib/home-tag.mjs';
 import { createTree } from '../core/tree.mjs';
 import { agentEnv } from '../lib/agent/proc.mjs';
+import { findCommand } from '../lib/os.mjs';
 
 const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const temp = () => mkdtemp(path.join(tmpdir(), 'catbox-staging-'));
@@ -72,9 +73,11 @@ test('假 Agent 只在试用版里用；试用版里的对话到正式版拿手�
   assert.notEqual(first({ CATBOX_FAKE_BIN: '/fake' }), '/fake', '正式版设了也不认');
   assert.equal(agentEnv({ CATBOX_STAGING: '1' }).CATBOX_LOCK_API, 'http://127.0.0.1:4500');
   assert.equal(agentEnv({}).CATBOX_LOCK_API, undefined);
+  const fake = path.join(plat, 'bin', 'fake-agent');
+  assert.equal(path.dirname(findCommand('claude', agentEnv({ ...process.env, CATBOX_STAGING: '1', CATBOX_FAKE_BIN: fake }))), fake, '这个系统上找到的是假的，不会落到真 Agent 花额度');
 });
 
-test('起一套：示例各种情形都在、全在临时目录；复制进来的不带 .local、软链和下级，原件没动；停了删干净', { skip: WIN ? '假 Agent 是给 Mac / Linux 的 shell 脚本' : false }, async () => {
+test('起一套：示例各种情形都在、全在临时目录；复制进来的不带 .local、软链和下级，原件没动；停了删干净', { skip: WIN ? '要建软链，Windows 上默认没有权限' : false }, async () => {
   const top = await temp(), real = path.join(top, 'real');
   for (const d of ['.catbox', '.local', 'kid/.catbox']) await mkdir(path.join(real, d), { recursive: true });
   await writeFile(path.join(real, '.catbox', 'chat.json'), '{"id":"real","name":"真的"}'); await writeFile(path.join(real, 'kid', '.catbox', 'chat.json'), '{"id":"kid"}');

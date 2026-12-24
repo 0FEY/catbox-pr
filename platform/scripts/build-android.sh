@@ -34,7 +34,6 @@ if [[ "$mode" == --staging ]]; then
 fi
 
 out="$run/CatBox.apk"
-[[ "$mode" == "--staging" ]] && out="$tmp/CatBox-test.apk"
 [[ "$mode" == "--apk-only" ]] && out="${2:?--apk-only 后面写 apk 放哪}"
 
 # 正式包源码指纹没变且本地已有现成 APK 时直接复用（不重复打包、不平白涨 versionCode）；加 --force 才强行重打
@@ -55,6 +54,7 @@ fi
 
 if [[ "$reuse_ok" == "0" ]]; then
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+[[ "$mode" == "--staging" ]] && out="$tmp/CatBox-test.apk"
 cp -R "$src/res" "$tmp/res"; mkdir -p "$tmp/res/drawable-nodpi"
 [[ "$mode" != --staging ]] || sed -i '' 's#<string name="app">[^<]*</string>#<string name="app">猫窝测试</string>#' "$tmp/res/values/strings.xml"
 swift "$here/icon.swift" "$repo/web/logo.svg" "$tmp/res/drawable-nodpi/icon_front.png" 432 inset=0.63
@@ -102,7 +102,6 @@ elif [[ -z "$ks_pass" ]]; then
   exit 1
 fi
 out="$run/CatBox.apk"
-[[ "$mode" == "--staging" ]] && out="$tmp/CatBox-test.apk"
 [[ "$mode" == "--apk-only" ]] && out="${2:?--apk-only 后面写 apk 放哪}"
 rm -f "$out" "${out}.idsig"
 CATBOX_KS_PASS="$ks_pass" "$bt/apksigner" sign --ks "$ks" --ks-pass env:CATBOX_KS_PASS --key-pass env:CATBOX_KS_PASS --out "$out" "$tmp/aligned.apk"

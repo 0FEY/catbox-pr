@@ -1051,12 +1051,12 @@ function syncWorking(p) {
     if (!runTick) runTick = setInterval(show, 1000);
   } else if (p !== 'ask') { runSince = 0; runBase = 0; stopping = false; clearInterval(runTick); runTick = 0; }
 }
-// 后台在等的（正在跑的测试、挂着的后台命令、Monitor、子 Agent、定好的回来时间、跨对话派出去还没回话的）：输入框上面一行写出来。
+// 输入框上方显示本对话的测试、后台命令、Monitor、子 Agent、定时回来和资源排队。
 // 打开时、切回这段对话时、重连时、测试状态变动时和每一轮干完时取一次；还有在等的，隔 10 秒再看一眼，等完了这一行自己收掉。
 // 一轮刚干完时后台任务可能还没记上：没看到在等的，过一会儿再看两眼（BG_RETRY）
 var bgTimer = 0, bgPhase = null, bgSeq = 0;
 // 测试可以先在页面上放 window.CATBOX_BG_RETRY 把间隔调短
-var BG_NAME = { wake: '定时回来', relay: '等回话', lock: '等资源' }, BG_RETRY = Array.isArray(window.CATBOX_BG_RETRY) ? window.CATBOX_BG_RETRY : [2000, 6000];
+var BG_NAME = { wake: '定时回来', lock: '等资源' }, BG_RETRY = Array.isArray(window.CATBOX_BG_RETRY) ? window.CATBOX_BG_RETRY : [2000, 6000];
 // 在外壳里开一个盖住整个 App 的弹窗装这个页面；单独打开时开新标签
 function openPopupPage(title, url) {
   if (window.parent && window.parent !== window) window.parent.postMessage({ catbox: 'popup', title, url }, '*');
@@ -1102,8 +1102,8 @@ async function loadWaiting(retry = []) {
         box.append(one);
         return;
       }
-      // 能点开的：等回话的、等资源的直接跳到那段对话（等资源的跳到占着它的那段），其余打开运行详情弹窗并定位到这一项
-      const go = (it.kind === 'relay' || it.kind === 'lock') && it.chat
+      // 资源排队可跳到占用资源的对话，其余打开对应的运行详情。
+      const go = it.kind === 'lock' && it.chat
         ? e => { e.stopPropagation(); window.parent?.postMessage({ catbox: 'go', id: it.chat }, '*'); }
         : e => { e.stopPropagation(); openRunDetail(idx); };
       const one = el('button', 'bgitem link');
@@ -1115,7 +1115,7 @@ async function loadWaiting(retry = []) {
         const tag = el('b', '', kind);
         one.append(tag);
       }
-      const rawWhat = it.kind === 'relay' ? it.name : it.kind === 'lock' ? [it.name, it.task].filter(Boolean).join(' · ') : it.task;
+      const rawWhat = it.kind === 'lock' ? [it.name, it.task].filter(Boolean).join(' · ') : it.task;
       const what = it.kind === 'test' && rawWhat && window.catboxT
         ? rawWhat.split('、').map(s => window.catboxT(s)).join(document.documentElement.lang === 'en' ? ', ' : '、')
         : rawWhat;
@@ -1292,7 +1292,8 @@ async function join(extra = {}) {
     es.close();
     if (stream === es) stream = null;
     if (!hidden()) {
-      if (phase === 'run' || phase === 'ask') veilSoon(600);
+      // 已经有消息在屏上时不盖转圈遮罩，静默重连避免手机网络瞬时抖动造成频繁闪烁断连感
+      if (!items.length) { if (phase === 'run' || phase === 'ask') veilSoon(600); }
       scheduleJoin(1500, { quiet: joined > 0 });
     }
   };
@@ -2394,8 +2395,9 @@ function voiceBusy(on) { if (recBusy) recBusy.hidden = !on; setPhase(phase); }
 function androidListen() {
   try {
     const b = window.CatboxAndroid || window.parent?.CatboxAndroid;
+    const key = window.__catboxKey || window.parent?.__catboxKey || window.top?.__catboxKey || '';
     if (typeof b?.callSync === 'function') {
-      const r = JSON.parse(b.callSync('speech.listen', '{}', '') || 'null');
+      const r = JSON.parse(b.callSync('speech.listen', '{}', key) || 'null');
       if (r?.ok) return true;
     }
   } catch { /* 非安卓壳 */ }

@@ -20,7 +20,7 @@ func chance(_ p: Double) -> Bool { Double.random(in: 0...1, using: &rng) < p }
 // MARK: - 参数
 
 struct Opts {
-  var dry = false, force = false
+  var dry = false, force = false, fast = false
   var w: Double = 0, h: Double = 0
   var pos: [String] = []
   var flags: Set<String> = []
@@ -32,6 +32,7 @@ func parse(_ args: [String]) -> Opts {
     switch a {
     case "--dry": o.dry = true
     case "--force": o.force = true
+    case "--fast": o.fast = true
     case "--w": i += 1; o.w = Double(args[i]) ?? 0
     case "--h": i += 1; o.h = Double(args[i]) ?? 0
     case "--box": i += 1; let p = args[i].split(separator: "x").compactMap { Double($0) }; if p.count == 2 { o.w = p[0]; o.h = p[1] }
@@ -48,6 +49,7 @@ func parse(_ args: [String]) -> Opts {
 let src = CGEventSource(stateID: .hidSystemState)
 var plan: [[String: Any]] = []
 var dry = false
+var fast = false
 var clock = 0.0   // --dry 时累计的毫秒
 
 func wait(_ ms: Double) {
@@ -135,6 +137,12 @@ func segment(from: CGPoint, to: CGPoint, ms: Double, drag: Bool) {
 // 走到目标：人不是一笔到位，而是先一大步甩到附近（多半差一点、有时冲过头，偏差跟距离成正比），
 // 再看着光标小步修正一两三下，越修越近，进了按钮才停；落点在框里按正态随机偏，不总在正中
 func travel(to target: CGPoint, w: Double, h: Double, drag: Bool = false) -> CGPoint {
+  if fast {
+    let type: CGEventType = drag ? .leftMouseDragged : .mouseMoved
+    post(CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: target, mouseButton: .left), drag ? "drag" : "move", target)
+    cursor = target
+    return target
+  }
   var end = target
   if w > 0 && h > 0 {
     end.x += max(-w * 0.35, min(w * 0.35, gauss(0, w / 7)))
@@ -192,16 +200,16 @@ func travel(to target: CGPoint, w: Double, h: Double, drag: Bool = false) -> CGP
 func click(at p: CGPoint, right: Bool, double: Bool) {
   let down: CGEventType = right ? .rightMouseDown : .leftMouseDown, up: CGEventType = right ? .rightMouseUp : .leftMouseUp
   let button: CGMouseButton = right ? .right : .left
-  wait(lognormal(median: 140, sigma: 0.45))   // 移到了，看一眼再按
+  if !fast { wait(lognormal(median: 140, sigma: 0.45)) }   // 移到了，看一眼再按
   for n in 1...(double ? 2 : 1) {
     let d = CGEvent(mouseEventSource: src, mouseType: down, mouseCursorPosition: p, mouseButton: button)
     d?.setIntegerValueField(.mouseEventClickState, value: Int64(n))
     post(d, right ? "rdown" : "down", p)
-    wait(lognormal(median: 85, sigma: 0.3))
+    wait(fast ? 15 : lognormal(median: 85, sigma: 0.3))
     let u = CGEvent(mouseEventSource: src, mouseType: up, mouseCursorPosition: p, mouseButton: button)
     u?.setIntegerValueField(.mouseEventClickState, value: Int64(n))
     post(u, right ? "rup" : "up", p)
-    if double && n == 1 { wait(uniform(90, 170)) }
+    if double && n == 1 { wait(fast ? 30 : uniform(90, 170)) }
   }
 }
 
@@ -227,15 +235,15 @@ func press(_ code: CGKeyCode, mods: [String]) {
   for (name, k, f) in modKeys where mods.contains(name) {
     flags.insert(f)
     let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: true); e?.flags = flags
-    post(e, "\(name)↓"); wait(lognormal(median: 55, sigma: 0.35))
+    post(e, "\(name)↓"); wait(fast ? 10 : lognormal(median: 55, sigma: 0.35))
   }
   let d = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true); d?.flags = flags
   post(d, "key↓\(code)")
-  wait(lognormal(median: 75, sigma: 0.3))
+  wait(fast ? 12 : lognormal(median: 75, sigma: 0.3))
   let u = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false); u?.flags = flags
   post(u, "key↑\(code)")
   for (name, k, f) in modKeys.reversed() where mods.contains(name) {
-    wait(lognormal(median: 45, sigma: 0.35))
+    wait(fast ? 10 : lognormal(median: 45, sigma: 0.35))
     flags.remove(f)
     let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: false); e?.flags = flags
     post(e, "\(name)↑")
@@ -250,11 +258,15 @@ func typeText(_ text: String) {
   var prev: Character = " "
   for c in text {
     let (k, shift) = keyCodes[c]!
-    // 按键间隔：多数一百多毫秒，偶尔停一下想想；空格、标点后面稍慢
-    var gap = lognormal(median: 125, sigma: 0.38)
-    if prev == " " || ",.;:!?".contains(prev) { gap += uniform(20, 160) }
-    if chance(0.04) { gap += uniform(300, 900) }
-    wait(gap)
+    if fast {
+      wait(12)
+    } else {
+      // 按键间隔：多数一百多毫秒，偶尔停一下想想；空格、标点后面稍慢
+      var gap = lognormal(median: 125, sigma: 0.38)
+      if prev == " " || ",.;:!?".contains(prev) { gap += uniform(20, 160) }
+      if chance(0.04) { gap += uniform(300, 900) }
+      wait(gap)
+    }
     press(k, mods: shift ? ["shift"] : [])
     prev = c
   }
@@ -272,9 +284,9 @@ func paste(_ text: String) {
     }
     pb.clearContents(); pb.setString(text, forType: .string)
   }
-  wait(lognormal(median: 180, sigma: 0.4))
+  wait(fast ? 20 : lognormal(median: 180, sigma: 0.4))
   press(9, mods: ["cmd"])
-  wait(450)
+  wait(fast ? 120 : 450)
   if !dry {
     pb.clearContents()
     let items = saved.map { d -> NSPasteboardItem in let it = NSPasteboardItem(); for (t, v) in d { it.setData(v, forType: t) }; return it }
@@ -316,13 +328,14 @@ let usage = """
   human key enter|tab|esc|backspace|up|…|a [--cmd] [--shift] [--alt] [--ctrl]
   human scroll DY [--at X Y]               往下滚 DY 点（负数往上）
   human pause LO HI                        随机停 LO–HI 毫秒
-通用：--dry 只打印计划的轨迹和时间不真动；--force 不检查鼠标是否被人动过
+通用：--fast 快速直达（普通桌面/非风控界面用，跳过拟人轨迹与慢停顿）；--dry 只打印计划的轨迹和时间不真动；--force 不检查鼠标是否被人动过
 """
 
 let args = Array(CommandLine.arguments.dropFirst())
 guard let cmd = args.first else { print(usage); exit(0) }
 let o = parse(Array(args.dropFirst()))
 dry = o.dry
+fast = o.fast
 cursor = dry ? (o.pos.count >= 2 && cmd == "drag" ? CGPoint(x: Double(o.pos[0]) ?? 0, y: Double(o.pos[1]) ?? 0) : CGPoint(x: 100, y: 100)) : mouseNow()
 func num(_ i: Int) -> Double { guard i < o.pos.count, let v = Double(o.pos[i]) else { print(usage); exit(2) }; return v }
 

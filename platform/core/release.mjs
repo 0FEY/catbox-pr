@@ -4,6 +4,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { readLive } from './test-plan.mjs';
+import { findManifests } from '../bin/export-oss.mjs';
 
 const run = (cmd, args, { cwd, timeout = 20000 } = {}) => new Promise(resolve => {
   execFile(cmd, args, { cwd, timeout, windowsHide: true, maxBuffer: 16 << 20 }, (err, out) => resolve(err ? null : String(out).trim()));
@@ -91,22 +92,60 @@ export async function remoteRepo(dir, slug, { gh = true } = {}) {
   out.version = latestVersion(tags);
   out.tags = [...new Set(tags)];
   if (gh && slug) {
-    const view = await run('gh', ['repo', 'view', slug, '--json', 'visibility,pushedAt,stargazerCount,forkCount']);
+    const [view, rel, openRaw, runsRaw] = await Promise.all([
+      run('gh', ['repo', 'view', slug, '--json', 'visibility,pushedAt,stargazerCount,forkCount']),
+      run('gh', ['release', 'view', '-R', slug, '--json', 'tagName,publishedAt,assets,url']),
+      run('gh', ['api', `repos/${slug}/issues?state=open&per_page=30`]),
+      run('gh', ['api', `repos/${slug}/actions/runs?per_page=5`]),
+    ]);
     const info = view ? readJsonText(view) : null;
     if (info) Object.assign(out, { visibility: String(info.visibility || '').toLowerCase(), pushedAt: info.pushedAt || '', stars: info.stargazerCount || 0, forks: info.forkCount || 0 });
-    const rel = await run('gh', ['release', 'view', '-R', slug, '--json', 'tagName,publishedAt,assets,url']);
     const r = rel ? readJsonText(rel) : null;
     if (r) out.release = { tag: r.tagName, at: r.publishedAt, url: r.url, assets: (r.assets || []).map(a => a.name) };
+    const open = openRaw ? readJsonText(openRaw) : null;
+    if (Array.isArray(open)) {
+      const pick = x => ({ number: x.number, title: x.title || '', url: x.html_url || '', user: x.user?.login || '', at: x.created_at || '' });
+      out.issues = open.filter(x => !x.pull_request).map(pick);
+      out.prs = open.filter(x => !!x.pull_request).map(pick);
+    }
+    const runs = runsRaw ? readJsonText(runsRaw)?.workflow_runs : null;
+    if (Array.isArray(runs) && runs.length) {
+      const pickRun = x => ({ name: x.name || 'CI', status: x.status || '', conclusion: x.conclusion || '', url: x.html_url || '', branch: x.head_branch || '', event: x.event || '', at: x.updated_at || x.created_at || '' });
+      out.ci = pickRun(runs[0]);
+      const mainPush = runs.find(x => x.event === 'push');
+      if (mainPush && mainPush.id !== runs[0].id) out.mainCi = pickRun(mainPush);
+    }
   }
   return out;
 }
 const readJsonText = s => { try { return JSON.parse(s); } catch { return null; } };
 
+// 汇总各仓库的 GitHub 需关注项（Action items）：CI 失败、CI 待批、未关 Issue、未合 PR
+export function collectActions(repos) {
+  const out = [];
+  for (const r of repos || []) {
+    const R = r.remote || {};
+    if (R.ci?.conclusion === 'failure') out.push({ kind: 'ci_fail', repo: r.name, title: R.ci.name || 'CI', url: R.ci.url || '', at: R.ci.at || '' });
+    else if (R.ci?.conclusion === 'action_required') out.push({ kind: 'ci_approve', repo: r.name, title: R.ci.name || 'CI', url: R.ci.url || '', at: R.ci.at || '' });
+    if (R.mainCi?.conclusion === 'failure' && R.mainCi.url !== R.ci?.url) {
+      out.push({ kind: 'ci_fail', repo: r.name, title: `${R.mainCi.name || 'CI'} (main)`, url: R.mainCi.url || '', at: R.mainCi.at || '' });
+    }
+    for (const x of R.issues || []) out.push({ kind: 'issue', repo: r.name, number: x.number, title: x.title, user: x.user, url: x.url, at: x.at });
+    for (const x of R.prs || []) out.push({ kind: 'pr', repo: r.name, number: x.number, title: x.title, user: x.user, url: x.url, at: x.at });
+  }
+  return out;
+}
+
 // 全部：repos 是仓库名，clones 是导出克隆的上级目录（runtime/oss），root 是私有总仓库（算导出后 main 又多了几个提交）
 // 工作树（.worktrees/<名>）里跑的也找主目录下的导出克隆
 export const mainOf = root => (path.basename(path.dirname(root)) === '.worktrees' ? path.dirname(path.dirname(root)) : root);
-export async function releaseStatus({ root, home, repos, clones = path.join(mainOf(root), 'runtime', 'oss'), gh = true, alive = () => true }) {
+export async function releaseStatus({ root, home, repos, clones = path.join(mainOf(root), 'runtime', 'oss'), gh = true, alive = () => true, manifests }) {
   const state = readJson(path.join(home, 'release', 'state.json'), {});
+  let manifestList = manifests;
+  if (!manifestList) {
+    try { manifestList = findManifests(root); } catch { manifestList = []; }
+  }
+  const byRepo = new Map((manifestList || []).map(m => [m.repo, m]));
   const list = await Promise.all(repos.map(async name => {
     const local = await localRepo(path.join(clones, name));
     const remote = local.exists ? await remoteRepo(local.dir, local.slug, { gh }) : { reachable: false };
@@ -120,7 +159,14 @@ export async function releaseStatus({ root, home, repos, clones = path.join(main
     }
     // 这个仓库有要发的改动才有下一版，按它自己的标签加 0.0.1
     const next = state.pending?.[name]?.version || (sync === 'pending' || sync === 'ahead' ? nextVersion(remote.reachable ? remote.tags : [local.version]) : '');
-    return { name, local, remote, sync, next };
+    // 这个仓库的线上版本落后本地私有主分支多少个涉及它导出源的提交
+    const m = byRepo.get(name);
+    const from = state.releases?.[name]?.commit || '';
+    const since = !from && remote.pushedAt ? remote.pushedAt : '';
+    const behindMain = m?.include?.length && (from || since)
+      ? noteSources({ root, include: m.include, from, since, to: 'main' }).length
+      : null;
+    return { name, local, remote, sync, next, behindMain };
   }));
   const runs = readJson(path.join(home, 'export-tests.json'), { runs: [] }).runs || [];
   const last = runs[0] ? { at: runs[0].at, ok: !!runs[0].ok, failed: runs[0].failed || [], partial: !!runs[0].partial, commit: runs[0].commit || '' } : null;
@@ -130,11 +176,17 @@ export async function releaseStatus({ root, home, repos, clones = path.join(main
     const [subject, ahead] = await Promise.all([git(root, 'log', '-1', '--format=%s', state.commit), git(root, 'rev-list', '--count', `${state.commit}..main`)]);
     frozen = { commit: state.commit, at: state.at || 0, ok: state.ok ?? null, subject: subject || '', mainAhead: Number(ahead) || 0 };
   }
+  let published = state.published || null;
+  if (published?.commit) {
+    const pubAhead = await git(root, 'rev-list', '--count', `${published.commit}..main`);
+    published = { ...published, mainAhead: Number(pubAhead) || 0 };
+  }
   return {
     at: Date.now(),
     repos: list,
+    actions: collectActions(list),
     export: { live: live ? { doing: live.doing || [], since: live.at || 0, steps: live.steps || [] } : null, last, frozen },
-    published: state.published || null,
+    published,
   };
 }
 

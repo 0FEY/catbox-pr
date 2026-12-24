@@ -42,7 +42,7 @@ export function createRecycle({ home = '', dir = path.join(home, 'archived'), tr
   async function put(id) {
     const n = (await tree.nodes()).find(x => x.id === id);
     if (!n) throw new Error('没有这段对话');
-    // 隐藏模式对话：不进归档回收站、不留索引记录，立刻彻底删除目录、会话、标记与本机上传/交接/定时残留
+    // 无痕模式对话：不进归档回收站、不留索引记录，立刻彻底删除目录、会话、标记与本机上传/交接/定时残留
     if (n.hidden) {
       const res = await tree.remove(id, { purge: true });
       await talks.forget(res.ids);

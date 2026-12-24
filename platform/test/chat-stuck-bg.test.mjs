@@ -35,13 +35,23 @@ test('agyScanner：收到 NotificationTimeoutSeconds 的 is still running 提醒
   }));
   assert.equal(sc.background({ now: t0 + 601000, startedAt: t0 - 1000 }).jobs.length, 1, 'is still running 提醒绝不误删后台任务');
 
-  // 真正结束后才删掉
+  // 真正结束后才删掉，并记录 unhandledWake 供 agy acp 掉唤醒时兜底
   sc.feed(JSON.stringify({
     type: 'SYSTEM_MESSAGE',
     created_at: new Date(t0 + 900000).toISOString(),
     content: `[Message] sender=${conv}/task-1 content=Task id "${conv}/task-1" finished with result: Command exited with code 0.`,
   }));
-  assert.equal(sc.background({ now: t0 + 901000, startedAt: t0 - 1000 }).jobs.length, 0, 'finished 后正确清理');
+  const afterDone = sc.background({ now: t0 + 901000, startedAt: t0 - 1000 });
+  assert.equal(afterDone.jobs.length, 0, 'finished 后正确清理');
+  assert.equal(afterDone.unhandledWake?.at, t0 + 900000, 'finished 后记下未处理的后台唤醒时间戳');
+
+  // 模型一旦接着回复，unhandledWake 立刻清空
+  sc.feed(JSON.stringify({
+    type: 'PLANNER_RESPONSE',
+    created_at: new Date(t0 + 902000).toISOString(),
+    content: '继续处理',
+  }));
+  assert.equal(sc.background({ now: t0 + 903000, startedAt: t0 - 1000 }).unhandledWake, null, '回复后清空 unhandledWake');
 });
 
 test('cluster 进程树兜底：Agent 根进程下运行 >= 5s 的非 MCP 子进程自动识别为后台命令，不误报 MCP', async () => {

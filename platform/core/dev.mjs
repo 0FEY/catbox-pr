@@ -1229,6 +1229,21 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
     const last = history.filter(doneTesting).reduce((latest, r) => Math.max(latest, finishTime(r)), 0);
     return last ? commits.filter(at => at > last).length : null;
   };
+  async function commitsSinceExportPush() {
+    const state = await readJson(path.join(home, 'release', 'state.json'), null);
+    const pub = state?.published;
+    if (!pub) return null;
+    const repo = await repoRoot();
+    if (pub.commit) {
+      const count = (await run('git', ['-C', repo, 'rev-list', '--count', `${pub.commit}..HEAD`])).trim();
+      if (/^\d+$/.test(count)) return Number(count);
+    }
+    if (Number.isFinite(pub.at)) {
+      const commits = await readCommitTimes(repo);
+      return commits.filter(at => at > pub.at).length;
+    }
+    return null;
+  }
 
   async function pushTrees(ref) {
     const rev = async cwd => {
@@ -1313,7 +1328,11 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
       const last = t.manual && full ? slim(full) : runs[0] || null;
       // 正在测什么：审核、模拟记在跑着的那次里，提交、推送记在 tests-live.json
       const going = all[0]?.running ? { at: all[0].at, doing: all[0].doing || [], ...(all[0].stopWhen ? { stopWhen: all[0].stopWhen } : {}) } : live[t.id] ? { at: live[t.id].at, doing: live[t.id].doing } : null;
-      const commitStats = t.manual && commits ? { commitsSinceTest: commitsSinceTest(commits, scopedRuns) } : {};
+      const commitStats = t.manual && commits
+        ? { commitsSinceTest: commitsSinceTest(commits, scopedRuns) }
+        : t.id === 'export'
+          ? { commitsSincePush: await commitsSinceExportPush() }
+          : {};
       out.push({ id: t.id, name: t.name, command: t.command, last, runs, current: !!(full?.stamp && full.stamp === (t.scoped ? rootStampCache : stampCache).stamp), ...commitStats, ...(going ? { live: going } : {}) });
     }
     return out;
@@ -1326,7 +1345,7 @@ export function createDev({ home, dataDir = home, selfDir, catboxDir = selfDir, 
     const testFiles = async dir => (await readdir(dir).catch(() => [])).filter(f => f.endsWith('.test.mjs')).sort();
     if (tierId === 'export') {
       const t = TEST_TIERS.find(x => x.id === tierId);
-      return { tier: { id: t.id, name: t.name, command: t.command }, sections: [{ title: '各项检查', note: '审的是导出到本机的那一份，只看会发出去的文件', items: EXPORT_REVIEW.map(c => ({ name: c.name, note: c.desc })) }] };
+      return { tier: { id: t.id, name: t.name, command: t.command }, commitsSincePush: await commitsSinceExportPush(), sections: [{ title: '各项检查', note: '审的是导出到本机的那一份，只看会发出去的文件', items: EXPORT_REVIEW.map(c => ({ name: c.name, note: c.desc })) }] };
     }
     if (id && id !== 'catbox') {
       const spec = await resolveTestSpec(id);

@@ -1,4 +1,4 @@
-// 左栏两种忙各在各的地方：前台在干活（run）底色流光；后台有活（正在跑的测试、后台命令、等回话……）名字一直是黄色、只轻轻起伏；收起时下级在忙只动父对话的个数胶囊
+// 左栏区分前台响应与本对话后台任务。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -13,11 +13,66 @@ const plat = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const browser = await openBrowser();
 test.after(() => browser?.close());
 
-test('busyInBackground：后台命令、正在跑的测试、等回话的都算后台忙；不回传的派发不算', () => {
+test('busyInBackground：后台命令和正在跑的测试算后台忙', () => {
   const nodes = [{ id: 'a', kind: 'talk', parent: '' }, { id: 'j', kind: 'job', parent: 'a', name: '后台命令', task: '打包', phase: 'run' }];
-  const relays = [{ from: 'b', to: 'x', callback: true, status: 'run' }, { from: 'c', to: 'x', callback: false, status: 'run' }, { from: 'd', to: 'x', callback: true, status: 'done' }];
   const live = { commit: { pid: 1, doing: ['核心那批'], chat: 'e' } };
-  assert.deepEqual([...busyInBackground(nodes, relays, live)].sort(), ['a', 'b', 'e']);
+  assert.deepEqual([...busyInBackground(nodes, live)].sort(), ['a', 'e']);
+});
+
+test('跨对话派发：接收方执行，发起方的后台列表、左栏和运行详情保持空闲', async () => {
+  const top = await mkdtemp(path.join(tmpdir(), 'catbox-dispatch-idle-'));
+  const home = path.join(top, 'home');
+  const sender = path.join(top, 'sender');
+  const target = path.join(top, 'target');
+  for (const [id, dir] of [['sender', sender], ['target', target]]) {
+    await mkdir(path.join(dir, '.catbox'), { recursive: true });
+    await writeFile(path.join(dir, '.catbox', 'chat.json'), JSON.stringify({ id, name: id }));
+  }
+  await mkdir(path.join(home, 'run'), { recursive: true });
+  await writeFile(path.join(home, 'roots.json'), JSON.stringify([{ id: 'sender', dir: sender }, { id: 'target', dir: target }]));
+  await writeFile(path.join(home, 'run', 'term.json'), JSON.stringify({ port: 4501, token: 'fixture' }));
+  let started = false;
+  const box = createCatbox({
+    home, selfDir: plat, catboxDir: path.join(top, 'nest'), templatesDir: path.join(top, 'templates'),
+    agentOptions: { models: async () => ({}) },
+    clusterOptions: { ps: async () => '' },
+    fetchImpl: async url => {
+      const { pathname } = new URL(url);
+      if (pathname === '/api/open') return Response.json({ kind: 'chat' });
+      if (pathname === '/api/agent/send') {
+        started = true;
+        return Response.json({});
+      }
+      if (pathname === '/api/sessions') return Response.json({ sessions: [{ id: 'target', phase: started ? 'run' : 'idle' }] });
+      return Response.json({ items: [] });
+    },
+  });
+  await new Promise(resolve => box.server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${box.server.address().port}`;
+  const get = route => fetch(base + route).then(r => r.json());
+  try {
+    const dispatch = await fetch(base + '/api/chat/send', {
+      method: 'POST',
+      headers: { 'X-Catbox': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: 'sender', to: 'target', text: '核对文件' }),
+    }).then(r => r.json());
+    assert.equal(dispatch.started, true);
+    assert.equal(dispatch.callback, true);
+    assert.equal(box.relay.relays()[0]?.status, 'run');
+    const [tree, cluster, waiting, detail] = await Promise.all([
+      get('/api/tree'), get('/api/cluster?talks=1'),
+      get('/api/chat/waiting?id=sender'), get('/api/chat/waiting/detail?id=sender'),
+    ]);
+    assert.equal(tree.nodes.find(n => n.id === 'sender')?.bg, undefined);
+    assert.equal(cluster.nodes.some(n => n.id === 'sender'), false);
+    assert.equal(cluster.nodes.find(n => n.id === 'target')?.busy, 'run');
+    assert.deepEqual(waiting.items, []);
+    assert.deepEqual(detail.items, []);
+  } finally {
+    box.server.closeAllConnections?.();
+    await new Promise(resolve => box.server.close(resolve));
+    await rm(top, { recursive: true, force: true });
+  }
 });
 
 test('后台忙：读进程表失败（机器忙）时，正在跑的测试照样算后台忙', async () => {

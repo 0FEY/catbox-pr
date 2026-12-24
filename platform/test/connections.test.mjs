@@ -17,13 +17,14 @@ test('connections 声明：字符串和对象两种写法合并，未知的丢�
   assert.ok(GOOGLE_SCOPES.health.urls.every(u => u.endsWith('.readonly')));
 });
 
-async function setup({ nodes, manifests = {}, tokens = null, legacy = null, platformUses, dataDir = '' } = {}) {
+async function setup({ nodes, manifests = {}, tokens = null, legacy = null, platformUses, dataDir = '', gmailFetch } = {}) {
   const home = await mkdtemp(path.join(tmpdir(), 'conn-'));
   const calls = [];
   const fakeFetch = async (url, init = {}) => {
     calls.push({ url: String(url), init });
     if (String(url).startsWith('https://oauth2.googleapis.com/token')) return new Response(JSON.stringify({ access_token: 'fresh-token', expires_in: 3600 }), { status: 200 });
     if (String(url).startsWith('https://oauth2.googleapis.com/revoke')) return new Response('', { status: 200 });
+    if (gmailFetch && new URL(url).hostname === 'gmail.googleapis.com') return gmailFetch(new URL(url), init);
     return new Response('{}', { status: 404 });
   };
   if (tokens) { await mkdir(path.join(home, 'connections', 'google'), { recursive: true }); await writeFile(path.join(home, 'connections', 'google', 'client.json'), JSON.stringify({ installed: { client_id: 'cid', client_secret: 's' } })); await writeFile(path.join(home, 'connections', 'google', 'tokens.json'), JSON.stringify(tokens)); }
@@ -63,6 +64,60 @@ test('谁在用：平台自己 + 各对话所用模板；没人用的已连接�
 test('有人要却没授权：那一行未连接、有使用方', async () => {
   const { c, cleanup } = await setup({ nodes: [{ id: 'media', name: 'm', template: 'media' }], manifests: { 'template:media': { config: { connections: ['google:youtube'] } } }, tokens: [{ refresh_token: 'r1', scope: DRIVE }] });
   try { const yt = (await c.list()).find(x => x.id === 'google:youtube'); assert.equal(yt.connected, false); assert.equal(yt.users.length, 1); } finally { await cleanup(); }
+});
+
+test('Gmail 独立授权并核对账户，分页时保留未读筛选，标已读只移除 UNREAD', async () => {
+  const scope = GOOGLE_SCOPES.gmail.urls[0];
+  const account = 'owner@example.com';
+  const { c, calls, cleanup } = await setup({
+    platformUses: [{ id: 'google', scopes: ['drive', 'health', 'gmail'] }],
+    tokens: [{ refresh_token: 'g', scope }],
+    gmailFetch: (url) => {
+      if (url.pathname.endsWith('/profile')) return Response.json({ emailAddress: account });
+      if (url.pathname.endsWith('/messages')) return Response.json({ messages: [{ id: 'm1', threadId: 't1' }], nextPageToken: 'more' });
+      if (url.pathname.endsWith('/messages/m1')) return Response.json({ id: 'm1', payload: { mimeType: 'text/plain', body: { data: 'bWFpbA' } } });
+      if (url.pathname.endsWith('/messages/m1/attachments/a1')) return Response.json({ data: 'YXR0YWNobWVudA' });
+      if (url.pathname.endsWith('/batchModify')) return new Response(null, { status: 204 });
+      return Response.json({}, { status: 404 });
+    },
+  });
+  const post = async (endpoint, data, marked = true) => {
+    let reply;
+    const headers = { host: '127.0.0.1', ...(marked && { 'x-catbox': '1' }) };
+    await c.handle({
+      req: { method: 'POST', headers },
+      url: new URL(`http://127.0.0.1/api/connections/${endpoint}`),
+      send: (status, payload) => { reply = { status, payload }; },
+      body: async () => data,
+    });
+    return reply;
+  };
+  try {
+    const authorize = async id => new URL((await post('login', { id })).payload.url).searchParams.get('scope');
+    assert.equal(await authorize('google:gmail'), scope);
+    assert.equal(await authorize('google:drive'), DRIVE);
+    assert.equal(await authorize('google:health'), HEALTH);
+    assert.equal((await post('gmail', { action: 'unread', account }, false)).status, 403);
+    assert.equal((await post('gmail', { action: 'unread', account: 'other@example.com' })).status, 400);
+    assert.match(calls.at(-1).url, /\/profile$/);
+    const list = await post('gmail', { action: 'unread', account, pageToken: 'cursor' });
+    assert.equal(list.payload.nextPageToken, 'more');
+    const page = new URL(calls.at(-1).url).searchParams;
+    assert.deepEqual(page.getAll('labelIds'), ['INBOX', 'UNREAD']);
+    assert.equal(page.get('pageToken'), 'cursor');
+    await post('gmail', { action: 'search', account, query: 'from:sender@example.com newer_than:3d' });
+    assert.equal(new URL(calls.at(-1).url).searchParams.get('q'), 'from:sender@example.com newer_than:3d');
+    assert.equal((await post('gmail', { action: 'read', account, messageId: 'm1' })).payload.payload.body.data, 'bWFpbA');
+    assert.equal(new URL(calls.at(-1).url).searchParams.get('format'), 'full');
+    assert.equal((await post('gmail', { action: 'attachment', account, messageId: 'm1', attachmentId: 'a1' })).payload.data, 'YXR0YWNobWVudA');
+    assert.deepEqual(await post('gmail', { action: 'mark-read', account, messageIds: ['m1', 'm1'] }),
+      { status: 200, payload: { success: true } });
+    assert.deepEqual(JSON.parse(calls.at(-1).init.body), { ids: ['m1'], removeLabelIds: ['UNREAD'] });
+    assert.equal((await post('gmail', { action: 'send', account })).status, 400);
+    assert.equal((await post('gmail', { action: 'read', account, messageId: '../profile' })).status, 400);
+  } finally {
+    await cleanup();
+  }
 });
 
 test('令牌：按范围挑能覆盖的钥匙换临时令牌并记下；没有覆盖的报错', async () => {
@@ -236,4 +291,19 @@ test('网页登录要外壳：Windows 上也是同一个桌面外壳，提示不
   const src = readFileSync(new URL('../core/connections.mjs', import.meta.url), 'utf8');
   assert.ok(!/Error\('Mac 外壳/.test(src));
   assert.match(src, /Error\('桌面外壳没开/);
+});
+
+test('安全：/api/connections/token 拒绝直接下发 gmail 令牌，强制走 /api/connections/gmail 代理白名单', async () => {
+  const { c, cleanup } = await setup({ tokens: [{ refresh_token: 'rg', scope: 'https://www.googleapis.com/auth/gmail.modify' }] });
+  try {
+    let status = 0, payload = null;
+    await c.handle({
+      req: { method: 'GET', headers: { 'x-catbox': '1' } },
+      url: new URL('http://127.0.0.1:4500/api/connections/token?id=google&scopes=gmail'),
+      send: (s, v) => { status = s; payload = v; },
+      body: async () => ({}),
+    });
+    assert.equal(status, 400, '直接索取 gmail 原始令牌必须被拒绝');
+    assert.match(String(payload?.error || ''), /\/api\/connections\/gmail/, '提示改走受控 Gmail 代理接口');
+  } finally { await cleanup(); }
 });

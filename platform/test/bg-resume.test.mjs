@@ -142,3 +142,38 @@ test('审核、模拟看门狗：用户说了停止条件的，推它接着做�
   assert.match(t, /先查到没到/);
   assert.doesNotMatch(tierWatchdogText({ doing: [] }), /停止条件/, '没说就不提');
 });
+
+test('后台任务完成但 agy acp 未自动续跑：满宽限期且空闲时自动发一句唤醒，同一完成事件不重发、忙时不打扰', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'bg-wake-'));
+  const st = { t: Date.parse('2026-12-24T18:48:39Z'), wakes: {}, busy: new Set(), sent: [] };
+  const r = createBgResume({
+    file: path.join(dir, 'bg-waiting.json'),
+    gen: async () => genOf('tokA'),
+    waitingAll: async () => ({}),
+    pendingWakes: async () => st.wakes,
+    busy: async id => st.busy.has(id),
+    send: async (id, text) => { st.sent.push([id, text]); return true; },
+    wakeGraceMs: 15e3,
+    now: () => st.t,
+  });
+  try {
+    const doneAt = st.t;
+    st.wakes = { catbox: { at: doneAt } };
+    // 刚完成未满 15 秒宽限期：不催
+    st.t += 10e3;
+    assert.deepEqual(await r.tick(), []);
+    // 满 15 秒但对话正在忙：不打扰
+    st.t += 10e3;
+    st.busy.add('catbox');
+    assert.deepEqual(await r.tick(), []);
+    // 空闲且满宽限期：自动唤醒
+    st.busy.delete('catbox');
+    assert.deepEqual(await r.tick(), ['catbox']);
+    assert.equal(st.sent.length, 1);
+    assert.match(st.sent[0][1], /后台任务已完成/);
+    // 同一条完成事件绝不重发
+    st.t += 60e3;
+    assert.deepEqual(await r.tick(), []);
+    assert.equal(st.sent.length, 1);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

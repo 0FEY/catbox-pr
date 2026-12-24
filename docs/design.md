@@ -30,9 +30,10 @@ The work is done by the agent CLIs you already use (Claude Code, Codex, Antigrav
 - A chat's `.local/` holds replaceable things; a template lists anything irreplaceable in there under `backup.keep` in `template.json`, and snapshots include it.
 - Keys live only in `runtime/`: never in Git or snapshots, and never served by the file viewer. If lost, re-authorize in Settings › Connections.
 
-## 4. Prompts
+## 4. Rule boundaries and prompts
 
-Skills, guidelines, instructions and comments state current rules only: no case history, and no real people or events as examples. When an example is needed, invent a generic one.
+- **System rules vs. personal rules**: rules driven by objective reasons (technical limits, security baselines, cross-platform/tool mechanics, preventing data loss or accidental actions) belong in **system rules** (platform, templates, skills); rules driven by personal preference (language habits, personal workflow, identity/family boundaries, local hardware setup) belong in **personal rules** under `chats/**/AGENTS.md`.
+- Skills, guidelines, instructions and comments state current rules only: no case history, and no real people or events as examples. When an example is needed, invent a generic one.
 
 ## 5. Security
 

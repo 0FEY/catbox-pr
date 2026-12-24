@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { githubSlug, latestVersion, nextVersion, parseVersion, prepareClone, releaseStatus, tagHeads } from '../core/release.mjs';
+import { collectActions, githubSlug, latestVersion, nextVersion, parseVersion, prepareClone, releaseStatus, tagHeads } from '../core/release.mjs';
 import { readFileSync } from 'node:fs';
 
 test('版本号：只认 v主.次.修订，下一版是给的标签里最大的那个加 0.0.1，没有就从 v0.0.1 起', () => {
@@ -21,6 +21,32 @@ test('版本号：只认 v主.次.修订，下一版是给的标签里最大的�
   assert.equal(githubSlug('git@github.com:someone/thing'), 'someone/thing');
   assert.equal(githubSlug('/tmp/bare.git'), '');
   assert.deepEqual([...tagHeads('a\trefs/tags/v0.0.1\nb\trefs/tags/v0.0.1^{}\nc\trefs/tags/v0.0.2\n')], [['v0.0.1', 'b'], ['v0.0.2', 'c']]);
+});
+
+test('GitHub 需关注项汇总：收集 CI 失败、CI 待批、主分支 CI 失败、未关 Issue 与未合 PR', () => {
+  const actions = collectActions([
+    {
+      name: 'catbox',
+      remote: {
+        ci: { name: 'test', conclusion: 'action_required', url: 'https://example.com/run/1', at: '2026-12-24T01:00:00Z' },
+        mainCi: { name: 'test', conclusion: 'failure', url: 'https://example.com/run/0', at: '2026-12-24T00:00:00Z' },
+        issues: [{ number: 12, title: 'enable security', user: 'alice', url: 'https://example.com/i/12', at: '2026-12-24T01:00:00Z' }],
+        prs: [{ number: 15, title: 'fix win', user: 'bob', url: 'https://example.com/p/15', at: '2026-12-24T02:00:00Z' }],
+      },
+    },
+    {
+      name: 'travelcat',
+      remote: { ci: { name: 'test', conclusion: 'failure', url: 'https://example.com/run/2', at: '2026-12-23T01:00:00Z' } },
+    },
+    { name: 'cupcat', remote: { ci: { name: 'test', conclusion: 'success', url: 'https://example.com/run/3' } } },
+  ]);
+  assert.deepEqual(actions.map(a => [a.kind, a.repo, a.number ?? a.title]), [
+    ['ci_approve', 'catbox', 'test'],
+    ['ci_fail', 'catbox', 'test (main)'],
+    ['issue', 'catbox', 12],
+    ['pr', 'catbox', 15],
+    ['ci_fail', 'travelcat', 'test'],
+  ]);
 });
 
 const g = (dir, ...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } }).trim();
@@ -45,15 +71,21 @@ test('本机导出克隆和线上：一致、导出了没发、本机提交没�
     const other = path.join(top, 'other');
     execFileSync('git', ['clone', '-q', path.join(top, 'behind.git'), other], { stdio: 'ignore' });
     writeFileSync(path.join(other, 'c.txt'), '3'); g(other, 'add', '-A'); g(other, 'commit', '-qm', 'pr'); g(other, 'push', '-q', 'origin', 'HEAD:main');
-    // 私有总仓库：锁在第一个提交，之后又多了两个
+    // 私有总仓库：锁在第一个提交，之后又多了两个（只改 f，不改 other）
     g(root, 'init', '-q', '-b', 'main');
+    writeFileSync(path.join(root, 'other'), '0');
     for (const n of ['1', '2', '3']) { writeFileSync(path.join(root, 'f'), n); g(root, 'add', '-A'); g(root, 'commit', '-qm', `c${n}`); }
     const frozen = g(root, 'rev-parse', 'HEAD~2');
-    writeFileSync(path.join(home, 'release', 'state.json'), JSON.stringify({ commit: frozen, ok: true, at: 1 }));
+    writeFileSync(path.join(home, 'release', 'state.json'), JSON.stringify({
+      commit: frozen, ok: true, at: 1,
+      published: { at: 6, commit: frozen, repos: [{ name: 'same', version: 'v0.0.1' }] },
+      releases: { same: { version: 'v0.0.1', commit: frozen }, pending: { version: 'v0.0.1', commit: frozen } },
+    }));
     writeFileSync(path.join(home, 'export-tests.json'), JSON.stringify({ runs: [{ at: 5, ok: false, failed: ['逐文件审查'], commit: frozen }] }));
     writeFileSync(path.join(home, 'tests-live.json'), JSON.stringify({ export: { pid: process.pid, at: 7, doing: ['私人词'] } }));
 
-    const s = await releaseStatus({ root, home, repos: ['same', 'pending', 'ahead', 'behind', 'missing'], clones, gh: false, alive: pid => pid === process.pid });
+    const manifests = [{ repo: 'same', include: [{ from: 'f' }] }, { repo: 'pending', include: [{ from: 'other' }] }];
+    const s = await releaseStatus({ root, home, repos: ['same', 'pending', 'ahead', 'behind', 'missing'], clones, gh: false, alive: pid => pid === process.pid, manifests });
     const by = Object.fromEntries(s.repos.map(r => [r.name, r]));
     assert.equal(by.same.sync, 'same');
     assert.equal(by.pending.sync, 'pending');
@@ -68,7 +100,11 @@ test('本机导出克隆和线上：一致、导出了没发、本机提交没�
     assert.equal(by.ahead.next, 'v0.0.2', '有没推的提交：按它自己的版本加 0.0.1');
     assert.equal(by.same.next, '', '跟线上一样：不发、不涨号');
     assert.equal(by.behind.next, '');
+    assert.equal(by.same.behindMain, 2, '只算改到这个仓库导出源的提交');
+    assert.equal(by.pending.behindMain, 0, '没改到这个仓库导出源就是 0');
+    assert.equal(by.ahead.behindMain, null, '没有清单或上次发布提交时为 null');
     assert.deepEqual({ commit: s.export.frozen.commit, ok: s.export.frozen.ok, subject: s.export.frozen.subject, mainAhead: s.export.frozen.mainAhead }, { commit: frozen, ok: true, subject: 'c1', mainAhead: 2 });
+    assert.equal(s.published.mainAhead, 2, '上次发布记录带距上次推送后 main 新增的提交数');
     assert.deepEqual(s.export.last, { at: 5, ok: false, failed: ['逐文件审查'], partial: false, commit: frozen });
     assert.deepEqual(s.export.live.doing, ['私人词']);
   } finally { rmSync(top, { recursive: true, force: true }); }

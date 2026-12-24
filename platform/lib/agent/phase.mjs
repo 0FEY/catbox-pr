@@ -115,7 +115,7 @@ export function agyBackgroundOf(lines, opts = {}) {
 // 同上，一行一行喂，能接着喂
 export function agyScanner({ brainDir = '' } = {}) {
   const bg = new Map(), subs = new Map();
-  let wake = 0, wakeSet = 0, wakeId = '';
+  let wake = 0, wakeSet = 0, wakeId = '', pendingWake = null;
   let lastCalls = [], callCursor = 0;
 
   function feed(line) {
@@ -127,25 +127,35 @@ export function agyScanner({ brainDir = '' } = {}) {
     if (o.type === 'PLANNER_RESPONSE') {
       lastCalls = Array.isArray(o.tool_calls) ? o.tool_calls : [];
       callCursor = 0;
+      pendingWake = null;
+      return;
+    }
+
+    if (o.type === 'USER_INPUT') {
+      pendingWake = null;
       return;
     }
 
     if (o.type === 'SYSTEM_MESSAGE') {
       if (/stopped due to server restart/i.test(content)) {
-        bg.clear(); subs.clear(); wake = 0; wakeSet = 0; wakeId = '';
+        bg.clear(); subs.clear(); wake = 0; wakeSet = 0; wakeId = ''; pendingWake = null;
         return;
       }
       // NotificationTimeoutSeconds 发来的「is still running」提醒表示任务还在跑，绝不能从 bg 里误删
       if (/\bis still running\b/i.test(content)) return;
+      let woke = false;
       for (const m of content.matchAll(/\bsender=([0-9a-f-]{36}\/[\w-]+)|Task id "([0-9a-f-]{36}\/[\w-]+)"\s+(?:finished|was canceled|was cancelled|failed|stopped)/gi)) {
         const fid = m[1] || m[2];
         if (!fid) continue;
         bg.delete(fid);
         if (wakeId === fid) { wake = 0; wakeSet = 0; wakeId = ''; }
+        woke = true;
       }
       for (const m of content.matchAll(/\bsender=([0-9a-f-]{36})(?=\s|$)/gi)) {
         subs.delete(m[1]);
+        woke = true;
       }
+      if (woke && at) pendingWake = { at };
       return;
     }
 
@@ -253,7 +263,8 @@ export function agyScanner({ brainDir = '' } = {}) {
     const jobs = [...bg.values()].filter(t => t.at >= startedAt);
     const agents = [...subs.values()].filter(t => t.at >= startedAt);
     const until = wake && wakeSet >= startedAt && now <= wake + LATE_MS ? wake : 0;
-    return { jobs, agents, wake: until, wakeSet: until ? wakeSet : 0 };
+    const unhandledWake = pendingWake && pendingWake.at >= startedAt ? pendingWake : null;
+    return { jobs, agents, wake: until, wakeSet: until ? wakeSet : 0, unhandledWake };
   }
   return { feed, background };
 }

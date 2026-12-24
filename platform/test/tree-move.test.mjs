@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -95,6 +95,17 @@ test('树移动接口：同级排序持久化、跨父级移动迁移目录与�
     const badLim = await post('/api/tree/move', { id: ch2, parent: p1, beforeId: '' });
     assert.equal(badLim.status, 400, '超出 limit 限制应拒绝');
     assert.match((await badLim.json()).error || '', /最多只能建/, '返回 limit 约束报错');
+
+    // 6. 外部目录对话移入无痕父对话：即使目录不动，也必须自动写入 .catbox-nobackup 与 hidden: true
+    const extDir = path.join(top, 'external-chat');
+    await mkdir(extDir, { recursive: true });
+    const hidParent = (await (await post('/api/tree/add', { name: '无痕父', hidden: true })).json()).id;
+    const extId = (await (await post('/api/tree/add', { name: '外部对话', dir: extDir })).json()).id;
+    const rExtMove = await post('/api/tree/move', { id: extId, parent: hidParent, beforeId: '' });
+    assert.equal(rExtMove.status, 200, '外部目录对话允许移入无痕父对话');
+    assert.ok(await stat(path.join(extDir, '.catbox-nobackup')).then(() => true, () => false), '外部目录移入无痕父对话应写入 .catbox-nobackup');
+    const extChatJson = JSON.parse(await readFile(path.join(extDir, '.catbox', 'chat.json'), 'utf8'));
+    assert.equal(extChatJson.hidden, true, '外部目录移入无痕父对话应标记 hidden: true');
   } finally {
     box.server.closeAllConnections?.(); box.server.close();
     await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

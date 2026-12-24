@@ -35,5 +35,7 @@ test('存储扫描：close() 后正在跑的项目命令被收掉、扫描马上
 
 test('主服务关闭时停下存储扫描', async () => {
   const src = await readFile(path.join(plat, 'server.mjs'), 'utf8');
-  assert.match(src, /server\.once\('close', \(\) => \{[^}]*inventory\.close\?\.\(\)/);
+  assert.match(src, /const cleanup = \(\) => \{[^}]*inventory\.close\?\.\(\)/);
+  assert.match(src, /server\.close = \(\.\.\.a\) => \{ cleanup\(\);/);
+  assert.match(src, /server\.once\('close', cleanup\)/);
 });

@@ -16,7 +16,7 @@ import { RESTARTED, takeRestartBy } from '../start-plan.mjs';
 
 export const CUT_NOTE = '上次退出时这一轮被打断了，接着做';
 import { ACP_AGENTS } from './acp-agents.mjs';
-import { spawnCommand } from '../os.mjs';
+import { killTree, spawnCommand } from '../os.mjs';
 
 // tune：给每段对话的看门参数（测试里调短）
 // 各家命令行测过的版本：装的比它旧，开对话时说一句该升级了
@@ -28,8 +28,9 @@ const older = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').m
 export const cliVersion = agent => new Promise(resolve => {
   if (!BINS[agent]) return resolve('');
   let out = '';
-  const c = spawnCommand(BINS[agent], ['--version'], { env: agentEnv(), stdio: ['ignore', 'pipe', 'ignore'] });
-  const t = setTimeout(() => c.kill(), 8000);
+  const c = spawnCommand(BINS[agent], ['--version'], { env: agentEnv(), stdio: ['ignore', 'pipe', 'ignore'], group: true });
+  const t = setTimeout(() => killTree(c.pid, 'SIGTERM'), 8000);
+  t.unref?.();
   c.stdout.on('data', d => { out += d; });
   c.on('error', () => { clearTimeout(t); resolve(''); });
   c.on('close', () => { clearTimeout(t); resolve(out.match(/\d+\.\d+\.\d+/)?.[0] || ''); });

@@ -31,8 +31,17 @@ test('测试页：四类一框四排，一根柱子一次，点了弹窗看详�
   const historyRequests = [];
   const server = http.createServer(async (req, res) => {
     const { pathname: p, searchParams } = new URL(req.url, 'http://x');
-    if (p === '/api/dev') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify(dev)); }
-    if (p === '/api/dev/test-tier') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ tier: { id: 'tester', name: '模拟', command: 'catbox-test-user' }, commitsSinceTest: 1, sections: [{ title: '规定动作', note: '先做完', items: [{ name: '推送档', note: '跑 npm run test:push' }] }, { title: '核心那批', items: [{ name: 'test/a.test.mjs', ms: 4200 }] }] })); }
+    if (p === '/api/dev') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (searchParams.get('id') === 'catbox.pub') return res.end(JSON.stringify({ tests: { configured: false, runs: [], e2e: {}, tiers: [{ id: 'export', name: '导出', command: 'node platform/bin/export-review.mjs', commitsSincePush: 4, current: true, last: run(0), runs: [run(0)] }] } }));
+      return res.end(JSON.stringify(dev));
+    }
+    if (p === '/api/dev/test-tier') {
+      const tier = searchParams.get('tier');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (tier === 'export') return res.end(JSON.stringify({ tier: { id: 'export', name: '导出', command: 'node platform/bin/export-review.mjs' }, commitsSincePush: 4, sections: [{ title: '各项检查', items: [{ name: '密钥扫描' }] }] }));
+      return res.end(JSON.stringify({ tier: { id: 'tester', name: '模拟', command: 'catbox-test-user' }, commitsSinceTest: 1, sections: [{ title: '规定动作', note: '先做完', items: [{ name: '推送档', note: '跑 npm run test:push' }] }, { title: '核心那批', items: [{ name: 'test/a.test.mjs', ms: 4200 }] }] }));
+    }
     if (p === '/api/dev/test-run') { res.writeHead(detail ? 200 : 404, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify(detail || {})); }
     if (p === '/api/dev/push-history') {
       const before = Number(searchParams.get('before')) || Infinity;
@@ -44,7 +53,10 @@ test('测试页：四类一框四排，一根柱子一次，点了弹窗看详�
     if (p === '/api/dev/commit') { res.writeHead(commitInfo ? 200 : 404, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify(commitInfo || { error: '找不到这条提交' })); }
     if (p.startsWith('/api/')) { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end('{}'); }
     let file = '';
-    if (p.startsWith('/raw/catbox/')) file = path.join(plat, decodeURIComponent(p.slice(12)));
+    if (p.startsWith('/raw/catbox/')) {
+      const cand = path.resolve(plat, decodeURIComponent(p.slice(12)));
+      if (cand.startsWith(plat + path.sep)) file = cand;
+    }
     else if (p === '/i18n.js') file = path.join(plat, 'web/i18n.js');
     else if (p === '/loading.svg') file = path.join(plat, 'web/loading.svg');
     else if (p === '/theme.css') { res.writeHead(200, { 'Content-Type': 'text/css' }); return res.end(''); }
@@ -198,6 +210,16 @@ test('测试页：四类一框四排，一根柱子一次，点了弹窗看详�
     assert.deepEqual(await page.$$eval('.tier .tier-name', ns => ns.map(n => n.textContent.trim())), ['Commit', 'Push', 'Optimize', 'Simulate'], '英文界面顺序一样');
     const han = await page.$$eval('.tier', gs => gs.flatMap(g => [...g.querySelectorAll('*')].filter(e => !e.closest('[translate="no"]') && [...e.childNodes].some(n => n.nodeType === 3 && /[\u4e00-\u9fff]/.test(n.textContent))).map(e => e.textContent)));
     assert.deepEqual(han, [], '英文界面四排里不剩中文');
+    // 导出档显示距上次推送新增的提交数（中英文 + 测些什么弹窗）
+    await page.goto(`http://127.0.0.1:${server.address().port}/raw/catbox/tabs/dev/index.html?id=catbox.pub#tests`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('.tier[data-tier="export"]', { timeout: 5000 });
+    assert.match(await page.locator('.tier[data-tier="export"] .tier-head').textContent(), /^导出›上次推送后新增 4 条提交/);
+    await page.goto(`http://127.0.0.1:${server.address().port}/raw/catbox/tabs/dev/index.html?id=catbox.pub&lang=en#tests`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('.tier[data-tier="export"]', { timeout: 5000 });
+    assert.match(await page.locator('.tier[data-tier="export"] .tier-head').textContent(), /4 new commits since last push/);
+    await page.goto(`http://127.0.0.1:${server.address().port}/raw/catbox/tabs/dev/tier.html?tier=export&id=catbox.pub`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('.plan-list');
+    assert.match(await page.textContent('#plan'), /上次推送后新增 4 条提交/);
     await page.screenshot({ path: path.join(process.env.CATBOX_SHOT_DIR || '/tmp', 'tiers-en.png') }).catch(() => {});
   } finally {
     await page.close();

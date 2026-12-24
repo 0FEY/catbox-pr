@@ -11,6 +11,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { writeJson } from '../lib/agent/jsonfile.mjs';
 import { GOOGLE_SCOPES, createGoogleAuth } from './google-auth.mjs';
+import { createGmail } from './gmail.mjs';
 
 // 共享登录空间沿用自媒体最早建的名字，已经登着的账号不用重登
 export const WEB_PARTITION = 'persist:logins';
@@ -48,10 +49,13 @@ const hostOk = (u, domains) => { try { const h = new URL(u).hostname; return /^h
 export function createConnections({ home, chat = null, rootDir = '', legacyDirs = [], tree, skills, events, staging = false, dataDir = '', platformUses = platformUsesOf(dataDir), fetch: get = fetch, alerts = null } = {}) {
   const dir = path.join(home, 'connections'), stateFile = path.join(dir, 'state.json');
   // 授权真失效了（不是断网）：报进猫窝，12 小时一次
-  const onDead = ({ error, groups }) => alerts?.report({ key: 'google-dead', title: 'Google 授权失效了', text: [
-    `⚠️【Google 授权失效了】${error}`,
-    `用到它的（${groups.map(g => GOOGLE_SCOPES[g]?.name || g).join('、') || 'Google'}：快照传 Drive、相册、YouTube 数据）现在都用不了，要用户去「设置 › 连接」重新连 Google。`, '',
-    '平台发来的，没有人在旁边等着：这个只能用户自己点授权，你不用修；回一句提醒用户就行，第一行以 ⚠️ 开头。'].join('\n') });
+  const onDead = ({ error, groups }) => {
+    const labels = groups.map(g => GOOGLE_SCOPES[g]?.name || g).join('、') || 'Google';
+    return alerts?.report({ key: `google-dead:${groups.join(',') || 'all'}`, title: 'Google 授权失效了', text: [
+      `⚠️【Google 授权失效了】${error}`,
+      `用到它的连接（${labels}）现在用不了，要用户去「设置 › 连接」重新连 Google。`, '',
+      '平台发来的，没有人在旁边等着：这个只能用户自己点授权，你不用修；回一句提醒用户就行，第一行以 ⚠️ 开头。'].join('\n') });
+  };
   const google = createGoogleAuth({ dir: path.join(dir, 'google'), fetch: get, onDead });
   let shell = null, webCache = { at: 0, map: {} };
   const readJson = async (f, d) => { try { return JSON.parse(await readFile(f, 'utf8')); } catch { return d; } };
@@ -113,7 +117,7 @@ export function createConnections({ home, chat = null, rootDir = '', legacyDirs 
     const [g, webs, us, state] = await Promise.all([google.status(), webStatus(), users(), readJson(stateFile, {})]);
     const idle = state.idleSince && typeof state.idleSince === 'object' ? state.idleSince : {};
     let dirty = false;
-    // Google 按用途拆成 Drive / Photos / YouTube 三行，各自算谁在用、各自闲置；钥匙仍是同一个 Google 账号下的
+    // 每个 Google 用途分别显示使用方与闲置状态
     const rows = Object.entries(CATALOG).flatMap(([id, c]) => (c.kind === 'google' ? Object.keys(GOOGLE_SCOPES).map(s => [`google:${s}`, c, s]) : [[id, c, '']]));
     const out = rows.map(([id, c, scope]) => {
       const mine = scope ? us.filter(u => u.id === 'google' && u.scopes.includes(scope)) : us.filter(u => u.id === id);
@@ -154,13 +158,22 @@ export function createConnections({ home, chat = null, rootDir = '', legacyDirs 
     const get_ = req.method === 'GET', post = req.method === 'POST';
     const answer = async job => { try { send(200, (await job()) || {}); } catch (e) { send(400, { error: String(e.message || e).slice(0, 300) }); } return true; };
     if (get_ && p === '/api/connections') return answer(async () => ({ list: await list() }));
+    if (post && p === '/api/connections/gmail') {
+      if (req.headers['x-catbox'] !== '1') { send(403, { error: '缺少本机请求标记' }); return true; }
+      return answer(async () => {
+        await ready;
+        return createGmail({ google, fetch: get })(await body());
+      });
+    }
     if (get_ && p === '/api/connections/token') {
       if (req.headers['x-catbox'] !== '1') { send(403, { error: '缺少本机请求标记' }); return true; }
       return answer(async () => {
         await ready;
         const id = url.searchParams.get('id') || 'google';
         if (CATALOG[id]?.kind !== 'google') throw new Error('这个连接没有令牌，网页登录请用 /api/connections/fetch');
-        return google.access(String(url.searchParams.get('scopes') || '').split(',').filter(Boolean));
+        const scopes = String(url.searchParams.get('scopes') || '').split(',').filter(Boolean);
+        if (scopes.includes('gmail')) throw new Error('Gmail 请改用 /api/connections/gmail，不直接发令牌');
+        return google.access(scopes);
       });
     }
     if (get_ && p === '/api/connections/google/callback') {
@@ -183,7 +196,11 @@ export function createConnections({ home, chat = null, rootDir = '', legacyDirs 
       const id = String((await body()).id || ''), [base, scope] = id.split(':'), c = CATALOG[base];
       if (c?.kind === 'google') {
         // 要连的这一项，加上其他有人在用的（authUrl 还会并上已经授权的）
-        const need = [...new Set([...(GOOGLE_SCOPES[scope] ? [scope] : []), ...(await users()).filter(u => u.id === 'google').flatMap(u => u.scopes)])];
+        const active = (await users()).filter(u => u.id === 'google').flatMap(u => u.scopes);
+        const selected = GOOGLE_SCOPES[scope];
+        const need = selected?.solo ? [scope] : selected
+          ? [...new Set([scope, ...active.filter(s => GOOGLE_SCOPES[s] && !GOOGLE_SCOPES[s].solo)])]
+          : active;
         // 直接给谷歌的授权地址：页面用 window.open 开，外壳会把外面的地址交给主 Chrome（那里登着谷歌账号）
         await ready;
         return { url: await google.authUrl(need, `http://${req.headers.host}/api/connections/google/callback`) };

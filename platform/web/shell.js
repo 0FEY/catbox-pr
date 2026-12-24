@@ -222,7 +222,7 @@ const updateKidCount = (cnt, id, count) => {
   if (under.some(k => k.bg)) busy.push('bg');
   if (busy.length) cnt.dataset.kids = busy.join(' '); else delete cnt.dataset.kids;
 };
-const kidsOf = id => nodes.filter(n => n.parent === id);
+const kidsOf = id => nodes.filter(n => n.parent === id && (showHidden || !n.hidden));
 // 列表滚下去了：伸到「猫窝」那一行里的 8px 裁掉（shell.css），回到顶上再露出第一行的猫耳
 $('tree').addEventListener('scroll', e => e.currentTarget.toggleAttribute('data-scrolled', e.currentTarget.scrollTop > 0), { passive: true });
 
@@ -252,7 +252,7 @@ function markLabel(label, name) {
 
 // —— 左栏：树 ——
 // 收起的对话：下面有在等回答、干完没看的，这一行替它亮黄点（data-under）。跟自己的状态分开记：自己在忙、点开自己，都不该把下级的点弄没
-const kidsWait = id => nodes.some(k => k.id !== pick && k.id.startsWith(`${id}.`) && ['ask', 'done'].includes(phaseOf(k)));
+const kidsWait = id => nodes.some(k => k.id !== pick && (showHidden || !k.hidden) && k.id.startsWith(`${id}.`) && ['ask', 'done'].includes(phaseOf(k)));
 function drawTree() {
   const box = $('tree'), at = box.scrollTop;
   box.textContent = '';
@@ -402,7 +402,7 @@ function clearDropHint() {
 }
 function canDropNode(id, targetParent, beforeId) {
   const n = byId(id);
-  if (!n || id === 'catbox') return false;
+  if (!n || id === 'catbox' || (!n.chat && n.auto)) return false;
   const tp = String(targetParent || '');
   if (beforeId === 'catbox') return false;
   if (tp === id || tp.startsWith(`${id}.`)) return false;
@@ -433,7 +433,7 @@ async function commitDrop(id, targetParent, beforeId) {
   try {
     j = await api('/api/tree/move', { id, parent: targetParent, beforeId });
   } catch (e) {
-    if (e?.message) alert(window.catboxT ? window.catboxT(e.message) : e.message);
+    if (e?.message) await sayAlert(window.catboxT ? window.catboxT(e.message) : e.message);
     return;
   }
   if (targetParent) { closed.delete(targetParent); keep.set('closed', [...closed]); }
@@ -572,8 +572,9 @@ let built = 0, chatBuilt = 0, staging = false, updatePending = false;
 // 离线（web/sw.js）：用名字连进来的设备（手机、iPad）开过、刷新过的页面存一份，连不上电脑时照样打开；本机桌面不用
 // （测试时 localStorage 里 catbox-offline=1 强开）。连不上时顶上挂一朵划掉的云
 const offlineOn = 'serviceWorker' in navigator && (!/^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname) || localStorage.getItem('catbox-offline') === '1');
+let swRegistered = false;
 if (offlineOn) {
-  navigator.serviceWorker.register('/sw.js').then(() => { nativeSync('host.offlineReady', { url: `${location.origin}/` }); }, () => {});
+  navigator.serviceWorker.register('/sw.js').then(() => { swRegistered = true; nativeSync('host.offlineReady', { url: `${location.origin}/` }); }, () => {});
   // 接管前就打开了的（首页、开着的对话页和页面）补存一份：第一次打开时它们没经过离线那层
   navigator.serviceWorker.ready.then(r => {
     // 首页、左栏数据、皮肤，外壳已经载入的静态文件（接口只带只读的这两个，别的不替它再取一遍），开着的对话页和页面
@@ -587,9 +588,10 @@ if (offlineOn) {
   navigator.serviceWorker.addEventListener('message', e => { if (e.data?.catbox === 'net-hint') netHint(); });
   // 离线缓存重起过（换了新版、被系统收过）：把现在的判定再告诉它
   navigator.serviceWorker.addEventListener('controllerchange', () => tellSw(offNow));
-  window.addEventListener('online', () => pingSoon(0));
+  window.addEventListener('online', () => pingSoon(400));
   window.addEventListener('offline', () => pingSoon(0));
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) pingSoon(0); });
+  // 手机切后台/锁屏回来时 WebView 网络栈与 Tailscale 隧道刚唤醒，留 600ms 缓冲再测心跳，避免唤醒第 0ms 撞上休眠断开的旧 socket 误报离线
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) pingSoon(600); });
   setTimeout(() => pingSoon(0));   // 等这个文件跑完（心跳用到的东西在后面）
 }
 // 对话页代码更新了：露着的那个等它空下来（没在打字、没有正在发的、没在录音）换成新的，藏着的等露出来再换；不用用户点刷新
@@ -623,7 +625,11 @@ function showOffMore(open) {
 // 手机顶栏左边是现在连的这台的名字，点开能换过去、移除一台、加一台（回 App 的配对界面）；离线小条里的「换电脑」开同一个菜单
 let computerName = '';
 const hostApp = () => (nativeHas('host.list') ? androidBridge() : null);
-window.addEventListener('catbox-key', () => drawHost());
+window.addEventListener('catbox-key', () => {
+  drawHost();
+  if (swRegistered) nativeSync('host.offlineReady', { url: `${location.origin}/` });
+  pullPendingShare();
+});
 function hostInfo() {
   if (!hostApp() || !window.__catboxKey) return null;
   const j = nativeSync('host.list');
@@ -730,19 +736,19 @@ if ($('offbar')) {
   $('offbar-main').onclick = () => showOffMore($('offbar-more').hidden);
   $('off-pair').onclick = e => { e.stopPropagation(); if (hostApp()) return hostMenu(true, $('off-pair')); if (window.catbox?.hosts?.list) return void desktopHostMenu($('off-pair')); nativeSync('host.pair'); };
 }
-// 连没连上电脑只看心跳（GET /api/ping?probe=1，绕过离线缓存、最多等 3.5 秒）：连续两次不通才算离线，离线后连续两次通才算连上，
-// 慢一点、偶尔掉一个都不来回跳。平时 15 秒问一次，离线或刚不通时 2.5 秒一次；页面藏着不问，切回来、手机说网变了、离线缓存拿了存货时马上问
+// 连没连上电脑只看心跳（GET /api/ping?probe=1，绕过离线缓存、最多等 4 秒）：连续两次不通才算离线，离线后只要通一次就立刻恢复，
+// 慢一点、切后台唤醒抖一下都不来回跳离线。平时 15 秒问一次，离线或刚不通时 1.2 秒一次；页面藏着不问，切回来/手机说网变了/离线缓存拿了存货时再问
 const net = { fails: 0, oks: 0, timer: 0, busy: false };
 const tellSw = off => { try { navigator.serviceWorker?.controller?.postMessage({ catbox: 'net', off }); } catch { /* 没有离线缓存 */ } };
 function pingSoon(ms) {
   clearTimeout(net.timer);
-  net.timer = setTimeout(() => { if (document.hidden) return; void ping(); }, ms ?? (offNow || net.fails ? 2500 : 15000));
+  net.timer = setTimeout(() => { if (document.hidden) return; void ping(); }, ms ?? (offNow || net.fails ? 1200 : 15000));
 }
 let bootNeedsSync = new URLSearchParams(location.search).get('boot') === '1';
 async function ping() {
   if (net.busy) return;
   net.busy = true;
-  const ok = navigator.onLine !== false && await fetch('/api/ping?probe=1', { cache: 'no-store', signal: AbortSignal.timeout(3500) }).then(r => r.ok || r.status === 403, () => false);
+  const ok = navigator.onLine !== false && await fetch('/api/ping?probe=1', { cache: 'no-store', signal: AbortSignal.timeout(4000) }).then(r => r.ok || r.status === 403, () => false);
   net.busy = false;
   if (ok) {
     net.oks++; net.fails = 0;
@@ -754,12 +760,12 @@ async function ping() {
     }
   } else { net.fails++; net.oks = 0; }
   if (!offNow && net.fails >= 2) setOffline(true);
-  else if (offNow && net.oks >= 2) setOffline(false);
+  else if (offNow && net.oks >= 1) setOffline(false);
   else if (offNow) broadcastNet(true);   // 离线时刚开的页也要知道
   pingSoon();
 }
-// 在线时离线缓存拿了存货：算一次没通，马上再问（心跳通了就清零，一个慢请求不会就算离线）；已经离线就不管（这时请求都拿存货）
-function netHint() { if (offNow) return; net.fails = Math.max(net.fails, 1); if (!net.busy) pingSoon(0); }
+// 在线时离线缓存拿了存货：只触发一次真实心跳核验，不凭单个慢请求直接累加失败次数（避免正常弱网抖动秒判离线）
+function netHint() { if (offNow) return; if (!net.busy) pingSoon(0); }
 function broadcastNet(on) { for (const f of document.querySelectorAll('#talks iframe, #views iframe')) { try { f.contentWindow?.postMessage({ catbox: 'offline', on }, '*'); } catch { /* 跨域忽略 */ } } }
 function setOffline(on) {
   if (offNow !== on) {
@@ -913,8 +919,11 @@ function ask(want, template) {
     let picked = '', touched = false;
     where.textContent = '';
     where.append(new Option('最上层', ''));
-    // 猫窝在左栏跟着界面语言叫（英文是 CatBox），这里也一样；别的对话名是用户起的，不翻
-    for (const n of nodes) where.append(new Option(`${'\u3000'.repeat(n.depth)}放在「${n.id === 'catbox' ? (window.catboxT?.(n.name) || n.name) : n.name}」下面`, n.id));
+    // 猫窝在左栏跟着界面语言叫（英文是 CatBox），这里也一样；别的对话名是用户起的，不翻；藏起无痕对话时不暴露无痕项
+    for (const n of nodes) {
+      if (!showHidden && n.hidden) continue;
+      where.append(new Option(`${'\u3000'.repeat(n.depth)}放在「${n.id === 'catbox' ? (window.catboxT?.(n.name) || n.name) : n.name}」下面`, n.id));
+    }
     const top = topOf(pick);
     where.value = want ?? (top && (top.id !== 'catbox' || pick !== 'catbox') ? top.id : '');
     // 名字先填好默认的「新对话」（英文界面是 New chat），同一层已经有了就往后编号；用户改过就不再替他换
@@ -2118,11 +2127,13 @@ window.catboxIncomingShare = raw => {
   flushPendingShare();
   return true;
 };
-// 冷启动兜底：主动取一次原生层暂存的系统分享内容
-if (nativeHas('share.takePending')) {
+// 冷启动兜底：仅在 __catboxKey 已注入时主动取一次原生层暂存的系统分享内容（未注入时等 catbox-key 事件再取）
+function pullPendingShare() {
+  if (!window.__catboxKey || !nativeHas('share.takePending')) return;
   const got = nativeSync('share.takePending');
   if (got) window.catboxIncomingShare(got);
 }
+pullPendingShare();
 if (narrow.matches) requestAnimationFrame(() => slide(paneBefore || 'mid', true));
 
 // —— 选一个项目 ——
@@ -2140,8 +2151,8 @@ function revealPick() {
 // 不然点开干完没看的那段后，那一行的点没了，页签上的还亮着
 function syncDots() {
   const badge = $('navbadge');
-  // 「列表」页签的黄点只跟列表里的黄点一致：有在等你回答或干完没看的才亮，在跑的不算
-  if (badge) badge.hidden = !nodes.some(n => n.id !== pick && ['ask', 'done'].includes(phaseOf(n)));
+  // 「列表」页签的黄点只跟列表里的黄点一致：有在等你回答或干完没看的才亮，在跑的不算；藏起的无痕对话不亮
+  if (badge) badge.hidden = !nodes.some(n => n.id !== pick && (showHidden || !n.hidden) && ['ask', 'done'].includes(phaseOf(n)));
   // 收起的上级替下级亮的那个点一起算，两处才一致
   for (const row of [$('home'), ...$('tree').querySelectorAll('.node')]) { const id = row.id === 'home' ? 'catbox' : row.dataset.id; row.toggleAttribute('data-under', closed.has(id) && kidsWait(id)); }
 }

@@ -27,7 +27,7 @@ export function createRelay({ home, tree, talks, chat, pollMs = 1000, waitMaxMs 
   const talkArchive = createArchive({ dir: path.join(home, 'relay-history-unused') });   // 只按对话目录读（recent 带 home），不往这里写
   const history = [];
   const timers = new Set();
-  // 派出去、还等着回传的记在盘上：只重启主服务时接着等（resume），不让发起方白等一个不会来的回话
+  // 持久化待回传的任务。发起方可休眠，主服务换进程后继续处理回传。
   const openFile = path.join(home, 'relays-open.json'), openJobs = new Map();
   let saving = Promise.resolve();
   const saveOpen = () => (saving = saving.then(() => writeJson(openFile, [...openJobs.values()])).catch(e => console.error(`等回传的没记上：${e.message}`)));

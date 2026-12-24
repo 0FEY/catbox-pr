@@ -7,7 +7,7 @@ export const EMPTY_JOB = { running: false, at: 0, ok: null };
 const quote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
 export const jobCommand = argv => argv.map(quote).join(' ');
 
-export function createButtonJobs({ runs, tree, chat, alerts, onChange = () => {}, file = '', every = 1000 }) {
+export function createButtonJobs({ runs, tree, chat, alerts, activity = null, onChange = () => {}, file = '', every = 1000 }) {
   const states = new Map();
   let line = Promise.resolve();
   const save = change => (line = line.then(async () => { if (!file) return; const book = await readJson(file, {}); change(book); await writeJson(file, book); }).catch(e => console.error(`平台任务记录：${e.message}`)));
@@ -24,7 +24,11 @@ export function createButtonJobs({ runs, tree, chat, alerts, onChange = () => {}
       return { ok: false, status: 404, error: '没有这个对话' };
     }
     if (!was) await save(book => { book[key] = { chat: chatId, title, group, at: job.at, run: '' }; });
-    const emit = () => onChange(key);
+    const emit = () => {
+      if (job.running) activity?.claim(`btn:${key}`, { chat: chatId, kind: 'job', name: '后台任务', task: title, file: job.log || '', at: job.at });
+      else activity?.release(`btn:${key}`);
+      onChange(key);
+    };
     let notes = Promise.resolve(), watcher, run, reading, again = false, settled = false;
     const seen = new Set();
     const note = text => {
@@ -125,7 +129,8 @@ export function createButtonJobs({ runs, tree, chat, alerts, onChange = () => {}
 
   // 重启前在跑、还没接回来的（没有 file 的不记）
   const pending = async key => active(key) || !!(file && (await readJson(file, {}))[key]);
-  return { start, state, active, resume, pending };
+  const runningChats = () => [...new Set([...states.values()].filter(j => j.running && j.chat).map(j => j.chat))];
+  return { start, state, active, runningChats, resume, pending };
 }
 
 export function pushStage(line) {

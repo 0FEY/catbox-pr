@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { createReadStream, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { IS_WIN, shellArgv, withPath } from '../lib/os.mjs';
+import { IS_WIN, killTree, shellArgv, withPath } from '../lib/os.mjs';
 
 const PKG = 'local.catbox.workbench';
 
@@ -107,17 +107,18 @@ export function createAndroidUpdate({ selfDir, home, onChange = null, runBuild =
     return new Promise((resolve, reject) => {
       const script = path.join(selfDir, 'scripts', 'build-android.sh');
       const [sh, ...shFlags] = shellArgv();
-      const cmd = `"${script.replace(/"/g, '\\"')}" --apk-only "${apkFile.replace(/"/g, '\\"')}"`;
-      const p = spawn(sh, [...shFlags, cmd], {
+      const p = spawn(sh, [...shFlags, '"$1" --apk-only "$2"', '_', script, apkFile], {
         cwd: path.dirname(selfDir),
         env: { ...withPath(process.env), CATBOX_HOME: home },
         stdio: ['ignore', 'pipe', 'pipe'],
+        detached: !IS_WIN,
       });
       const out = [];
       const push = d => out.push(d);
       p.stdout.on('data', push);
       p.stderr.on('data', push);
-      const timer = setTimeout(() => { try { p.kill('SIGTERM'); } catch { /* ignore */ } reject(new Error('打包超时，请稍后再试')); }, 120000);
+      const timer = setTimeout(() => { killTree(p.pid, 'SIGTERM'); reject(new Error('打包超时，请稍后再试')); }, 120000);
+      timer.unref?.();
       p.on('error', e => { clearTimeout(timer); reject(e); });
       p.on('close', code => {
         clearTimeout(timer);
@@ -161,7 +162,7 @@ export function createAndroidUpdate({ selfDir, home, onChange = null, runBuild =
       'X-Catbox-Sha256': meta.sha256,
       'Cache-Control': 'no-store',
     });
-    if (req.method === 'HEAD') { res.end(); return; }
+    if (req.method === 'HEAD' || req.isHead) { res.end(); return; }
     const s = createReadStream(apkFile);
     s.on('error', () => { if (!res.headersSent) send(500, { error: '服务出错了' }); else res.destroy(); });
     s.pipe(res);

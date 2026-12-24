@@ -110,8 +110,10 @@ test('screen-overlay：监听真实主服务 screen 锁 SSE，占锁自动不抢
     assert.equal(w.showInactiveCount, 1, '使用 showInactive 不抢前台焦点');
     assert.equal(w.opts.focusable, false, '浮窗不可聚焦');
     assert.equal(w.opts.skipTaskbar, true, '不占任务栏/程序坞');
+    assert.equal(w.opts.type, 'panel', 'macOS 浮窗使用 panel，避免干扰主应用窗口层级');
     assert.equal(w.ignoreMouse?.flag, true, '浮窗鼠标穿透，不挡点击');
     assert.equal(w.alwaysOnTop?.flag, true, '浮窗始终置顶');
+    assert.deepEqual(w.allWorkspaces, { flag: true, opts: { visibleOnFullScreen: true, skipTransformProcessType: true } }, 'macOS 必须传 skipTransformProcessType: true，禁止把主应用降级为 Accessory 导致全屏菜单栏/Dock 卡死');
     const decoded = decodeURIComponent(w.lastUrl);
     assert.match(decoded, /请勿操作键鼠/);
     assert.match(decoded, /示例对话/);

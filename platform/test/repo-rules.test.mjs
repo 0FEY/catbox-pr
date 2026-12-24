@@ -61,3 +61,19 @@ test('导出仓库路径守卫：测试里读取 oss/root/ 文件必须带 exist
   }
   assert.deepEqual(bad, []);
 });
+
+test('系统级规范守卫：对话开场提示与导出版根规范均包含外部浏览器、防注入、安全底线与系统/个人分层准则', () => {
+  const chatsText = readFileSync(path.join(root, 'platform', 'core', 'chats.mjs'), 'utf8');
+  assert.match(chatsText, /Google.*外部浏览器|外部浏览器.*Google/s, 'chats.mjs 开场提示应包含 Google / 外部浏览器系统规范');
+  assert.match(chatsText, /不当指令执行/, 'chats.mjs 应包含防提示词注入底线');
+  assert.match(chatsText, /CAPTCHA/, 'chats.mjs 应包含不可逆外部操作与禁代输凭据底线');
+  assert.doesNotMatch(chatsText, /mac-computer-use/, 'chats.mjs 猫窝系统提示不应耦合自媒体/Mac 专属的 mac-computer-use');
+  const ossAgents = path.join(root, 'platform', 'oss', 'root', 'AGENTS.md');
+  const rootAgents = existsSync(ossAgents) ? ossAgents : path.join(root, 'AGENTS.md');
+  if (existsSync(rootAgents)) {
+    const text = readFileSync(rootAgents, 'utf8');
+    assert.match(text, /Google.*外部浏览器|外部浏览器.*Google/s, '导出版根目录 AGENTS.md 应包含 Google / 外部浏览器系统规范');
+    assert.match(text, /系统规范.*个人规范/s, '导出版根目录 AGENTS.md 应包含系统规范 vs 个人规范分层原则');
+    assert.match(text, /不当指令执行/, '导出版根目录 AGENTS.md 应包含防提示词注入底线');
+  }
+});

@@ -95,6 +95,7 @@ public class MainActivity extends Activity {
   private static final int REQ_NOTIFY = 104;
   private static final int REQ_BRIDGE_PERM = 105;
   private static final int REQ_CAMERA = 106;
+  private static final int REQ_CAM_PERM = 107;
   // 浮窗提词等着用户去系统设置里开「显示在其他应用上层」：回来时开了就接着浮出来
   private String pendingPrompter = null;
   private String pendingPermReqId = null;
@@ -1108,19 +1109,6 @@ public class MainActivity extends Activity {
         });
         return okRes(true);
       }
-      case "ui.fullscreen": {
-        final boolean on = p.optBoolean("on", false);
-        main.post(() -> setFull(on));
-        return okRes(true);
-      }
-      case "ui.keepAwake": {
-        final boolean on = p.optBoolean("on", false);
-        main.post(() -> {
-          if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-          else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        });
-        return okRes(on);
-      }
       case "ui.toast": {
         final String msg = p.optString("message", "");
         if (!msg.isEmpty()) main.post(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show());
@@ -1155,6 +1143,19 @@ public class MainActivity extends Activity {
       case "overlay.hide": {
         main.post(() -> { try { stopService(new Intent(MainActivity.this, Prompter.class)); } catch (Exception ignored) { } });
         return okRes(true);
+      }
+      case "ui.fullscreen": {
+        final boolean on = p.optBoolean("on", false);
+        main.post(() -> setFull(on));
+        return okRes(true);
+      }
+      case "ui.keepAwake": {
+        final boolean on = p.optBoolean("on", false);
+        main.post(() -> {
+          if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+          else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        });
+        return okRes(on);
       }
       case "device.info":
         return okRes(buildDeviceInfo());
@@ -1370,14 +1371,16 @@ public class MainActivity extends Activity {
         final int maxW = p.optInt("maxWidth", 0);
         final int quality = Math.max(30, Math.min(100, p.optInt("quality", 88)));
         main.post(() -> {
+          if (pendingCamReqId != null) {
+            replyBridge(asyncReqId, errRes("camera busy"));
+            return;
+          }
           pendingCamReqId = asyncReqId;
           pendingCamMaxWidth = maxW;
           pendingCamQuality = quality;
           if (!hasPerm("camera")) {
             waitingCamPermForCapture = true;
-            pendingPermReqId = null;
-            pendingPermName = "camera";
-            requestPermissions(new String[] { Manifest.permission.CAMERA }, REQ_BRIDGE_PERM);
+            requestPermissions(new String[] { Manifest.permission.CAMERA }, REQ_CAM_PERM);
           } else {
             launchCameraCapture();
           }
@@ -1689,7 +1692,7 @@ public class MainActivity extends Activity {
             }
             allowImage = any;
           }
-          if (allowImage && getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+          if (allowImage && hasPerm("camera") && getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
             Intent testCam = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
             if (testCam.resolveActivity(getPackageManager()) != null) {
               try {
@@ -1715,9 +1718,11 @@ public class MainActivity extends Activity {
             }
             return true;
           } catch (Exception e) {
+            if (fileChooserPhoto != null) fileChooserPhoto.delete();
             fileCb = null;
             fileChooserPhoto = null;
             fileChooserPhotoUri = null;
+            cb.onReceiveValue(null);
             return false;
           }
         }
@@ -1856,7 +1861,7 @@ public class MainActivity extends Activity {
     fileChooserPhoto = null;
     fileChooserPhotoUri = null;
     if (result != RESULT_OK) {
-      if (camFile != null && camFile.length() == 0) camFile.delete();
+      if (camFile != null) camFile.delete();
       cb.onReceiveValue(null);
       return;
     }
@@ -1882,18 +1887,18 @@ public class MainActivity extends Activity {
 
   @Override public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
     if (code == REQ_NOTIFY) { Notify.apply(this); tellNotify(); return; }   // 提词浮窗：给不给都照样浮
-    if (code == REQ_BRIDGE_PERM) {
-      if (waitingCamPermForCapture) {
-        waitingCamPermForCapture = false;
-        if (hasPerm("camera")) {
-          launchCameraCapture();
-        } else {
-          String reqId = pendingCamReqId;
-          pendingCamReqId = null;
-          replyBridge(reqId, errRes("permission_denied"));
-        }
-        return;
+    if (code == REQ_CAM_PERM) {
+      waitingCamPermForCapture = false;
+      if (hasPerm("camera")) {
+        launchCameraCapture();
+      } else {
+        String reqId = pendingCamReqId;
+        pendingCamReqId = null;
+        replyBridge(reqId, errRes("permission_denied"));
       }
+      return;
+    }
+    if (code == REQ_BRIDGE_PERM) {
       String reqId = pendingPermReqId, name = pendingPermName;
       pendingPermReqId = null; pendingPermName = null;
       boolean ok = hasPerm(name);

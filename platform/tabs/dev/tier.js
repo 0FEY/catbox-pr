@@ -1,5 +1,5 @@
 // 一档测些什么（测试页点档名在外壳弹窗里打开）：分几组列出这一档包含的测试和检查，测试文件带上次花了多久
-import { commitsSinceLabel } from './summary.js';
+import { commitsSinceLabel, commitsSincePushLabel } from './summary.js';
 
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -11,9 +11,10 @@ const durText = ms => { const s = Math.round((ms || 0) / 1000); if (s < 60) retu
 function draw(r) {
   const box = $('plan'); box.textContent = '';
   const cmd = el('code', 'plan-cmd', r.tier.command); cmd.translate = false;
-  if (Object.hasOwn(r, 'commitsSinceTest')) {
+  const stat = Object.hasOwn(r, 'commitsSinceTest') ? commitsSinceLabel(r.commitsSinceTest) : Object.hasOwn(r, 'commitsSincePush') ? commitsSincePushLabel(r.commitsSincePush) : '';
+  if (stat) {
     const head = el('div', 'tier-titleline');
-    head.append(cmd, el('span', 'mute tier-stat', T(commitsSinceLabel(r.commitsSinceTest))));
+    head.append(cmd, el('span', 'mute tier-stat', T(stat)));
     box.append(head);
   } else box.append(cmd);
   for (const s of r.sections) {

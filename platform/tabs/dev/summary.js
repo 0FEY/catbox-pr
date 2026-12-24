@@ -19,5 +19,6 @@ export function pushSummary(overview) {
 }
 
 export const commitsSinceLabel = count => count === null ? '暂无完成记录' : `上次测试后新增 ${count} 条提交`;
+export const commitsSincePushLabel = count => count === null ? '暂无推送记录' : `上次推送后新增 ${count} 条提交`;
 export const isManualTier = id => id === 'review' || id === 'tester';
 export const issuesFoundLabel = count => Number.isInteger(count) ? `挑出 ${count} 个问题` : '问题数未记录';

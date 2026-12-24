@@ -1,4 +1,4 @@
-// 后台在等：对话挂着的后台任务、子 Agent、定时回来、跨对话派出去没回的，只算这段对话自己的；对话页输入框上面写一行，干完一轮再看、等完了收掉。
+// 输入框上方只显示本对话的后台任务、子 Agent、定时回来和资源排队。
 // 另外 /api/chat/icon 把模板页面引到这段对话的图标（和左栏同一份）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -26,26 +26,20 @@ test('waitingOf：只列这段对话自己的，顺着幕后 Agent 找到派它�
     { id: 'wa', kind: 'job', parent: 'a', name: '定时回来', task: '09:30 回来接着干', phase: 'wait' },
     { id: 'j2', kind: 'job', parent: 'a.b', name: '后台命令', task: '下级的', phase: 'run' },
   ];
-  const relays = [
-    { from: 'a', to: 'x', toName: '记账本', status: 'run', callback: true },
-    { from: 'a', to: 'y', toName: '不回传的', status: 'run', callback: false },
-    { from: 'a', to: 'z', toName: '回过了', status: 'done', callback: true },
-  ];
-  assert.deepEqual(waitingOf(nodes, relays, 'a'), [
+  assert.deepEqual(waitingOf(nodes, 'a'), [
     { kind: 'job', name: '后台命令', task: '上传备份', file: '/tmp/claude-501/x/s/tasks/j1.output' },
     { kind: 'agent', name: 'Explore', task: '查代码' },
     { kind: 'agent', name: 'codex', task: '子任务' },
     { kind: 'wake', name: '', task: '09:30' },
-    { kind: 'relay', name: '记账本', task: '', chat: 'x' },
   ]);
-  assert.deepEqual(waitingOf(nodes, relays, 'a.b'), [{ kind: 'job', name: '后台命令', task: '下级的' }]);
+  assert.deepEqual(waitingOf(nodes, 'a.b'), [{ kind: 'job', name: '后台命令', task: '下级的' }]);
 
   const liveTests = {
     commit: { pid: 100, at: 1, doing: ['核心那批'], chat: 'a' },
     'tpl:media:push': { pid: 101, at: 2, doing: ['npm test'], chat: 'a' },
     'run:200': { pid: 200, at: 3, doing: ['waiting.test.mjs'], chat: 'other' },
   };
-  const withTests = waitingOf(nodes, relays, 'a', liveTests);
+  const withTests = waitingOf(nodes, 'a', liveTests);
   assert.deepEqual(withTests.slice(0, 2), [
     { kind: 'test', name: '提交档', task: '核心那批' },
     { kind: 'test', name: '推送档', task: 'media · npm test' },
@@ -82,7 +76,7 @@ test('/api/chat/icon：引到这段对话的图标', async () => {
 });
 
 test('对话页：后台在等的写在输入框上面，等完了收掉', { skip: browser ? false : '这台机器没装 Playwright（装：node platform/bin/tools.mjs install playwright）' }, async () => {
-  let push = null, items = [{ kind: 'job', name: '后台命令', task: '上传备份到 Drive', file: '/tmp/claude-501/x/s/tasks/j1.output' }, { kind: 'relay', name: '记账本', task: '', chat: 'kid' }], asked = 0;
+  let push = null, items = [{ kind: 'job', name: '后台命令', task: '上传备份到 Drive', file: '/tmp/claude-501/x/s/tasks/j1.output' }, { kind: 'lock', name: 'Windows', task: '换装', chat: 'kid' }], asked = 0;
   const srv = await chatPageServer(async (req, res, p) => {
     if (p === '/api/chat/waiting') { asked++; res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ items })); }
     if (p === '/term/api/open') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end('{"kind":"chat"}'); }
@@ -104,10 +98,10 @@ test('对话页：后台在等的写在输入框上面，等完了收掉', { ski
     const text = await page.$eval('#bgwait', e => e.textContent);
     assert.match(text, /后台/);
     assert.match(text, /上传备份到 Drive/);
-    assert.match(text, /等回话.*记账本/);
+    assert.match(text, /等资源.*Windows/);
     const box = await page.$eval('#bgwait', e => { const r = e.getBoundingClientRect(), t = document.getElementById('text').getBoundingClientRect(); return { above: r.bottom <= t.top, oneLine: r.height < 26 }; });
     assert.ok(box.above && box.oneLine, '在输入框上面，一行');
-    // 能点开：非等回话项打开后台任务详情弹窗并定位到对应项，等回话的直接跳到那段对话；点底条空白/标签也能打开详情弹窗
+    // 后台命令定位到运行详情，资源排队跳到占用方。底条标签打开详情。
     await page.evaluate(() => { window.__opened = []; window.open = u => { window.__opened.push(u); }; window.addEventListener('message', e => { if (e.data?.catbox === 'go') window.__opened.push(`go:${e.data.id}`); }); });
     await page.click('#bgwait button.bgitem >> nth=0');
     await page.click('#bgwait button.bgitem >> nth=1');
@@ -245,7 +239,7 @@ test('parseAgentTrace 与 waitingDetail：提取子 Agent 步数与每步动作�
       push: { pid: 123, at: now - 5000, doing: ['英文界面巡检'], chat: 'a', steps: [{ name: '提交档', ok: true, durationMs: 4200 }] },
     };
     const items = await waitingDetail({
-      nodes, relays: [], id: 'a', liveTests, now,
+      nodes, id: 'a', liveTests, now,
       fg: { agent: 'antigravity', phase: 'run', runAt: now - 8000, items: [{ k: 'me', text: 'hi' }, { k: 'tools', n: 2, list: ['read a.mjs', 'run tests'] }] },
     });
     assert.equal(items.length, 5);
@@ -365,7 +359,7 @@ test('运行概况：前台带上这一轮在做的那句话；测试带平时�
       { k: 'me', text: '把新版打包发出去' },
       { k: 'tools', list: ['跑命令 读配置', '跑命令 打包'], n: 2, at: now - 1000 },
     ] };
-    const base = { nodes: [{ id: 'c', kind: 'talk' }, { id: 'j', kind: 'job', parent: 'c', name: '后台命令', task: '等打包', at: now - 3000, out: log }], relays: [], id: 'c', now, fg,
+    const base = { nodes: [{ id: 'c', kind: 'talk' }, { id: 'j', kind: 'job', parent: 'c', name: '后台命令', task: '等打包', at: now - 3000, out: log }], id: 'c', now, fg,
       liveTests: { push: { chat: 'c', at: now - 60000, doing: ['推送档自动测试'] } }, expect: async tier => (tier === 'push' ? 240000 : 0) };
     const full = await waitingDetail(base);
     const f = full.find(x => x.kind === 'fg');

@@ -1,4 +1,4 @@
-// 多对多：一台手机配几台电脑。配过哪几台由安卓 App 记（CatboxAndroid.hostList），外壳页在手机顶栏左边显示现在连的电脑名（电脑报的 /api/tree computer），
+// 多对多：一台手机配几台电脑。配过哪几台由安卓 App 记（通用桥 host.list），外壳页在手机顶栏左边显示现在连的电脑名（电脑报的 /api/tree computer），
 // 点开列出各台：换过去、移除（先问）、添加；离线小条的「换电脑」开同一个菜单；返回键先关菜单。浏览器里（没有安卓 App）不显示。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

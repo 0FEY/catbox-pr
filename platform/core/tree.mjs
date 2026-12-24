@@ -574,7 +574,7 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
     return { id, name: next };
   }
 
-  async function moveNode({ id, parent = '', beforeId = '' }) {
+  async function moveNode({ id, parent = '', beforeId = '', beforeMove }) {
     const all = await nodes(), n = all.find(x => x.id === id);
     if (!n) throw new Error('没有这段对话');
     if (id === self.id) throw new Error('平台自己不能移动');
@@ -656,6 +656,9 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
     const insideChats = !!chatsDir && path.resolve(n.dir).startsWith(path.resolve(chatsDir) + path.sep);
     const shouldMoveDir = insideChats && !shared && await isDir(n.dir);
 
+    // 所有校验通过后再通知外部停掉待迁移对话的会话（避免校验失败误杀会话，又能在改目录前释放占用）
+    await beforeMove?.();
+
     let nextDir = n.dir;
     if (shouldMoveDir) {
       const stem = dirStem(n.name) || part;
@@ -677,6 +680,9 @@ export function createTree({ home, rootsFile = path.join(home, 'roots.json'), se
         await writeFile(path.join(nextDir, NO_BACKUP_MARK), '');
       }
       await writeChat(nextDir, patch);
+    } else if (p?.hidden && !n.hidden && nextDir) {
+      await writeFile(path.join(nextDir, NO_BACKUP_MARK), '');
+      await writeChat(nextDir, { hidden: true });
     }
 
     // 1. 从旧父级清单摘除

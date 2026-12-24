@@ -23,7 +23,7 @@ const SCRIPT = /\.(?:mjs|cjs|js|ts|py|sh)$/;
 const SHARED = /(?:^|\/)adb\b.*\bfork-server\b|(?:^|\/)ollama\s+serve\b/;
 // Agent 命令行跑后台命令时套在外面的那层 shell：Claude 的命令都先 source 它自己存的 shell 快照
 const AGENT_WRAP = /[\\/]\.claude[\\/]shell-snapshots[\\/]snapshot-/;
-const IDLE_MIN = 15, EMU_GRACE_MS = 3 * 60e3;
+const IDLE_MIN = 15, EMU_GRACE_MS = 3 * 60e3, QUICK_EXIT_MS = 1500;
 // 临时目录的真实路径（Mac 上 /var 是 /private/var 的软链，命令行里常写的是真实路径）
 const realTmp = () => { try { return realpathSync(tmpdir()); } catch { return tmpdir(); } };
 
@@ -96,7 +96,7 @@ async function killDefault(pids, alive) {
 export function createRuns({
   home, tree, rootDir, busy = async () => new Set(), ownPorts = [], shell = shellArgv(), now = Date.now, onChange = null,
   rows = processRows, cwds = cwdMap, listeners = listenersDefault, alive = aliveDefault, kill = pids => killDefault(pids, alive), exists = existsSync, born = startedAt,
-  alerts = null,
+  alerts = null, quickExitMs = QUICK_EXIT_MS,
 }) {
   const book = path.join(home, 'runs.json'), logs = path.join(home, 'logs');
   const temps = [tmpdir(), realTmp(), '/tmp', '/private/tmp', '/private/var/folders'].map(p => path.resolve(p));
@@ -112,6 +112,13 @@ export function createRuns({
     '平台发来的：这是这段对话用 catbox-run 起的后台进程。看日志查清为什么退出；还需要它就修好再起，不需要了就回一句说明，第一行以 ⚠️ 开头。'].join('\n') }).catch(() => {});
   // 登记的进程号还是不是当初那个（进程号会被系统复用）：不是的不收、只划掉；登记时间用真钟（reg），以前的登记看 at
   const same = r => sameProc({ pid: r.pid, at: r.reg || r.at }, { alive, startedAt: born });
+  // 登记的端口上在听的，哪些还是这一条起的：登记的进程活着就都算；它没了，只认之前见过的，或跟它前后脚（一分钟内）起来的。
+  // 不这样分，端口后来给了别的程序，会把别人的当成它的收掉
+  const PORT_NEAR_MS = 60e3;
+  const portOwn = (r, listen, isSame = same(r)) => {
+    const pids = (r.port && listen.get(r.port)) || [];
+    return isSame ? pids : pids.filter(p => (r.portPids || []).includes(p) || Math.abs(born(p) - (r.reg || r.at)) < PORT_NEAR_MS);
+  };
   // 读改写 runs.json 排队：起、认领、停、清扫一次只走一个，免得互相覆盖
   let lock = Promise.resolve();
   const serial = fn => (...a) => { const next = lock.then(() => fn(...a)); lock = next.catch(() => {}); return next; };
@@ -148,17 +155,18 @@ export function createRuns({
     child.on('error', error => { startError = error.message; changed(); });
     // 等待退出结果的调用依赖子进程维持事件循环。
     if (observed) {
-      child.once('close', code => onExit({ code, error: startError, cancelled: stopping.delete(child.pid) }));
+      child.once('close', code => { mine.delete(id); onExit({ code, error: startError, cancelled: stopping.delete(id) }); });
     } else {
       child.unref();
     }
-    // 自己出错退出的（不是我们收的、不是被信号杀的）：报给起它的对话；一秒内就退的 catbox-run 当场已经说了，不再报
-    const bornAt = Date.now();
+    // 自己出错退出的（不是我们收的、不是被信号杀的）：报给起它的对话；起完 1.5 秒内就退的 catbox-run 当场已经说了，不再重复报
+    const bornAt = now();
     mine.add(id);
     child.once('exit', code => {
+      if (!observed) mine.delete(id);
       changed();
       if (!observed && !keepExit) void rm(exitOf(id), { force: true }).catch(() => {});
-      if (observed || stopping.delete(child.pid) || !(code > 0) || !alerts || Date.now() - bornAt < 1000) return;
+      if (observed || stopping.delete(id) || !(code > 0) || !alerts || now() - bornAt < quickExitMs) return;
       void crashed({ id, name: String(name || command.slice(0, 40)), from: String(from), command, cwd: cwd || process.cwd() }, code);
     });
     const runs = await readJson(book, {});
@@ -191,15 +199,16 @@ export function createRuns({
     if (!hit.length) return [];
     const all = await rows();
     for (const r of hit) {
-      // 进程号已经给了别的程序：只按端口收，不碰那个号
-      const fam = same(r) ? [r.pid] : [], walk = p => { for (const k of all.filter(x => x.ppid === p)) { fam.push(k.pid); walk(k.pid); } };
+      // 进程号已经给了别的程序：只按端口收，不碰那个号；只核对一次并立刻登记 stopping（按 id 且仅对当前进程起的登记，防重启续接泄漏与 PID 复用串味）
+      const isSame = same(r);
+      if (isSame && !r.adopted && mine.has(r.id)) stopping.add(r.id);
+      const fam = isSame ? [r.pid] : [], walk = p => { for (const k of all.filter(x => x.ppid === p)) { fam.push(k.pid); walk(k.pid); } };
       if (fam.length) {
         walk(r.pid);
         // 自己是进程组头的，同组的也一起收（命令经 shell 起，底下的可能已经挂到别处）
         for (const x of all) if (x.pgid === r.pid && !fam.includes(x.pid)) fam.push(x.pid);
       }
-      if (r.port) for (const p of (await listeners()).get(r.port) || []) if (!fam.includes(p)) fam.push(p);
-      if (same(r) && !r.adopted) stopping.add(r.pid);
+      if (r.port) for (const p of portOwn(r, await listeners(), isSame)) if (!fam.includes(p)) fam.push(p);
       if (r.keepExit) await writeFile(exitOf(r.id), 'cancelled').catch(() => {});
       await kill(fam.filter(p => p > 1 && p !== process.pid));
       delete runs[r.id];
@@ -243,7 +252,10 @@ export function createRuns({
     const runs = await readJson(book, {}), nodes = await owners(), busyNow = await busy();
     let dirty = false;
     for (const r of Object.values(runs)) {
-      if (!same(r) && !(r.port && (await listeners()).has(r.port))) {
+      const isSame = same(r);
+      const onPort = r.port ? portOwn(r, await listeners(), isSame) : [];
+      if (onPort.some(p => !(r.portPids || []).includes(p))) { r.portPids = onPort; dirty = true; }
+      if (!isSame && !onPort.length) {
         if (!mine.has(r.id) && !r.adopted && !r.keepExit) {
           const code = Number((await readFile(exitOf(r.id), 'utf8').catch(() => '')).trim() || NaN);
           if (badExit(code)) void crashed(r, code);

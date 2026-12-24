@@ -54,5 +54,5 @@ test('新的待议：系统页签和「待办」挂黄点，看过就灭，下�
     assert.equal(await page.evaluate(() => localStorage.getItem('catbox.todoSeen.life')), seenAt);
     await page.locator('#mtop button[data-pane="right"]').click();
     await page.waitForFunction(() => !document.querySelector('#tabs [data-tkey="settings"]')?.hasAttribute('data-new'));
-  } finally { await page.close(); box.server.close(); await rm(top, { recursive: true, force: true }); }
+  } finally { await page.close(); box.server.closeAllConnections?.(); box.server.close(); await rm(top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
 });

@@ -9,7 +9,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlin
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { IS_WIN, command } from '../lib/os.mjs';
+import { IS_WIN, command, psArgs } from '../lib/os.mjs';
 
 const plat = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const appDir = path.join(plat, 'app');
@@ -153,7 +153,11 @@ try {
       cpSync(builtDir, portableDir, { recursive: true });
       const zipFile = path.join(outDir, 'CatBox-Windows-x64.zip');
       rmSync(zipFile, { force: true });
-      execFileSync('zip', ['-r', '-q', zipFile, 'CatBox'], { cwd: zipRoot, stdio: 'pipe' });
+      if (IS_WIN) {
+        execFileSync('powershell.exe', psArgs(`Compress-Archive -Path '${portableDir.replace(/'/g, "''")}' -DestinationPath '${zipFile.replace(/'/g, "''")}' -Force`), { stdio: 'pipe' });
+      } else {
+        execFileSync('zip', ['-r', '-q', zipFile, 'CatBox'], { cwd: zipRoot, stdio: 'pipe' });
+      }
       produced.push(zipFile);
       say(`已生成 ${zipFile}`);
     }

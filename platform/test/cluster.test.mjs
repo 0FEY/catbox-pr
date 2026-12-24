@@ -28,6 +28,12 @@ test('背景任务：后台 codex exec 和未完成的子 Agent 挂在派它的�
     '300 200 00:10 /bin/zsh -c bash run.sh',
     '301 300 00:09 /opt/homebrew/bin/codex exec -m gpt-6-luna -s danger-full-access --json 用 demo 技能打开页面',
     '400 200 00:40 npx @playwright/mcp',
+    '410 200 00:40 /opt/agent/bin/node_repl',
+    '411 200 00:40 /opt/agent/bin/node_repl',
+    '412 200 00:40 /opt/agent/bin/codex-code-mode-host',
+    '413 200 00:40 "/opt/Agent Tools/node_repl" --stdio',
+    '414 200 00:40 node scripts/doctor.mjs /opt/agent/bin/node_repl',
+    '415 200 00:40 npm ls @playwright/mcp',
     '500 1 00:30 codex exec 不归猫窝管的',
   ].join('\n');
   const cwdOf = async () => `p200\nfcwd\nn${projA}\n`;
@@ -42,6 +48,7 @@ test('背景任务：后台 codex exec 和未完成的子 Agent 挂在派它的�
     assert.equal(sub.parent, 'a'); assert.equal(sub.task, '读两篇文章'); assert.match(sub.step, /读网页/);
     const cx = agents.find(n => n.id === 'p301');
     assert.equal(cx.parent, 'a'); assert.equal(cx.agent, 'codex'); assert.equal(cx.task, '用 demo 技能打开页面');
+    assert.deepEqual(nodes.filter(n => n.kind === 'job').map(n => n.id), ['pj300', 'pj414', 'pj415']);
   } finally { await rm(top, { recursive: true, force: true }); }
 });
 
@@ -111,7 +118,7 @@ test('背景任务：带 talks=1 时，范围内正在跑或等你回答的对�
     assert.deepEqual(nodes.map(n => [n.id, n.busy, n.phase]), [['a', 'run', 'run'], ['a.x', 'ask', 'wait']]);
     const all = await c.snapshot('catbox', { talks: true });
     assert.deepEqual(all.nodes.map(n => n.id).sort(), ['a', 'a.x', 'b']);
-    // 前台停了、后台还在跑测试或等别的对话回话的（waits 给的）也列上，不带 busy；不带 talks=1 不列；waits 出错不影响
+    // 前台停了、后台仍有测试的对话也列上，不带 busy。
     const w = createCluster({ tree, selfDir: self, claudeDir: path.join(top, 'claude'), ps, phases, waits: () => ['a.y', 'zz'] });
     assert.deepEqual((await w.snapshot('a', { talks: true })).nodes.map(n => [n.id, n.busy, n.phase]), [['a', 'run', 'run'], ['a.x', 'ask', 'wait'], ['a.y', undefined, 'anchor']]);
     assert.deepEqual((await w.snapshot('a')).nodes, []);
@@ -181,7 +188,7 @@ test('背景任务：Antigravity 的后台命令、工作流、子 Agent 和定�
   try {
     const { nodes } = await createCluster({ tree, selfDir: self, claudeDir: path.join(top, 'claude'), agyDir, ps: async () => '', sessions, now: () => now }).snapshot('a');
     assert.deepEqual(nodes.filter(n => n.kind === 'talk').map(n => n.id), ['a']);
-    const items = waitingOf(nodes, [], 'a');
+    const items = waitingOf(nodes, 'a');
     assert.equal(items.length, 3);
     assert.deepEqual(items.find(x => x.kind === 'job'), { kind: 'job', name: '后台命令', task: '打包并跑测试', file: taskLog });
     assert.deepEqual(items.find(x => x.kind === 'agent'), { kind: 'agent', name: '图标生成器', task: '画生活图标' });
@@ -291,7 +298,7 @@ test('Antigravity 子 Agent：异常报错停下、说完回复静默 idle、超
   const sessions = async () => [{ id: 'a', agent: 'antigravity', native: convId, phase: 'done', startedAt: now - 300e3 }];
   try {
     const { nodes } = await createCluster({ tree, selfDir: self, claudeDir: path.join(top, 'claude'), agyDir, ps: async () => '', sessions, now: () => now }).snapshot('a');
-    const items = waitingOf(nodes, [], 'a');
+    const items = waitingOf(nodes, 'a');
     assert.deepEqual(items.map(x => x.name), ['正在干活子Agent'], '已 ERROR 的子 Agent 不再挂在后台条里');
   } finally { await rm(top, { recursive: true, force: true }); }
 });
@@ -335,6 +342,6 @@ test('背景任务：派它的对话进程还活着时，子 Agent 只看记录�
   try {
     const { nodes } = await createCluster({ tree, selfDir: self, claudeDir, ps, cwdOf, now: () => now }).snapshot();
     assert.deepEqual(nodes.filter(n => n.kind === 'agent').map(n => n.id), ['squiet']);
-    assert.deepEqual(waitingOf(nodes, [], 'a').map(x => x.task), ['跑一整套长测试'], '左栏照样算后台忙');
+    assert.deepEqual(waitingOf(nodes, 'a').map(x => x.task), ['跑一整套长测试'], '左栏照样算后台忙');
   } finally { await rm(top, { recursive: true, force: true }); }
 });

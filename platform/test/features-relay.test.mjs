@@ -90,7 +90,8 @@ test('跨 Session 原生通信（relay.mjs）：按名寻址、休眠只读、�
     const note = await talks.notes('catbox');
     assert.match(note, /\/api\/chat\/send/);
     assert.match(note, /\/api\/chat\/read/);
-    assert.match(note, /派子 Agent 不用等用户开口/);
+    assert.match(note, /派发成功后结束本轮/);
+    assert.match(note, /安全与协作底线/);
 
     // 2. 只读休眠对话（读本地 chat-cache，不唤醒进程）
     const peek = await relay.read('自媒体', 5);
@@ -113,9 +114,10 @@ test('跨 Session 原生通信（relay.mjs）：按名寻址、休眠只读、�
     assert.equal(asyncRes.ok, true);
     assert.equal(asyncRes.started, true);
     assert.equal(asyncRes.callback, true);
-    // 发起方这一轮跑完，回传才送得进去；送到为止
-    state.get('catbox').phase = 'done';
-    await until(() => state.get('catbox').items.some(x => x.k === 'me' && x.text.includes('剪辑完成')), '异步完成后回传到发起方');
+    // 模拟发起方结束后回收，结果到达时由平台唤醒。
+    state.delete('catbox');
+    await until(() => state.get('catbox')?.items.some(x => x.k === 'me' && x.text.includes('剪辑完成')), '回收后的发起方仍能收到回传');
+    assert.ok(woken.includes('catbox'));
     const delivered = state.get('catbox').items.find(x => x.text.includes('【跨对话回复'));
     assert.ok(delivered && delivered.text.includes('剪辑完成'), '异步完成后应自动回传给发起方');
     assert.equal(delivered.text.includes('正在等后台任务完成'), false, '回传不应混入中途过渡提示');

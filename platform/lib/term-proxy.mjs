@@ -10,8 +10,12 @@ i{display:inline-block;width:6px;height:6px;margin:0 3px;border-radius:50%;backg
 @keyframes b{50%{opacity:.25}}p{margin:10px 0 0;white-space:nowrap}</style></head>
 <body><main style="text-align:center"><div><i></i><i></i><i></i></div><p id="t">对话服务正在启动</p></main>
 <script>
-const q=new URLSearchParams(location.search),l=q.get('lang')||(()=>{try{return localStorage.getItem('catbox-lang')}catch{return null}})()||'zh';
-if(l==='en')document.getElementById('t').textContent='Starting the chat service';
+const applyLang=v=>{document.getElementById('t').textContent=v==='en'?'Starting the chat service':'对话服务正在启动'};
+const q=new URLSearchParams(location.search),ql=q.get('lang');
+const sl=(()=>{try{return localStorage.getItem('catbox.lang')}catch{return null}})();
+const bl=/^zh\\b/i.test(navigator.language||'')?'zh':'en';
+applyLang(ql==='zh'||ql==='en'?ql:(sl==='zh'||sl==='en'?sl:bl));
+addEventListener('message',e=>{if(e.data?.catbox==='lang'&&(e.data.lang==='zh'||e.data.lang==='en'))applyLang(e.data.lang)});
 const tick=async()=>{try{const r=await fetch(location.href,{cache:'no-store',headers:{Accept:'application/json'}});if(r.ok){location.reload();return}}catch{}setTimeout(tick,2000)};setTimeout(tick,2000);
 </script></body></html>`;
 const wantsPage = req => req.method === 'GET' && /text\/html/.test(req.headers.accept || '');
@@ -30,7 +34,15 @@ export function createTermProxy({ termInfo }) {
   };
   return async function term(req, res, url) {
     const origin = req.headers.origin;
-    if (req.method !== 'GET' && origin && origin.replace(/^https?:\/\//, '') !== req.headers.host) { res.writeHead(403); return res.end(); }
+    if (req.method !== 'GET' && origin) {
+      let ok = false;
+      try {
+        const o = new URL(origin);
+        const wantProto = req.socket?.encrypted ? 'https:' : 'http:';
+        ok = o.protocol === wantProto && o.host.toLowerCase() === String(req.headers.host || '').toLowerCase();
+      } catch { ok = false; }
+      if (!ok) { res.writeHead(403); return res.end(); }
+    }
     const sub = url.pathname.slice('/term'.length);
     // 对话服务的关停接口只允许本机收工脚本直接拿 term.json 口令调，绝不经 /term/ 代理暴露给前端或配对设备
     if (sub === '/api/quit' || sub.startsWith('/api/quit/')) {

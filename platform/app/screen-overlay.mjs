@@ -121,6 +121,7 @@ export function startScreenOverlay({ home, BrowserWindow, screen, headless = fal
     const b = overlayBounds(screen.getPrimaryDisplay().workArea);
     win = new BrowserWindow({
       ...b,
+      ...(isMac ? { type: 'panel' } : {}),
       frame: false,
       transparent: true,
       resizable: false,
@@ -138,14 +139,16 @@ export function startScreenOverlay({ home, BrowserWindow, screen, headless = fal
     try { win.setIgnoreMouseEvents(true, { forward: true }); } catch { /* ignore */ }
     try { win.setAlwaysOnTop(true, isMac ? 'screen-saver' : 'floating'); } catch { /* ignore */ }
     if (isMac) {
-      try { win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* ignore */ }
+      // 必须带 skipTransformProcessType: true，否则 Electron 会调用 TransformProcessType 把整个 CatBox.app 永久降级为 UIElementApplication（Accessory），
+      // 导致主窗口失去顶部菜单栏、Dock 浮在全屏上方退不回去且无法退出全屏
+      try { win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true }); } catch { /* ignore */ }
     }
     win.on('closed', () => { win = null; lastSig = ''; });
     return win;
   };
 
-  async function refreshMeta() {
-    if (Date.now() - metaAt < 30e3) return;
+  async function refreshMeta(force = false) {
+    if (!force && Date.now() - metaAt < 30e3) return;
     metaAt = Date.now();
     const [tree, theme] = await Promise.all([
       fetch(`${home}api/tree`, { signal: AbortSignal.timeout(2500) }).then(r => (r.ok ? r.json() : null)).catch(() => null),
@@ -160,7 +163,7 @@ export function startScreenOverlay({ home, BrowserWindow, screen, headless = fal
     const data = await fetch(`${home}api/locks`, { signal: AbortSignal.timeout(2500) }).then(r => (r.ok ? r.json() : null)).catch(() => null);
     const holder = pickScreenHolder(data);
     if (!holder) { hide(); return; }
-    await refreshMeta();
+    await refreshMeta(!!(holder.chat && !nameMap.has(holder.chat)));
     const chatName = nameMap.get(holder.chat) || '';
     const sig = `${lang}|${holder.chat}|${chatName}|${holder.what}`;
     const w = ensureWin();
@@ -197,7 +200,8 @@ export function startScreenOverlay({ home, BrowserWindow, screen, headless = fal
         while ((idx = buf.indexOf('\n\n')) >= 0) {
           const block = buf.slice(0, idx);
           buf = buf.slice(idx + 2);
-          if (/^event:\s*procs\b/m.test(block)) syncSoon();
+          if (/^event:\s*(?:tree|theme)\b/m.test(block)) { metaAt = 0; syncSoon(); }
+          else if (/^event:\s*procs\b/m.test(block)) syncSoon();
         }
       }
     } catch { /* 服务重启或断开时稍后重连 */ }

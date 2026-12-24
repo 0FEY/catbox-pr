@@ -1,6 +1,6 @@
 ---
 name: mac-computer-use
-description: 在 Mac 上操控桌面应用和平台发布/后台网页、录屏。Agent 自带 computer use 工具时优先用它，没有才用本技能。分两种模式：后台模式（scripts/mac-ax，AX 读写 + 窗口截屏 + 本地 OCR，不抢焦点、不动鼠标）给桌面应用用；前台模式（scripts/human，真鼠标真键盘，轨迹、速度、落点、按键节奏都像人）用于平台发布页、创作者后台以及 AX 摸不到的界面。普通网页优先用 Agent 自带的、能操作主 Chrome 的浏览器工具，没有或用不了再用 browser-chrome。Prefer the agent's built-in computer use tool when available; otherwise use this skill to control macOS apps in the background via AX (mac-ax) and drive publishing/creator-studio web pages in the foreground with human-like input (human). For ordinary web pages prefer the agent's own tool that drives the user's main Chrome; fall back to browser-chrome.
+description: 在 Mac 上操控桌面应用、录屏，以及在自媒体平台防风控互动环节提供拟人慢速前台操作。Agent 自带 computer use 工具时优先用它，没有才用本技能。默认走快通道：后台模式（scripts/mac-ax，AX 读写 + 窗口截屏 + 本地 OCR，不抢焦点）或快速前台（scripts/human --fast）；仅在与自媒体平台直接互动（发布、创作者后台、页面抓取）防风控时，才用不带 --fast 的拟人慢速模式。普通网页优先用 Web Search / 隔离 browser / Agent 自带主 Chrome 工具 / browser-chrome。Prefer the agent's built-in computer use tool when available; otherwise use mac-ax (background) or human --fast for ordinary desktop tasks, and reserve slow human-like foreground input (human without --fast) exclusively for anti-bot-sensitive creator platform publishing and scraping.
 ---
 
 # 操控 Mac：后台模式和前台模式
@@ -11,13 +11,14 @@ description: 在 Mac 上操控桌面应用和平台发布/后台网页、录屏�
 
 | 对象 | 用哪个方式 | 为什么 |
 |---|---|---|
-| 普通网页（查资料、看邮件、学校门户、图书馆预约等） | **Agent 自带的、能操作主 Chrome 的浏览器工具**，没有或用不了再用 `browser-chrome` | 直接操作主 Chrome 标签页，不占键鼠、速度快，用完关掉标签页 |
-| 平台发布页与创作者后台（防检测 / 防限流） | **前台模式** `human` | 平台会检测浏览器自动化或无轨迹点击；真鼠标真键盘在主 Chrome 前台操作，轨迹和按键节奏像人 |
-| 桌面应用（备忘录、访达、系统设置……） | **后台模式** `mac-ax` | 不抢焦点、不动鼠标，用户照常用电脑 |
-| 系统文件选择框、自绘画布、AX 摸不到的地方 | **前台模式** `human` | 后台够不着 |
+| 公开网页 / 查资料 / 查旅游信息 | **Web Search / 脚本 / 隔离无头 `browser`** | 毫秒级读内容，不碰屏幕不抢键鼠 |
+| 需登录态的普通网页（看邮件、学校门户、订票、图书馆等） | **Agent 自带的、能操作主 Chrome 的浏览器工具**，没有或用不了再用 `browser-chrome` | 直接操作主 Chrome 标签页，不占键鼠、速度快，用完关掉标签页 |
+| 桌面应用（备忘录、访达、系统设置……） | **后台模式 `mac-ax`**（或自带 computer use） | 不抢焦点、不动鼠标、快，用户照常用电脑 |
+| 系统文件选择框、自绘画布、AX 摸不到的普通界面 | **快速前台 `human --fast`**（或自带 computer use） | 跳过拟人轨迹与慢停顿，直达坐标，速度快 |
+| **自媒体平台互动（发布、创作者后台、抓数/读评论）** | **拟人慢速前台 `human`（不加 `--fast`）** | 仅此环节防平台风控限流：真鼠标在主 Chrome 前台操作，走曲线轨迹与人类随机停顿 |
 
-- **普通网页优先用 Agent 自带的、能操作主 Chrome 的浏览器工具（应用内置的浏览器面板没有登录态，不算），没有或用不了再用 `browser-chrome`；只有平台发布和后台页面走前台真鼠标（`human`）**。
-- 走前台模式操作平台发布与后台页面时，只用主 Chrome（用户平常用的那个、已登录的），不用 CatBox 应用里内置的网页、不用独立隔离的浏览器、不另开浏览器或配置，也不用 Chrome 扩展类工具（自带的或 `browser-chrome`）去碰平台发布和后台页面（防留下被接管的痕迹）。
+- **普通网页与本机桌面一律走快通道**（公开网页用 Web Search / `browser`；需登录普通网页优先用 Agent 自带的、能操作主 Chrome 的浏览器工具，没有或用不了再用 `browser-chrome`，应用内置浏览器面板没有登录态不算；普通前台操作加 `--fast` 或直接用自带 computer use，**不刻意加 0.5–3 秒停顿**）。
+- **仅在与自媒体平台直接互动（发布、创作者后台、页面抓取）时才启用拟人慢速前台**（`human` 不加 `--fast`），且只用主 Chrome，不用 CatBox 内置网页、隔离浏览器或扩展工具去碰自媒体平台后台。
 - 在网页上**读**可以走后台：`mac-ax tree Chrome` 读控件和坐标、`mac-ax ocr Chrome` 认字、`mac-ax shot` 截图，网页察觉不到；**动**（点、打字、滚、拖）只走前台 `human`。
 - 不可撤回的操作（付款、发送、公开、删除）无论哪个模式，执行前都先问用户。
 
@@ -93,18 +94,15 @@ AX="$HOME/CatBox/skills/mac-computer-use/scripts/mac-ax"
 
 ---
 
-## 二、前台模式（平台发布与后台页面，以及后台够不着的地方）
+## 二、前台模式（快速直达 `--fast` 与自媒体防风控拟人慢速）
 
-Agent 自带 computer use 工具（截屏、点、打字）的，前台操作平台发布与后台页面先用它；没有才用下面的 `human`。下面的规矩（先告诉用户、切到前台、先看再动、步骤之间停一停、异常就停下问）两种都照做。
+- **非风控普通界面**（普通桌面弹窗、系统文件选择框、自绘画布等）：优先用 Agent 自带 computer use，或给 `human` 加 **`--fast`**（直接瞬间移位/点击/粘贴，跳过贝塞尔曲线与人类随机停顿，速度快）。
+- **自媒体平台防风控互动**（发布、创作者后台、平台网页抓取）：**不加 `--fast`**，用 `human` 默认拟人慢速节奏（鼠标走不规则弯路、先快后慢、带手抖与小步修正，按键长短和间隔不一，步骤间 `pause 800 2500`）。首次运行自动编译（和 `mac-ax` 共用缓存目录）。坐标是屏幕逻辑点，`mac-ax tree` / `ocr` 给的坐标直接能用。
 
 ```bash
 HU="$HOME/CatBox/skills/mac-computer-use/scripts/human"
-```
-
-`human` 发真的鼠标键盘事件，做得像人：鼠标走不规则的弯路（有时 S 形、有时略弯，不是完美弧线）、先快后慢、带手抖；不一下点准，而是先一大步甩到附近（多半差一点、有时冲过头，偏差跟距离成正比），再看着光标小步修正一到三下进到按钮里，按钮越小修得越多，到了偶尔再挪一两个点；落点在按钮框里随机偏，不总在正中；移到了停一下再按，按下抬起之间有长有短；打字每个键间隔不一，偶尔停顿。首次运行自动编译（和 `mac-ax` 共用缓存目录）。坐标是屏幕逻辑点，`mac-ax tree` / `ocr` 给的坐标直接能用。
-
-```bash
-"$HU" click 640 400 --box 120x36     # 点按钮：给按钮宽高，落点在框里随机；--double 双击、--right 右键
+"$HU" click 640 400 --fast           # 普通桌面/非风控界面：快速直达点击
+"$HU" click 640 400 --box 120x36     # 自媒体防风控拟人点击：给按钮宽高，落点在框里随机；--double 双击、--right 右键
 "$HU" move 640 400                    # 只移过去（悬停）
 "$HU" type 'hello 123'                # 逐字敲英文、数字、标点
 "$HU" paste '中文标题'                # 中文和长文字走粘贴：⌘V 也按人的节奏按，贴完把剪贴板原样还原
@@ -118,14 +116,14 @@ HU="$HOME/CatBox/skills/mac-computer-use/scripts/human"
 
 **规矩**：
 
-1. 开始前跟用户说一句：「接下来要用前台操控屏幕，先别动鼠标键盘，做完告诉你。」用户在用电脑时不开始。在 CatBox 里运行时，先占 `screen` 锁亮起屏幕右上角「请勿操作键鼠」浮窗（`human` 每次执行前台操作会自动续占 `screen` 锁；使用 Agent 自带 computer use 工具时，开始前调 `POST http://127.0.0.1:4500/api/locks/take` 传 `{"name":"screen","chat":"<对话编号>","what":"正在做什么","hold":true}`，做完调 `POST /api/locks/give` 传 `{"name":"screen","chat":"<对话编号>","hold":true}` 收掉浮窗）。
+1. 开始前跟用户说一句：「接下来要用前台操控屏幕，先别动鼠标键盘，做完告诉你。」用户在用电脑时不开始。在 CatBox 里运行时，先占 `screen` 锁亮起屏幕右上角「请勿操作键鼠」浮窗（`human` 每次执行前台操作会自动续占 `screen` 锁；使用 Agent 自带 computer use 工具时，开始前向 `${CATBOX_API:-http://127.0.0.1:4500}/api/locks/take` 发 POST（带请求头 `X-Catbox: 1`）传 `{"name":"screen","chat":"<对话编号>","what":"正在做什么","hold":true}`，做完向 `/api/locks/give` 发 POST（带 `X-Catbox: 1`）传 `{"name":"screen","chat":"<对话编号>","hold":true}` 收掉浮窗）。
 2. 先把要操作的窗口切到前台（`osascript -e 'tell application "Google Chrome" to activate'`），网页要在前台、可见、有焦点时才动。
 3. 每一步先看再动：`mac-ax tree "Google Chrome" --find …` 拿按钮坐标和大小，读不到用 `mac-ax ocr` 或截图；点的时候把宽高交给 `--box`。
 4. 点、打字、滚动、拖动、按键全用 `human`；不用 `cliclick`、`osascript keystroke` 直接点或打字（瞬移、没有节奏），也不用 `mac-ax click/set` 动网页。
 5. 中文用 `human paste`，英文短词用 `human type`。**地址栏一律粘贴、不逐字敲**：`human key l --cmd` 选中地址栏，`human paste '<完整网址>'`，再 `human key enter`；自带 computer use 工具的也一样，⌘L 后用工具的剪贴板或 `pbcopy` 放好网址、按 ⌘V，原来剪贴板里的内容用完放回去。
 6. 步骤之间用 `human pause` 停一停（一般 0.5–3 秒，看完页面再动，长短不一），不连珠炮。
 7. `human` 退出码 3 表示鼠标被人动过（离上一步停的位置变了）：立刻停手问用户，不加 `--force` 硬来。
-8. 做完把鼠标移到不碍事的地方，释放 `screen` 锁（`POST /api/locks/give` 传 `{"name":"screen","chat":"<对话编号>","hold":true}`）收掉屏幕浮窗，告诉用户「做完了，可以用电脑了」。
+8. 做完把鼠标移到不碍事的地方，释放 `screen` 锁（向 `${CATBOX_API:-http://127.0.0.1:4500}/api/locks/give` 发 POST，带请求头 `X-Catbox: 1`，传 `{"name":"screen","chat":"<对话编号>","hold":true}`）收掉屏幕浮窗，告诉用户「做完了，可以用电脑了」。
 
 ### 截屏
 

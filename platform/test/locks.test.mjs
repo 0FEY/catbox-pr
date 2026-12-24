@@ -88,9 +88,9 @@ test('锁：排队会通知资源页，只读查询不抢先授锁，清扫后�
 
 test('在等资源的对话：左栏算后台忙，任务里列出等的是谁占着的哪个资源', () => {
   const waits = [{ chat: 'b', name: 'windows', holder: { chat: 'a', what: '换装' } }];
-  assert.ok(busyInBackground([], [], {}, waits).has('b'));
-  assert.deepEqual(waitingOf([], [], 'b', {}, waits), [{ kind: 'lock', name: 'windows', task: 'a 在换装', chat: 'a' }]);
-  assert.deepEqual(waitingOf([], [], 'a', {}, waits), []);
+  assert.ok(busyInBackground([], {}, waits).has('b'));
+  assert.deepEqual(waitingOf([], 'b', {}, waits), [{ kind: 'lock', name: 'windows', task: 'a 在换装', chat: 'a' }]);
+  assert.deepEqual(waitingOf([], 'a', {}, waits), []);
 });
 
 test('withLock：有人占着就排队、说一声谁占着，轮到了做、做完放；连不上平台直接做', async () => {

@@ -330,3 +330,38 @@ test('安全：超过 12MB 请求体返回完整 HTTP 413 JSON 响应而非粗�
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('安全：/api/devices/* 写接口同样校验 Origin，拦截恶意跨站与 Origin: null', async () => {
+  const { createPlatform } = await import('../lib/server.mjs');
+  const root = await mkdtemp(path.join(tmpdir(), 'cb-dev-origin-'));
+  const srv = createPlatform({
+    devices: {
+      check: async () => null,
+      list: async () => [],
+      newCode: () => '0123456789abcdef01',
+      pinOf: () => '123456',
+      remove: async () => false,
+      setWeb: async () => ({ enabled: false }),
+    },
+    term: async () => {},
+    root,
+  });
+  try {
+    await new Promise(r => srv.server.listen(0, '127.0.0.1', r));
+    const port = srv.server.address().port;
+    for (const ep of ['/api/devices/pair', '/api/devices/web', '/api/devices/remove']) {
+      for (const origin of ['https://evil.example', 'null']) {
+        const r = await fetch(`http://127.0.0.1:${port}${ep}`, {
+          method: 'POST',
+          headers: { 'X-Catbox': '1', 'Content-Type': 'application/json', Origin: origin },
+          body: '{}',
+        });
+        assert.equal(r.status, 403, `${ep} 应拦截 Origin=${origin}`);
+      }
+    }
+  } finally {
+    srv.server.closeAllConnections?.();
+    await new Promise(r => srv.server.close(r));
+    await rm(root, { recursive: true, force: true });
+  }
+});

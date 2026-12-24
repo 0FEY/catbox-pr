@@ -2,7 +2,7 @@
 import { mountSched } from './sched.js';
 import { createDeps } from './deps.js';
 import { parseTriage } from './triage.js';
-import { pushSummary, commitsSinceLabel, isManualTier, issuesFoundLabel, summaryLine } from './summary.js';
+import { pushSummary, commitsSinceLabel, commitsSincePushLabel, isManualTier, issuesFoundLabel, summaryLine } from './summary.js';
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const post = (u, data = {}) => fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Catbox': '1' }, body: JSON.stringify(data) }).catch(e => { throw e instanceof TypeError ? new Error('没连上，稍后再试') : e; }).then(async r => { const j = await r.json().catch(() => null); return r.ok ? j : { ...(j && typeof j === 'object' ? j : {}), ok: false, error: j?.error || '没连上，稍后再试' }; });
@@ -161,20 +161,21 @@ function drawTiers(tiers, { pushPending, pushOverview } = {}) {
     const pushHistory = isPlatform && t.id === 'push';
     const manual = isManualTier(t.id);
     const manualStats = Object.hasOwn(t, 'commitsSinceTest');
+    const pushStats = Object.hasOwn(t, 'commitsSincePush');
     const row = el('div', 'tier');
     row.dataset.tier = t.id;
     const head = el('div', 'tier-head');
     const name = el('button', 'tier-title');
     name.type = 'button';
     name.append(el('span', 'tier-name', t.name));
-    if (pushHistory || manualStats) name.title = t.command;
+    if (pushHistory || manualStats || pushStats) name.title = t.command;
     else name.append(el('code', 'tier-cmd', t.command));
     name.append(el('span', 'tier-more', '›'));
     name.onclick = pushHistory ? openPushHistory : () => openTier(t);
-    if (pushHistory || manualStats) {
+    if (pushHistory || manualStats || pushStats) {
       const titleLine = el('div', 'tier-titleline');
       titleLine.append(name);
-      const stats = manualStats ? commitsSinceLabel(t.commitsSinceTest) : Number.isInteger(pushPending) ? `${pushPending} 条待测提交` : '';
+      const stats = manualStats ? commitsSinceLabel(t.commitsSinceTest) : pushStats ? commitsSincePushLabel(t.commitsSincePush) : Number.isInteger(pushPending) ? `${pushPending} 条待测提交` : '';
       if (stats) titleLine.append(el('span', 'mute tier-stat', stats));
       head.append(titleLine);
     } else head.append(name);
@@ -521,14 +522,14 @@ function openSwarm(picks) {
 }
 
 // —— 进行中：哪段对话在跑、在做哪件事、到第几步、跑了多久、后台的测试还要多久 ——
-// 在跑的对话（/api/cluster?talks=1 列出的：前台在跑的带 busy，前台停了、后台还有命令、测试、子 Agent 或在等别的对话回话的也在）加上挂着执行中待办的对话，各取一份运行概况（/api/chat/waiting/detail?brief=1），页面看得见时每 2 秒一次
+// 列出在跑或有执行中待办的对话，页面可见时定期刷新运行概况。
 // 「进行中」单独一栏（任务页三栏：进行中、待办 / 待议、定时），只建一次，待办重画时原样挂回去
 const liveGrp = el('section', 'group live-sec'), liveHead = el('div', 'gname'), liveBox = el('div', 'live-runs');
 liveGrp.append(liveHead, liveBox);
 let liveDoing = [], liveTalks = new Map(), liveDetail = new Map(), liveTimer = 0, liveBusy = false, liveLoaded = false;
 const clockOf = ms => { const s = Math.max(0, Math.floor((ms || 0) / 1000)); return s >= 3600 ? `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
 const minsOf = ms => { const m = Math.max(1, Math.round(ms / 60000)); return m >= 60 ? `${Math.floor(m / 60)} 小时 ${m % 60} 分钟` : `${m} 分钟`; };
-const BG_KIND = { test: '测试', job: '后台命令', agent: '子 Agent', relay: '等对话回话', wake: '定时回来', monitor: '后台命令' };
+const BG_KIND = { test: '测试', job: '后台命令', agent: '子 Agent', wake: '定时回来', monitor: '后台命令' };
 const runChatOf = it => it.runBy || targetOf(it);
 async function tickLive() {
   if (activeTab !== 'todo') { clearInterval(liveTimer); liveTimer = 0; return; }

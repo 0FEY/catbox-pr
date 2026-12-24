@@ -11,6 +11,7 @@ import { BUILTIN_AGENTS } from '../lib/agent/agents.mjs';
 
 export const VERSION_INTERVAL = 12 * 3600e3;
 export const versionNumber = value => /\b\d+\.\d+\.\d+\b/.exec(String(value || ''))?.[0] || '';
+export const installedFileAt = info => Math.max(Number(info?.birthtimeMs) || 0, Number(info?.mtimeMs) || 0);
 
 function newer(latest, current) {
   if (!latest || !current) return false;
@@ -69,7 +70,7 @@ async function localVersion(agent) {
   ]);
   const current = versionNumber(text);
   const models = agent === 'claude' && current ? await claudeCatalog(bin).catch(() => ({})) : {};
-  return { channel, current, fileAt: info?.birthtimeMs || info?.mtimeMs || 0, models };
+  return { channel, current, fileAt: installedFileAt(info), models };
 }
 
 async function releaseVersion(agent, channel) {

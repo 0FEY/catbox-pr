@@ -155,9 +155,11 @@ test('主服务中途重启：还在跑的接回来、照样拦重复，重启�
       all.push(two);
       await two.jobs.resume(() => ({ changed: async () => { two.changed = true; } }));
       assert.equal(two.jobs.state('push').running, true);
+      assert.deepEqual(two.jobs.runningChats(), ['demo']);
       assert.equal((await two.jobs.start('push', { chatId: 'demo', title: '推送', command: ['git', 'push'] })).status, 409);
       await writeFile(flag, '');
       await two.over;
+      assert.deepEqual(two.jobs.runningChats(), []);
       await waitBook(b => !b.push, 'push 清理');
       assert.deepEqual([two.jobs.state('push').ok, two.changed, two.lines], [true, true, ['推送 · 完成']]);
     }

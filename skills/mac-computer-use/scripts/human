@@ -30,13 +30,16 @@ fi
 # 前台真正动键鼠时顺手续占猫窝的 screen 锁，让屏幕右上角浮窗亮起提醒用户别动键鼠（不阻塞、不影响脱离 CatBox 独立使用）
 if (( $# > 0 )) && [[ "$1" != "where" && "$1" != "-h" && "$1" != "--help" && " $* " != *" --dry "* ]]; then
   _cb_chat="${CATBOX_CHAT_ID:-${CATBOX_EDIT_ID:-}}"
-  _cb_url="${CATBOX_URL:-http://127.0.0.1:4500}"
+  _cb_url="${CATBOX_LOCK_API:-${CATBOX_API:-${CATBOX_URL:-http://127.0.0.1:${CATBOX_PORT:-4500}}}}"
   if [[ -n "$_cb_chat" ]]; then
     _cb_what="${CATBOX_SCREEN_WHAT:-前台操控（$1）}"
-    /usr/bin/curl -sS -m 0.4 -X POST "${_cb_url%/}/api/locks/take" \
-      -H 'Content-Type: application/json' -H 'X-Catbox: 1' \
-      -d "{\"name\":\"screen\",\"chat\":\"${_cb_chat//\"/}\",\"what\":\"${_cb_what//\"/}\",\"hold\":true}" \
-      >/dev/null 2>&1 || true
+    _cb_body="$(/usr/bin/python3 -c 'import json,sys; print(json.dumps({"name":"screen","chat":sys.argv[1],"what":sys.argv[2],"hold":True}, ensure_ascii=False))' "$_cb_chat" "$_cb_what" 2>/dev/null || true)"
+    if [[ -n "$_cb_body" ]]; then
+      /usr/bin/curl -sS -m 0.4 -X POST "${_cb_url%/}/api/locks/take" \
+        -H 'Content-Type: application/json' -H 'X-Catbox: 1' \
+        -d "$_cb_body" \
+        >/dev/null 2>&1 || true
+    fi
   fi
 fi
 

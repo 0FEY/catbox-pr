@@ -9,7 +9,7 @@ import { IMAGE_AGENTS, IMAGE_NAMES, claudeDefaultModel, localImageReady } from '
 import { agentEnv } from './proc.mjs';
 import { createUsage } from './usage.mjs';
 import { HISTORY_CHARS, LEVELS, claudeWork, codexWork, handoffCommand, handoffPrompt, handoffText, itemsWork, latestCodex, transcript, work } from './handoff.mjs';
-import { spawnCommand } from '../os.mjs';
+import { killTree, spawnCommand } from '../os.mjs';
 import { readJson, writeJson } from './jsonfile.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -50,8 +50,9 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
     if (!cmd) throw new Error('这个 Agent 不支持命令行一键登录');
     if (loginJobs.has(agent)) return { ok: true, agent, running: true };
     const [bin, args] = cmd;
-    const child = spawnCommand(bin, args, { cwd: tmpdir(), env: agentEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
-    const tm = setTimeout(() => { try { child.kill('SIGTERM'); } catch { /* 忽略 */ } }, 5 * 60000);
+    const child = spawnCommand(bin, args, { cwd: tmpdir(), env: agentEnv(), stdio: ['ignore', 'ignore', 'ignore'], group: true });
+    const tm = setTimeout(() => { killTree(child.pid, 'SIGTERM'); }, 5 * 60000);
+    tm.unref?.();
     loginJobs.set(agent, child);
     const done = code => {
       clearTimeout(tm);
@@ -377,7 +378,7 @@ export function createSwitch({ agents, chat, store: edit, dir, codexRoot, wait =
         const byModel = Object.fromEntries(await Promise.all(many.map(async m => [m, await usage.forModel(agent, m)])));
         const authNeeded = !!(await usage.authNeeded?.(agent));
         send(200, { windows, byModel, authNeeded });
-      } catch (e) { send(200, { windows: [], byModel: {}, authNeeded: false, error: String(e.message || e).slice(0, 200) }); }
+      } catch { send(200, { windows: [], byModel: {}, authNeeded: false, error: '暂时读不到用量' }); }
       return true;
     }
     const answer = async run => { const j = (await body()) || {}; try { send(200, await run(j)); } catch (e) { send(400, { error: String(e.message || e).slice(0, 200) }); } return true; };

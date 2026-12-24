@@ -85,5 +85,5 @@ test('简介里的「规范」页：等的时候转圈，按级列出，能搜',
     await page.waitForFunction(() => [...document.querySelectorAll('.setnav')].some(n => n.offsetParent && n.querySelector('button')));
     const items = await page.$$eval('.setnav', l => [...l.find(n => n.offsetParent).querySelectorAll('button')].map(e => e.textContent));
     assert.ok(items.includes('文档') && !items.includes('简介'), `系统子菜单：${items}`);
-  } finally { await page.close(); box.server.close(); await rm(f.top, { recursive: true, force: true }); }
+  } finally { await page.close(); box.server.closeAllConnections?.(); box.server.close(); await rm(f.top, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
 });

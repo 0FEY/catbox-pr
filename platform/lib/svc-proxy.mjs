@@ -35,9 +35,17 @@ function rewriteHtml(html, port) {
 export function createSvcProxy({ allowedPorts, ownPorts = async () => [], onUse = () => {}, wake = null }) {
   async function handle(req, res, url) {
     const origin = req.headers.origin;
-    if (req.method !== 'GET' && req.method !== 'HEAD' && origin && origin.replace(/^https?:\/\//, '') !== req.headers.host) {
-      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ error: '禁止跨站请求' }));
+    if (req.method !== 'GET' && req.method !== 'HEAD' && origin) {
+      let ok = false;
+      try {
+        const o = new URL(origin);
+        const wantProto = req.socket?.encrypted ? 'https:' : 'http:';
+        ok = o.protocol === wantProto && o.host.toLowerCase() === String(req.headers.host || '').toLowerCase();
+      } catch { ok = false; }
+      if (!ok) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: '禁止跨站请求' }));
+      }
     }
     let port = 0, upPath = '';
     const m = SVC_RE.exec(url.pathname);

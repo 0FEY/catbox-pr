@@ -49,11 +49,11 @@ Hit a usage limit on Antigravity, or want Claude to take a second look? No need 
 
 Plan a trip and you get an itinerary page with a route map right next to the chat; edit a video and you get a draggable timeline; make printable play props and you get a live print preview with one-click printing. The interface refreshes live while your agent works, and scheduled tasks keep running on time even when you're away from your desk.
 
-Here are three ready-to-use templates to try:
+Here are ready-to-use templates and a shared skill to try:
 
-- **[TravelCat](https://github.com/guigulaoshi/travelcat)**: Tell it where and when you're going, and it builds a mobile-friendly trip page with day-by-day route maps, booking QR codes, a packing list, and a budget.
-- **[CupCat](https://github.com/guigulaoshi/cupcat)**: A one-person video studio. Edit by chatting, record with a teleprompter, multistream to six platforms at once with a unified chat feed, and see all your analytics on one page.
-- **[CatMoney](https://github.com/guigulaoshi/catmoney)**: Printable play money for kids. Pick the denominations and bank name, get a properly aligned double-sided PDF, print, and cut.
+- **[TravelCat](https://github.com/guigulaoshi/travelcat)** (template): Tell it where and when you're going, and it builds a mobile-friendly trip page with day-by-day route maps, booking QR codes, a packing list, and a budget.
+- **[CupCat](https://github.com/guigulaoshi/cupcat)** (template): A one-person video studio. Edit by chatting, record with a teleprompter, multistream to six platforms at once with a unified chat feed, and see all your analytics on one page.
+- **[CatMoney](https://github.com/guigulaoshi/catmoney)** (shared skill): Printable play money for kids. Pick the denominations and bank name, get a properly aligned double-sided PDF, print, and cut.
 
 Want to install all three at once? Just tell CatBox:
 

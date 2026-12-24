@@ -206,8 +206,17 @@ export function createSchedules({ home, tree, chat, wake = async () => {}, shell
     const row = { id, name, when, ...(order != null ? { order } : {}), ...(prompt ? { prompt } : { command }), ...(until ? { until } : {}), ...(task.off ? { off: true } : {}) };
     const at = Number.isInteger(task.at) ? Math.max(0, Math.min(task.at, list.length)) : list.length;
     await writeTasks(n, had ? list.map(x => (x.id === id ? row : x)) : [...list.slice(0, at), row, ...list.slice(at)]);
-    // 改了时间、恢复了：下次从现在算
-    await change(st => { const s = st[keyOf(owner, id)]; if (s) { s.next = 0; s.when = ''; } });
+    // 改了时间、恢复了：下次从现在算；暂停或不再属于半夜队列时立即移出排队清单
+    const dropNightly = !!row.off || !parseWhen(when)?.nightly;
+    await change(st => {
+      const key = keyOf(owner, id);
+      const s = st[key];
+      if (s) { s.next = 0; s.when = ''; }
+      if (dropNightly && st.__nightly && Array.isArray(st.__nightly.queue)) {
+        st.__nightly.queue = st.__nightly.queue.filter(k => k !== key);
+        if (!st.__nightly.active && !st.__nightly.queue.length) delete st.__nightly;
+      }
+    });
     return { id };
   }
   async function removeNow(owner, id) {

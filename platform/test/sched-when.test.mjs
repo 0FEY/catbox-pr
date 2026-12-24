@@ -68,6 +68,7 @@ const t = setInterval(() => {
 
   await writeFile(path.join(dirA, '.catbox', 'schedules.json'), JSON.stringify([
     { id: 't-late', name: '后跑任务', when: 'nightly', order: 20, command: cmd('late') },
+    { id: 't-pause', name: '待暂停任务', when: 'nightly', order: 30, command: cmd('pause') },
     { id: 't-first', name: '先跑任务（故意失败）', when: 'nightly', order: 10, command: cmd('first', gate1, 1) },
   ]));
   await writeFile(path.join(dirB, '.catbox', 'schedules.json'), JSON.stringify([
@@ -112,6 +113,13 @@ const t = setInterval(() => {
     assert.equal(list.find(x => x.id === 't-first').last?.ok, false, '第一个记为失败');
     assert.equal(list.find(x => x.id === 't-mid').running, true, '第一个失败后自动推进到第二个');
     assert.equal(list.find(x => x.id === 't-late').queued, true, '第三个仍在排队');
+
+    // 暂停排队中的任务：应立即移出半夜排队队列，不再同时显示「暂停了」和「排队中」
+    assert.equal(list.find(x => x.id === 't-pause').queued, true, '第四个最初在排队');
+    await sched.toggle('a', 't-pause', true);
+    list = await sched.list('catbox');
+    assert.equal(list.find(x => x.id === 't-pause').off, true, '已暂停');
+    assert.equal(list.find(x => x.id === 't-pause').queued, false, '暂停后立即移出排队队列');
 
     // 放行第二个：自动推进到第三个 t-late 并全部完成
     await writeFile(gate2, 'go');

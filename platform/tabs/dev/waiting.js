@@ -29,7 +29,6 @@ const KIND_LABEL = {
   job: '后台命令',
   agent: '后台 · 子 Agent',
   wake: '定时回来',
-  relay: '等回话',
   lock: '等资源',
 };
 

@@ -5,7 +5,7 @@
 //      只算 Claude 进程还活着的对话、进程起来以后开的（进程重开过，之前的就没了）。
 // GET /api/cluster?id=<项目> → { nodes: [{ id, name, parent, kind: 'talk' | 'agent' | 'job', phase, agent?, task?, step?, at? }] }：
 // talk 是派活的那段对话（图上的锚点，只列有背景任务的），agent 是幕后的 Agent，job 是后台任务，parent 指向派它的对话或上一层幕后 Agent。
-// 加 &talks=1（「开发 › 后台」「任务 › 进行中」用）：范围内正在跑或等你回答的项目对话本身也列上（talk 带 busy: 'run' | 'ask'），前台停了、后台还有测试在跑或在等别的对话回话的也列上（不带 busy），本项目和各下级都算。
+// 加 &talks=1：列出范围内有前台活动或自身后台任务的对话。
 import { open, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -14,6 +14,17 @@ import { toolLabel } from '../lib/agent/transcript.mjs';
 import { claudeTaskRoots, cwdTable, processTable } from '../lib/os.mjs';
 
 const AGENT_BIN = /(?:^|\/)(claude|codex|agy|antigravity|goose|codebuddy|gemini|cursor-agent|copilot|kiro-cli|qoder)(?:\s|$)/;
+const AUX_PROC = /(?:playwright-mcp|mcp-server|@modelcontextprotocol|chrome-headless-shell|Google Chrome|catbox-run\.mjs|language_server|esbuild)/i;
+const CODEX_TOOL_HOST = /^(?:codex-code-mode-host|node_repl)(?:\.exe)?$/i;
+const PLAYWRIGHT_MCP = /(?:^|[\s"'\\/])(?:npx|node|bun)(?:\.(?:exe|cmd))?["']?\s+(?:(?:-y|--yes)\s+)?["']?(?:[^\s"']*[\\/])?@playwright[\\/]mcp(?:[\\/@\s"']|$)/i;
+
+function isAuxProcess(cmd) {
+  if (AUX_PROC.test(cmd) || PLAYWRIGHT_MCP.test(cmd)) return true;
+  const [, quoted, bare] = /^(?:"([^"]+)"|(\S+))/.exec(cmd) || [];
+  const executable = (quoted || bare || '').split(/[\\/]/).at(-1);
+  return CODEX_TOOL_HOST.test(executable);
+}
+
 const BOOL_FLAGS = new Set(['--json', '--verbose', '--skip-git-repo-check', '--full-auto', '--dangerously-bypass-approvals-and-sandbox', '--dangerously-skip-permissions', '-p', '--print', '--ephemeral', '--yolo']);
 const RUN_FRESH_MS = 10 * 60e3;
 const cut = (s, n) => { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? `${s.slice(0, n - 1)}…` : s; };
@@ -168,7 +179,6 @@ export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), 
       else if (l[0] === 'n' && pid) { const id = byDir.get(await real(l.slice(1))); if (id) talkOf.set(pid, id); }
     }
     const out = [], bgProcs = [], cmdsByTalk = new Map();
-    const AUX_PROC = /(?:playwright-mcp|mcp-server|@modelcontextprotocol|chrome-headless-shell|Google Chrome|catbox-run\.mjs|language_server|esbuild)/i;
     const isAgentCmd = cmd => AGENT_BIN.test(cmd.split(/\s+/)[0]) || /^(?:\S*\/)?(?:node|bun)\s+\S*(?:codex|claude|agy)\S*/.test(cmd);
     const walk = (r, parent, talk) => {
       for (const k of kids.get(r.pid) || []) {
@@ -187,7 +197,7 @@ export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), 
       walk(r, t, t);
       // 进程树兜底：Agent 根进程底下仍在跑的非 MCP/非子 Agent 长命令（>= 5 秒），就算记录漏判也能检出它在干活
       for (const k of kids.get(r.pid) || []) {
-        if (isAgentCmd(k.cmd) || AUX_PROC.test(k.cmd)) continue;
+        if (isAgentCmd(k.cmd) || isAuxProcess(k.cmd)) continue;
         const dur = etimeMs(k.etime);
         if (dur < 5000) continue;
         const isBareShell = /^(?:-\S*|(?:\/usr\/bin\/|\/bin\/)?(?:zsh|bash|sh))$/.test(k.cmd.trim());
@@ -200,7 +210,7 @@ export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), 
         for (const k of kids.get(p) || []) {
           cmds.push(k.cmd);
           const isBareShell = /^(?:-\S*|(?:\/usr\/bin\/|\/bin\/)?(?:zsh|bash|sh))$/.test(k.cmd.trim());
-          if (!AUX_PROC.test(k.cmd) && !(isBareShell && !(kids.get(k.pid)?.length))) nonAux.push(k.cmd);
+          if (!isAuxProcess(k.cmd) && !(isBareShell && !(kids.get(k.pid)?.length))) nonAux.push(k.cmd);
           down(k.pid);
         }
       };
@@ -318,16 +328,39 @@ export function createCluster({ tree, selfDir, claudeDir = path.join(homedir(), 
       ? (sessions ? new Map(liveSessions.map(x => [x.id, x.phase])) : await phases().catch(() => new Map()))
       : new Map();
     const busy = id => { const p = state.get(id); return p === 'run' || p === 'ask' ? p : ''; };
-    // 加 talks 时，前台停了、后台还在跑测试或等别的对话回话的对话也列上（没有 busy，phase 'anchor'）
+    // 加 talks 时，后台仍有任务的对话也列上（没有 busy，phase 'anchor'）。
     const waiting = talks ? new Set(await Promise.resolve().then(waits).catch(() => [])) : new Set();
     const ids = [...new Set([...agents.map(a => a.talk), ...nodes.filter(n => busy(n.id) || waiting.has(n.id)).map(n => n.id)])];
     const anchors = ids.map(id => { const n = nodes.find(x => x.id === id), b = busy(id); return { id, kind: 'talk', name: n?.name || id, parent: '', phase: b ? (b === 'ask' ? 'wait' : 'run') : 'anchor', ...(b ? { busy: b } : {}) }; });
     return { nodes: [...anchors, ...agents.map(({ talk, ...a }) => a)] };
   }
 
+  // 检出已收到后台任务完成通知、但 agy acp 未自动发起下一轮的空闲 Antigravity 对话
+  async function pendingWakes() {
+    const out = {};
+    if (!sessions) return out;
+    const [nodes, liveSessions] = await Promise.all([
+      tree.nodes().then(ns => ns.filter(n => !n.missing)).catch(() => []),
+      sessions().catch(() => []),
+    ]);
+    const allowed = new Set(nodes.map(n => n.id));
+    for (const s of liveSessions) {
+      if (s.agent !== 'antigravity' || !s.native || !allowed.has(s.id)) continue;
+      if (s.phase === 'run' || s.phase === 'ask') continue;
+      if (!/^[0-9a-f-]{36}$/i.test(s.native)) continue;
+      const file = path.join(agyDir, s.native, '.system_generated', 'logs', 'transcript.jsonl');
+      if (!(await stat(file).catch(() => null))) continue;
+      const since = (Number(s.startedAt) || 0) - 60e3;
+      const sc = await follow(followed, file, since, () => agyScanner({ brainDir: agyDir })).catch(() => null);
+      const { jobs: list, agents: subs, unhandledWake } = sc ? sc.background({ now: now(), startedAt: since }) : { jobs: [], agents: [], unhandledWake: null };
+      if (!list.length && !subs.length && unhandledWake) out[s.id] = unhandledWake;
+    }
+    return out;
+  }
+
   async function handle({ req, url, send }) {
     if (req.method === 'GET' && url.pathname === '/api/cluster') { send(200, await snapshot(url.searchParams.get('id') || 'catbox', { talks: url.searchParams.get('talks') === '1' })); return true; }
     return false;
   }
-  return { snapshot, handle };
+  return { snapshot, pendingWakes, handle };
 }

@@ -1,5 +1,5 @@
 // 平台级 Google 连接：一个谷歌云「桌面应用」OAuth 客户端（client.json）+ 若干把长期钥匙（tokens.json，0600，不进 Git 不进备份）。
-// 授权范围按用途分组（drive / photos / youtube / health）；新授权把还连着的非单独组一并列上（不靠 include_granted_scopes：它会把账号以前授过的 Health 也带进来，Google 不许和 YouTube 一起申请），一把钥匙越攒越全，被它完全覆盖的旧钥匙收掉。
+// 授权范围按用途分组；非独立授权合并已连接的非独立范围，不向 Google 请求带上历史授权。
 // 主服务（core/connections.mjs）与快照（bin/snapshot.mjs）共用这一份；要哪组范围就拿能覆盖它的那把钥匙换临时令牌。
 import { createHash, randomBytes } from 'node:crypto';
 import { readFile, rm } from 'node:fs/promises';
@@ -12,6 +12,7 @@ export const GOOGLE_SCOPES = {
   youtube: { name: 'YouTube', title: 'YouTube Data', urls: ['https://www.googleapis.com/auth/youtube.readonly', 'https://www.googleapis.com/auth/yt-analytics.readonly'] },
   // solo：Google 规定这组只能单独申请（不能和 YouTube 等混在一次授权里），单独一把钥匙
   health: { name: 'Health', title: 'Google Health', solo: true, urls: ['https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly', 'https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly', 'https://www.googleapis.com/auth/googlehealth.sleep.readonly'] },
+  gmail: { name: 'Gmail', title: 'Gmail', solo: true, urls: ['https://www.googleapis.com/auth/gmail.modify'] },
 };
 const AUTH = 'https://accounts.google.com/o/oauth2/v2/auth', TOKEN = 'https://oauth2.googleapis.com/token', REVOKE = 'https://oauth2.googleapis.com/revoke';
 const urlsOf = groups => [...new Set(groups.flatMap(g => GOOGLE_SCOPES[g]?.urls || []))];
