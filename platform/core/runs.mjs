@@ -112,6 +112,10 @@ export function createRuns({
     '平台发来的：这是这段对话用 catbox-run 起的后台进程。看日志查清为什么退出；还需要它就修好再起，不需要了就回一句说明，第一行以 ⚠️ 开头。'].join('\n') }).catch(() => {});
   // 登记的进程号还是不是当初那个（进程号会被系统复用）：不是的不收、只划掉；登记时间用真钟（reg），以前的登记看 at
   const same = r => sameProc({ pid: r.pid, at: r.reg || r.at }, { alive, startedAt: born });
+  // 登记的端口上在听的，哪些还是这一条起的：登记的进程活着就都算；它没了，只认之前见过的，或跟它前后脚（一分钟内）起来的。
+  // 不这样分，端口后来给了别的程序，会把别人的当成它的收掉
+  const PORT_NEAR_MS = 60e3;
+  const portOwn = (r, listen) => { const pids = (r.port && listen.get(r.port)) || []; return same(r) ? pids : pids.filter(p => (r.portPids || []).includes(p) || Math.abs(born(p) - (r.reg || r.at)) < PORT_NEAR_MS); };
   // 读改写 runs.json 排队：起、认领、停、清扫一次只走一个，免得互相覆盖
   let lock = Promise.resolve();
   const serial = fn => (...a) => { const next = lock.then(() => fn(...a)); lock = next.catch(() => {}); return next; };
@@ -198,7 +202,7 @@ export function createRuns({
         // 自己是进程组头的，同组的也一起收（命令经 shell 起，底下的可能已经挂到别处）
         for (const x of all) if (x.pgid === r.pid && !fam.includes(x.pid)) fam.push(x.pid);
       }
-      if (r.port) for (const p of (await listeners()).get(r.port) || []) if (!fam.includes(p)) fam.push(p);
+      if (r.port) for (const p of portOwn(r, await listeners())) if (!fam.includes(p)) fam.push(p);
       if (same(r) && !r.adopted) stopping.add(r.pid);
       if (r.keepExit) await writeFile(exitOf(r.id), 'cancelled').catch(() => {});
       await kill(fam.filter(p => p > 1 && p !== process.pid));
@@ -243,7 +247,9 @@ export function createRuns({
     const runs = await readJson(book, {}), nodes = await owners(), busyNow = await busy();
     let dirty = false;
     for (const r of Object.values(runs)) {
-      if (!same(r) && !(r.port && (await listeners()).has(r.port))) {
+      const onPort = r.port ? portOwn(r, await listeners()) : [];
+      if (onPort.some(p => !(r.portPids || []).includes(p))) { r.portPids = onPort; dirty = true; }
+      if (!same(r) && !onPort.length) {
         if (!mine.has(r.id) && !r.adopted && !r.keepExit) {
           const code = Number((await readFile(exitOf(r.id), 'utf8').catch(() => '')).trim() || NaN);
           if (badExit(code)) void crashed(r, code);
