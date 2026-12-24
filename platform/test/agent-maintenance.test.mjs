@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { claudeLabels, createAgentVersions, VERSION_INTERVAL } from '../core/agent-versions.mjs';
+import { claudeLabels, createAgentVersions, installedFileAt, VERSION_INTERVAL } from '../core/agent-versions.mjs';
 import { createMaintenance } from '../core/maintenance.mjs';
 import { createSwitch, modelVersionName } from '../lib/agent/switch.mjs';
 
@@ -82,4 +82,11 @@ test('模型保留选择编号，显示 CLI 报告的 Claude 版本和其他模�
   assert.equal(modelVersionName('gpt-6.3-astra', 'GPT-6.3-Astra'), 'GPT-6.3-Astra');
   assert.equal(modelVersionName('gemini-helium', 'Gemini Helium'), 'Gemini Helium');
   assert.equal(modelVersionName('kimi-k3-1', 'Kimi-K3'), 'Kimi-K3 · 3.1');
+});
+
+test('installedFileAt picks the newer of birthtimeMs and mtimeMs across OS update behaviors', () => {
+  assert.equal(installedFileAt({ birthtimeMs: 1000, mtimeMs: 5000 }), 5000);
+  assert.equal(installedFileAt({ birthtimeMs: 5000, mtimeMs: 1000 }), 5000);
+  assert.equal(installedFileAt({ birthtimeMs: 0, mtimeMs: 3000 }), 3000);
+  assert.equal(installedFileAt(null), 0);
 });
