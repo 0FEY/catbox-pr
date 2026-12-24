@@ -12,8 +12,9 @@ import { readJson, readJsonStrict, writeJson } from '../lib/agent/jsonfile.mjs';
 
 export const TRASH_DAYS = 30;
 
+// backedUpAt：最近一次成功备份的时间（毫秒，没有给 0）。给了的话，归档之后没成功备份过的到期也不删，留在本地
 // marks：跟着对话走的左栏标记（隐藏、置顶）：归档时 take(ids) 拿走记在这一条里，恢复时 give(记下的) 放回去；新建的同名对话不沾旧的
-export function createRecycle({ home = '', dir = path.join(home, 'archived'), tree, talks, marks = null, pull = null, days = TRASH_DAYS, now = Date.now, every = 6 * 3600e3, alerts = null, log = line => console.error(line) }) {
+export function createRecycle({ home = '', dir = path.join(home, 'archived'), tree, talks, marks = null, pull = null, days = TRASH_DAYS, now = Date.now, every = 6 * 3600e3, backedUpAt = null, alerts = null, log = line => console.error(line) }) {
   const file = path.join(dir, 'index.json');
   const ttl = days * 86400e3;
   let queue = Promise.resolve(), timer = null;
@@ -130,9 +131,10 @@ export function createRecycle({ home = '', dir = path.join(home, 'archived'), tr
   }));
   // 过期的从本地删掉，留记录
   async function sweep() {
-    const gone = [], stuck = [];
+    const gone = [], stuck = [], kept = [], safeAt = backedUpAt ? await backedUpAt() : Infinity;
     for (const e of (await readIndex()).filter(expired)) {
       if (active.has(e.tid)) continue;
+      if (e.trashed && e.at >= safeAt) { kept.push(e); continue; }
       // 一条删不掉不挡后面的
       try { if (await purge(e.tid, { onlyExpired: true })) gone.push(e); } catch (error) { stuck.push({ e, error }); }
     }
@@ -141,6 +143,7 @@ export function createRecycle({ home = '', dir = path.join(home, 'archived'), tr
       log(`归档：过期的没删掉\n${list}`);
       await alerts?.report({ key: 'archive-sweep', title: '归档清理没做完', text: `⚠️ 过期的归档有 ${stuck.length} 条没能从本地删掉，下次还会再试。\n${list}\n请查是不是权限不够或正被别的程序占着。` }).catch(() => {});
     }
+    if (kept.length) await alerts?.report({ key: 'archive-no-backup', title: '归档到期了，但还没有备份', text: `⚠️ ${kept.length} 条归档过了 ${days} 天，归档以后没有成功备份过，先留在本地没删：${kept.map(e => e.name).join('、')}。\n要腾地方：先在「设置 › 备份与仓库」设好备份，或在归档里手动删。` }).catch(() => {});
     if (gone.length) log(`归档：过期从本地删掉 ${gone.map(x => x.name).join('、')}（只在备份里有）`);
     return gone.length;
   }

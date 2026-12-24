@@ -339,7 +339,7 @@ export function createCatbox({ home = homeDir(), dataDir = home, selfDir = here,
     }),
     give: async ({ pinned = [] } = {}) => { for (const id of pinned) await setPin(id, true); },
   };
-  const recycle = createRecycle({ home, dir: path.join(dataDir, ARCHIVED), tree, talks, marks, pull: pullFromBackup, alerts });
+  const recycle = createRecycle({ home, dir: path.join(dataDir, ARCHIVED), tree, talks, marks, pull: pullFromBackup, alerts, backedUpAt: async () => { const b = (await readJson(path.join(home, 'snapshot-status.json'), {}))?.backup; return b?.ok ? Date.parse(b.at) || 0 : 0; } });
   if (!process.env.NODE_TEST_CONTEXT) recycle.start();
   const limits = createLimits({ chat, agents, switcher, store: talks, file: path.join(home, 'limit-waits.json'), alerts });
   switcher.bindLimits(limits);
