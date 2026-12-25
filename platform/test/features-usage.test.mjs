@@ -291,6 +291,13 @@ test('额度颜色看剩的比例除以时间剩的比例：0 红，2/3 黄，�
   const [ring] = P.ringsOf([week(100, 40)]);
   assert.equal(ring.children[0].style['--c'], color(100, 40), '额度圈按时间比上色');
 });
+test('Claude 恢复时间：日期后面跟 at 还是逗号、带不带年份，都认出是哪一天', async () => {
+  const { parseClaude } = await import('../lib/agent/usage.mjs');
+  const now = new Date(2026, 11, 26, 3, 38).getTime(), week = s => parseClaude(`Current week (all models): 16% used · resets ${s} (America/Los_Angeles)`, now).week.resetAt;
+  for (const s of ['Dec 30, 6pm', 'Dec 30 at 6pm', 'Dec 30, 2026, 6pm', 'Dec 30, 2026 at 6:00pm']) assert.equal(week(s), new Date(2026, 11, 30, 18).getTime(), s);
+  assert.equal(week('Jan 1, 7:20am'), new Date(2027, 0, 1, 7, 20).getTime(), '跨年算到明年');
+  assert.equal(week('6pm'), new Date(2026, 11, 26, 18).getTime(), '只有钟点的算最近的那个');
+});
 test('Agent 登录过期检测与一键登录入口（usage.mjs / switch.mjs / chat.js）', async () => {
   const { createUsage, parseClaude } = await import('../lib/agent/usage.mjs');
   const parsedNew = parseClaude(

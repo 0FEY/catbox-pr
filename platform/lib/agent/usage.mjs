@@ -12,9 +12,9 @@ const TTL = 3 * 60000, RUN_MS = 45000;
 const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
 const clamp = n => Math.max(0, Math.min(100, Math.round(Number(n))));
 
-// Claude 的恢复时间「Dec 9 at 9:40pm (America/Los_Angeles)」「Dec 10 at 6pm」「9:40pm」→ 毫秒（按本机时区）
+// Claude 的恢复时间「Dec 9 at 9:40pm (America/Los_Angeles)」「Dec 10 at 6pm」「Dec 10, 6pm」「9:40pm」→ 毫秒（按本机时区）
 export function claudeReset(text, now = Date.now()) {
-  const m = String(text || '').match(/(?:([A-Za-z]{3})[a-z]*\s+(\d{1,2})(?:,?\s*(\d{4}))?\s*(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)/i);
+  const m = String(text || '').match(/(?:([A-Za-z]{3})[a-z]*\s+(\d{1,2})(?:,?\s*(\d{4}))?,?\s*(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)/i);
   if (!m) return 0;
   const [, mon, day, year, h, min = '0', ap] = m;
   const hour = (Number(h) % 12) + (ap.toLowerCase() === 'pm' ? 12 : 0);
