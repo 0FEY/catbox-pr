@@ -97,6 +97,11 @@ test('快照：拍、改、再拍，能回到改之前；视频、依赖、tools
     assert.equal(p.status, 0, p.stderr);
     assert.equal(readFileSync(inside(path.join(top, 'only'), path.join(root, 'chats/猫窝/AGENTS.md')), 'utf8'), '第二版');
     assert.equal(existsSync(inside(path.join(top, 'only'), path.join(root, 'chats/cupcat'))), false);
+    // 点名的有一处快照里没有：报错，别的也先不恢复
+    p = await run('restore', path.join(top, 'missing'), path.join(root, 'chats/猫窝'), path.join(root, 'chats/没有过'));
+    assert.equal(p.status, 1);
+    assert.match(p.stderr, /快照里没有：.*没有过/);
+    assert.equal(existsSync(path.join(top, 'missing')), false);
     // 清理和演练
     assert.equal((await run('prune')).status, 0);
     p = await run('drill');

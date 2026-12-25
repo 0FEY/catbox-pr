@@ -198,6 +198,9 @@ async function runCommand() {
     if (!target) fail('用法：snapshot.mjs restore <目标目录> [--at "YYYY-MM-DD HH:mm"] [路径…]');
     const s = pickSnapshot(snapshots(), at ? at.replace(' ', 'T') : null);
     if (!s) fail(at ? `${at} 以前没有快照` : '仓库里还没有快照');
+    // restic 一个都没匹配上也算成功：点名要的先查在不在，免得什么都没取回来还报「恢复好了」
+    const missing = only.map(x => path.resolve(x)).filter(p => !lines(r(['ls', s.id, inRepo(p)], { json: true }).stdout).some(x => x.path === inRepo(p)));
+    if (missing.length) fail(`${new Date(s.time).toLocaleString('zh-CN', { hour12: false })} 那张快照里没有：${missing.join('、')}，什么都没恢复`);
     // 一处一处从它的上级目录里取：整张恢复会连 C:\Users 这种系统目录的权限一起还原，还原不了就算失败
     for (const p of only.length ? only.map(x => path.resolve(x)) : s.paths) {
       const { dir, base } = path.posix.parse(inRepo(p));
